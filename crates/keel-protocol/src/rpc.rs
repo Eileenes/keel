@@ -88,6 +88,9 @@ pub mod methods {
     pub const EXTENSION_STATUS: &str = "extension.status";
     pub const EXTENSION_TOGGLE: &str = "extension.toggle";
 
+    // Chrome Design Mode 上下文回传
+    pub const DESIGN_SEND_CONTEXT: &str = "design.send_context";
+
     // 零污染 Agent 轮次快照（Checkpoint / Time-Travel）
     pub const CHECKPOINT_CREATE: &str = "checkpoint.create";
     pub const CHECKPOINT_LIST: &str = "checkpoint.list";
@@ -118,6 +121,8 @@ pub mod events {
     pub const CHECKPOINT_CREATED: &str = "event.checkpoint_created";
     /// 会话 Token 用量或 USD 费用更新推送
     pub const COST_UPDATED: &str = "event.cost_updated";
+    /// Chrome Design Mode 选中元素上下文回传通知
+    pub const DESIGN_CONTEXT_RECEIVED: &str = "event.design_context_received";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -334,13 +339,14 @@ mod tests {
             methods::COST_SUMMARY,
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
+            methods::DESIGN_SEND_CONTEXT,
             methods::CHECKPOINT_CREATE,
             methods::CHECKPOINT_LIST,
             methods::CHECKPOINT_DIFF,
             methods::CHECKPOINT_RESTORE,
             methods::CHECKPOINT_DELETE,
         ];
-        assert_eq!(all_methods.len(), 49);
+        assert_eq!(all_methods.len(), 50);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -356,8 +362,9 @@ mod tests {
             events::QUEUE_UPDATED,
             events::CHECKPOINT_CREATED,
             events::COST_UPDATED,
+            events::DESIGN_CONTEXT_RECEIVED,
         ];
-        assert_eq!(all_events.len(), 10);
+        assert_eq!(all_events.len(), 11);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

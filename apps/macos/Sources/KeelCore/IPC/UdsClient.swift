@@ -717,6 +717,25 @@ public final class UdsClient: @unchecked Sendable {
         return value.objectValue?["deleted"]?.boolValue ?? false
     }
 
+    // MARK: - Chrome Design Mode 扩展网关按需控制
+
+    /// 查询 Chrome Design Mode 本地网关当前状态（`extension.status`）
+    public func extensionStatus() async throws -> ExtensionGatewayStatus {
+        try await callDecodable(
+            method: RpcConstants.Method.extensionStatus,
+            as: ExtensionGatewayStatus.self
+        )
+    }
+
+    /// 按需开启或关闭 Chrome Design Mode 本地认证网关（`extension.toggle`）
+    public func toggleExtensionGateway(enabled: Bool) async throws -> ExtensionGatewayToggleResult {
+        try await callDecodable(
+            method: RpcConstants.Method.extensionToggle,
+            params: .object(["enabled": .bool(enabled)]),
+            as: ExtensionGatewayToggleResult.self
+        )
+    }
+
     // MARK: - 内部 Socket I/O（仅在 ioQueue 上调用）
 
     private func openSocketAndStartSources() throws {

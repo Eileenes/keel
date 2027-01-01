@@ -1561,6 +1561,141 @@ public struct PtyResyncEvent: Codable, Hashable, Sendable {
     }
 }
 
+/// Chrome Design Mode 扩展网关当前状态（`extension.status`）
+public struct ExtensionGatewayStatus: Codable, Hashable, Sendable {
+    public let enabled: Bool
+    public let listenAddr: String?
+    public let pairingTokenActive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case listenAddr = "listen_addr"
+        case pairingTokenActive = "pairing_token_active"
+    }
+
+    public init(enabled: Bool, listenAddr: String? = nil, pairingTokenActive: Bool) {
+        self.enabled = enabled
+        self.listenAddr = listenAddr
+        self.pairingTokenActive = pairingTokenActive
+    }
+}
+
+/// `extension.toggle` 按需启停本地扩展网关返回结果
+public struct ExtensionGatewayToggleResult: Codable, Hashable, Sendable {
+    public let enabled: Bool
+    public let listenAddr: String?
+    public let pairingToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case listenAddr = "listen_addr"
+        case pairingToken = "pairing_token"
+    }
+
+    public init(enabled: Bool, listenAddr: String? = nil, pairingToken: String? = nil) {
+        self.enabled = enabled
+        self.listenAddr = listenAddr
+        self.pairingToken = pairingToken
+    }
+}
+
+/// Chrome Design Mode 选中元素的视口矩形尺寸与坐标
+public struct DesignElementRect: Codable, Hashable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Chrome Design Mode 回传给 Coding Agent 的页面元素上下文载荷
+public struct DesignContextPayload: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let pageUrl: String
+    public let selector: String
+    public let tagName: String
+    public let textPreview: String
+    public let rect: DesignElementRect?
+    public let computedStyles: [String: String]
+    public let htmlSnippet: String
+    public let screenshotDataUrl: String?
+    public let userNote: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case pageUrl = "page_url"
+        case selector
+        case tagName = "tag_name"
+        case textPreview = "text_preview"
+        case rect
+        case computedStyles = "computed_styles"
+        case htmlSnippet = "html_snippet"
+        case screenshotDataUrl = "screenshot_data_url"
+        case userNote = "user_note"
+    }
+
+    public init(
+        worktreeId: String,
+        pageUrl: String,
+        selector: String,
+        tagName: String,
+        textPreview: String,
+        rect: DesignElementRect? = nil,
+        computedStyles: [String: String] = [:],
+        htmlSnippet: String = "",
+        screenshotDataUrl: String? = nil,
+        userNote: String = ""
+    ) {
+        self.worktreeId = worktreeId
+        self.pageUrl = pageUrl
+        self.selector = selector
+        self.tagName = tagName
+        self.textPreview = textPreview
+        self.rect = rect
+        self.computedStyles = computedStyles
+        self.htmlSnippet = htmlSnippet
+        self.screenshotDataUrl = screenshotDataUrl
+        self.userNote = userNote
+    }
+}
+
+/// `design.send_context` RPC 注入结果
+public struct DesignDispatchResult: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let sessionId: String
+    public let selector: String
+    public let screenshotPath: String?
+    public let promptSent: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case sessionId = "session_id"
+        case selector
+        case screenshotPath = "screenshot_path"
+        case promptSent = "prompt_sent"
+    }
+
+    public init(
+        worktreeId: String,
+        sessionId: String,
+        selector: String,
+        screenshotPath: String? = nil,
+        promptSent: String
+    ) {
+        self.worktreeId = worktreeId
+        self.sessionId = sessionId
+        self.selector = selector
+        self.screenshotPath = screenshotPath
+        self.promptSent = promptSent
+    }
+}
+
 // MARK: - JSON-RPC 2.0 基础信令与方法常量
 
 /// JSON-RPC 2.0 协议版本与常量
@@ -1629,6 +1764,7 @@ public enum RpcConstants {
         public static let costSummary = "cost.summary"
         public static let extensionStatus = "extension.status"
         public static let extensionToggle = "extension.toggle"
+        public static let designSendContext = "design.send_context"
 
         public static let checkpointCreate = "checkpoint.create"
         public static let checkpointList = "checkpoint.list"
@@ -1649,6 +1785,7 @@ public enum RpcConstants {
         public static let queueUpdated = "event.queue_updated"
         public static let checkpointCreated = "event.checkpoint_created"
         public static let costUpdated = "event.cost_updated"
+        public static let designContextReceived = "event.design_context_received"
     }
 }
 

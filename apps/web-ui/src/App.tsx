@@ -3,14 +3,20 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BellRing,
+  Check,
+  Chrome,
   Coins,
+  Copy,
   Cpu,
   GitCompare,
   KanbanSquare,
   Layers,
   Moon,
+  Power,
+  ShieldAlert,
   ShieldCheck,
   Trophy,
+  X,
 } from 'lucide-react';
 import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
@@ -29,6 +35,8 @@ import type {
   ConflictRadarReport,
   CostSummary,
   DaemonInfo,
+  ExtensionGatewayStatus,
+  ExtensionGatewayToggleResult,
   GlobalMemorySummary,
   PermissionDecision,
   PermissionRequest,
@@ -64,25 +72,44 @@ export function App() {
   const [queueVersion, setQueueVersion] = useState(0);
   const [toasts, setToasts] = useState<UiToastMessage[]>([]);
 
+  // Chrome Design Mode 按需网关状态与配对面板
+  const [extensionStatus, setExtensionStatus] = useState<ExtensionGatewayStatus>({
+    enabled: false,
+    listen_addr: null,
+    pairing_token_active: false,
+  });
+  const [extensionPairingToken, setExtensionPairingToken] = useState<string | null>(null);
+  const [pairingModalOpen, setPairingModalOpen] = useState(false);
+  const [togglingExtension, setTogglingExtension] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<'addr' | 'token' | 'all' | null>(null);
+
   const loadWorkspaceSnapshot = useCallback(async () => {
     setLoadingBoard(true);
     try {
-      const [info, repoResp, wtResp, memResp, costResp, radarResp] = await Promise.all([
-        keelBridge.call<DaemonInfo>('daemon.info'),
-        keelBridge.call<{ repos: Repo[] }>('repo.list'),
-        keelBridge.call<{ worktrees: WorktreeListItem[] }>('worktree.list', {
-          include_archived: false,
-        }),
-        keelBridge.call<GlobalMemorySummary>('memory.summary'),
-        keelBridge.call<CostSummary>('cost.summary'),
-        keelBridge.call<{ reports: ConflictRadarReport[] }>('worktree.conflict_radar'),
-      ]);
+      const [info, repoResp, wtResp, memResp, costResp, radarResp, extResp] =
+        await Promise.all([
+          keelBridge.call<DaemonInfo>('daemon.info'),
+          keelBridge.call<{ repos: Repo[] }>('repo.list'),
+          keelBridge.call<{ worktrees: WorktreeListItem[] }>('worktree.list', {
+            include_archived: false,
+          }),
+          keelBridge.call<GlobalMemorySummary>('memory.summary'),
+          keelBridge.call<CostSummary>('cost.summary'),
+          keelBridge.call<{ reports: ConflictRadarReport[] }>(
+            'worktree.conflict_radar',
+          ),
+          keelBridge.call<ExtensionGatewayStatus>('extension.status'),
+        ]);
       setDaemonInfo(info);
       setRepos(repoResp.repos);
       setWorktrees(wtResp.worktrees);
       setMemorySummary(memResp);
       setCostSummary(costResp);
       setConflictReports(radarResp.reports);
+      setExtensionStatus(extResp);
+      if (!extResp.enabled) {
+        setExtensionPairingToken(null);
+      }
       setSelectedDiffWorktreeId((prev) =>
         wtResp.worktrees.some((w) => w.worktree.id === prev)
           ? prev
@@ -265,6 +292,16 @@ export function App() {
               sessions: nextSessions,
               sampled_at: Date.now(),
             };
+          });
+          break;
+        }
+        case 'event.design_context_received': {
+          const selector = String(p.selector ?? '');
+          const wtId = String(p.worktree_id ?? '');
+          keelBridge.notifyToast({
+            title: '已注入 Chrome Design Mode 页面上下文',
+            detail: `${selector}${wtId ? ` → ${wtId}` : ''}`,
+            tone: 'success',
           });
           break;
         }
@@ -514,6 +551,83 @@ export function App() {
     }
   };
 
+  const handleOpenPairingModal = async () => {
+    setPairingModalOpen(true);
+    try {
+      const st = await keelBridge.call<ExtensionGatewayStatus>('extension.status');
+      setExtensionStatus(st);
+      if (st.enabled && !extensionPairingToken) {
+        const res = await keelBridge.call<ExtensionGatewayToggleResult>('extension.toggle', {
+          enabled: true,
+        });
+        setExtensionStatus({
+          enabled: res.enabled,
+          listen_addr: res.listen_addr,
+          pairing_token_active: Boolean(res.pairing_token),
+        });
+        setExtensionPairingToken(res.pairing_token ?? null);
+      } else if (!st.enabled) {
+        setExtensionPairingToken(null);
+      }
+    } catch {
+      // 打开弹窗时忽略后台探测异常，保留界面手动重试
+    }
+  };
+
+  const handleToggleExtensionGateway = async (enabled: boolean) => {
+    if (togglingExtension) return;
+    setTogglingExtension(true);
+    try {
+      const res = await keelBridge.call<ExtensionGatewayToggleResult>('extension.toggle', {
+        enabled,
+      });
+      setExtensionStatus({
+        enabled: res.enabled,
+        listen_addr: res.listen_addr,
+        pairing_token_active: res.enabled && Boolean(res.pairing_token),
+      });
+      setExtensionPairingToken(res.enabled ? (res.pairing_token ?? null) : null);
+
+      const info = await keelBridge.call<DaemonInfo>('daemon.info');
+      setDaemonInfo(info);
+
+      keelBridge.notifyToast({
+        title: res.enabled
+          ? 'Chrome Design Mode 网关已临时开启'
+          : 'Chrome Design Mode 网关已关闭（回归 0 端口）',
+        detail: res.enabled ? res.listen_addr ?? undefined : undefined,
+        tone: res.enabled ? 'warning' : 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '切换 Design Mode 网关失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setTogglingExtension(false);
+    }
+  };
+
+  const handleCopyPairingText = async (
+    kind: 'addr' | 'token' | 'all',
+    text: string,
+  ) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(kind);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === kind ? null : prev));
+      }, 1800);
+    } catch {
+      keelBridge.notifyToast({
+        title: '剪贴板写入受限，请手动选中复制',
+        tone: 'warning',
+      });
+    }
+  };
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100">
       {/* 顶部紧凑工业风导航栏 */}
@@ -629,22 +743,42 @@ export function App() {
             </span>
           )}
 
-          {/* 0 监听端口安全徽章 */}
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
-              listeningCount === 0
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+          {/* 0 监听端口 / Design Mode 临时端口安全徽章按钮 */}
+          <button
+            type="button"
+            onClick={() => void handleOpenPairingModal()}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+              extensionStatus.enabled
+                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : listeningCount === 0
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
             }`}
             title={
-              daemonInfo
-                ? `UDS: ${daemonInfo.socket_path} | PID ${daemonInfo.pid} | 运行 ${formatUptime(daemonInfo.uptime_sec)}`
-                : 'UDS 零监听端口安全模式'
+              extensionStatus.enabled
+                ? `Design Mode 网关运行中 (${extensionStatus.listen_addr ?? '127.0.0.1'})，点击管理配对或关闭回零`
+                : daemonInfo
+                  ? `UDS: ${daemonInfo.socket_path} | PID ${daemonInfo.pid} | 运行 ${formatUptime(daemonInfo.uptime_sec)} | 点击开启 Chrome Design Mode 配对`
+                  : 'UDS 零监听端口安全模式（点击配置 Chrome Design Mode）'
             }
           >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            {listeningCount} 监听端口
-          </span>
+            {extensionStatus.enabled ? (
+              <>
+                <Chrome className="h-3.5 w-3.5 text-amber-300" />
+                Design Mode · {Math.max(1, listeningCount)} 临时端口
+              </>
+            ) : listeningCount === 0 ? (
+              <>
+                <ShieldCheck className="h-3.5 w-3.5" />
+                0 监听端口
+              </>
+            ) : (
+              <>
+                <ShieldAlert className="h-3.5 w-3.5" />
+                {listeningCount} 监听端口
+              </>
+            )}
+          </button>
 
           {/* Daemon RSS */}
           <span className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 font-mono text-[11px] text-zinc-300">
@@ -731,6 +865,203 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Chrome Design Mode 配对面板模态框 */}
+      {pairingModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setPairingModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-zinc-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div
+                  className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
+                    extensionStatus.enabled
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                      : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                  }`}
+                >
+                  <Chrome className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Chrome Design Mode 配对面板
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    零常驻浏览器内存 · 按需临时开放 127.0.0.1 认证网关
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setPairingModalOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+                aria-label="关闭配对面板"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex items-center justify-between rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    extensionStatus.enabled ? 'bg-amber-400' : 'bg-emerald-400'
+                  }`}
+                />
+                <span className="font-medium text-zinc-200">
+                  {extensionStatus.enabled
+                    ? `网关已临时开启（${Math.max(1, listeningCount)} 监听端口）`
+                    : '零端口安全模式（0 监听端口）'}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={togglingExtension}
+                onClick={() =>
+                  void handleToggleExtensionGateway(!extensionStatus.enabled)
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                  extensionStatus.enabled
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-emerald-500/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                }`}
+              >
+                <Power className="h-3.5 w-3.5" />
+                {togglingExtension
+                  ? '切换中...'
+                  : extensionStatus.enabled
+                    ? '关闭并回归 0 端口'
+                    : '开启网关并生成配对 Token'}
+              </button>
+            </div>
+
+            <div className="mt-3.5 space-y-2.5">
+              <div>
+                <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                  <span>网关监听地址（127.0.0.1 回环 + Host/Origin 严格校验）</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={extensionStatus.listen_addr ?? '未开启（当前 0 监听端口）'}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-200 outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!extensionStatus.listen_addr}
+                    onClick={() =>
+                      void handleCopyPairingText(
+                        'addr',
+                        extensionStatus.listen_addr ?? '',
+                      )
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+                  >
+                    {copiedKey === 'addr' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    复制地址
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                  <span>一次性 32B 随机配对 Token（64 位 Hex）</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={
+                      extensionStatus.enabled
+                        ? (extensionPairingToken ?? '正在同步配对 Token...')
+                        : '开启网关后自动生成'
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-emerald-300 outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!extensionPairingToken}
+                    onClick={() =>
+                      void handleCopyPairingText(
+                        'token',
+                        extensionPairingToken ?? '',
+                      )
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+                  >
+                    {copiedKey === 'token' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    复制 Token
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-3.5 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3 text-[11px] leading-relaxed text-zinc-400">
+              <div className="font-medium text-zinc-300">Chrome 伴侣扩展加载指引：</div>
+              <div className="mt-1">
+                1. 打开 <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-200">chrome://extensions</code> 并启用「开发者模式」；
+              </div>
+              <div>
+                2. 点击「加载已解压的扩展程序」，选择项目目录{' '}
+                <code className="rounded bg-zinc-800 px-1 py-0.5 text-emerald-300">
+                  extensions/chrome-design-mode
+                </code>
+                ；
+              </div>
+              <div>
+                3. 填入上方监听地址与 Token 后即可拾取元素并发送上下文（截图自动隔离保存于{' '}
+                <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-200">/tmp/keel-design-*</code>
+                ，用完一键关闭即可恢复 0 端口）。
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-center justify-between">
+              <button
+                type="button"
+                disabled={!extensionStatus.listen_addr || !extensionPairingToken}
+                onClick={() =>
+                  void handleCopyPairingText(
+                    'all',
+                    `监听地址: ${extensionStatus.listen_addr ?? ''}\n配对 Token: ${extensionPairingToken ?? ''}`,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+              >
+                {copiedKey === 'all' ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedKey === 'all' ? '已复制完整配对信息' : '一键复制配对信息'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPairingModalOpen(false)}
+                className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+              >
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 右下角轻量 Toast 通知 */}
       {toasts.length > 0 && (

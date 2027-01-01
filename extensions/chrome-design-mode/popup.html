@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Keel Design Mode</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="brand">
+          <span class="logo">K</span>
+          <div>
+            <div class="title">Keel Design Mode</div>
+            <div class="subtitle">零常驻浏览器内存 · 按需认证桥接</div>
+          </div>
+        </div>
+        <span class="status-pill" id="status-pill">未连接</span>
+      </header>
+
+      <section class="card">
+        <label class="field-label" for="gateway-addr">本地网关地址</label>
+        <input
+          id="gateway-addr"
+          class="input mono"
+          type="text"
+          placeholder="127.0.0.1:52100"
+          autocomplete="off"
+        />
+
+        <label class="field-label" for="pairing-token">配对 Token（32B 随机 64 位 Hex）</label>
+        <input
+          id="pairing-token"
+          class="input mono"
+          type="password"
+          placeholder="粘贴来自 Keel 面板或 keel design on 的 Token"
+          autocomplete="off"
+        />
+
+        <button id="connect-btn" class="btn btn-secondary" type="button">
+          测试连接并同步 Worktree
+        </button>
+      </section>
+
+      <section class="card">
+        <label class="field-label" for="worktree-select">目标 Worktree（接收界面指令）</label>
+        <select id="worktree-select" class="input" disabled>
+          <option value="">请先连接网关获取活跃 Worktree</option>
+        </select>
+
+        <button id="pick-btn" class="btn btn-primary" type="button" disabled>
+          拾取页面元素（Design Mode）
+        </button>
+      </section>
+
+      <div id="feedback" class="feedback" hidden></div>
+
+      <footer class="footer">
+        单次请求后立即断开 WebSocket；截图默认隔离存于 <code>/tmp/keel-design-*</code>。
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

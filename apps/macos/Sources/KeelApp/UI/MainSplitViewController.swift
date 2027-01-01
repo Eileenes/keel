@@ -31,6 +31,9 @@ public final class MainSplitViewController: NSSplitViewController {
     private var availableAgents: [AvailableAgentInfo] = []
     private var availableAgentsByRepo: [String: [AvailableAgentInfo]] = [:]
     private var selectedWorktreeId: String?
+    private var extensionGatewayEnabled = false
+    private var extensionGatewayListenAddr: String?
+    private var extensionGatewayPairingToken: String?
     private var surfacesByStreamId: [UInt32: any TerminalSurfaceView] = [:]
     /// 记录每个流尚待消费的历史回放字节数，用于精确边界切片路由至 `feedReplayBytes`
     private var remainingReplayBytesByStream: [UInt32: Int] = [:]
@@ -145,6 +148,50 @@ public final class MainSplitViewController: NSSplitViewController {
             }
         )
         presentAsSheet(sheet)
+    }
+
+    /// 打开 Chrome Design Mode 原生配对管理弹窗（按需启停网关与复制配对 Token）
+    public func openExtensionPairingSheet() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let st = try? await self.udsClient.extensionStatus() {
+                self.extensionGatewayEnabled = st.enabled
+                self.extensionGatewayListenAddr = st.listenAddr
+                if !st.enabled {
+                    self.extensionGatewayPairingToken = nil
+                } else if self.extensionGatewayPairingToken == nil,
+                          let toggled = try? await self.udsClient.toggleExtensionGateway(enabled: true)
+                {
+                    self.extensionGatewayListenAddr = toggled.listenAddr
+                    self.extensionGatewayPairingToken = toggled.pairingToken
+                }
+                self.sidebarVC.updateExtensionGatewayState(
+                    enabled: st.enabled,
+                    listenAddr: self.extensionGatewayListenAddr
+                )
+            }
+
+            let sheet = ExtensionPairingSheetController(
+                initialEnabled: self.extensionGatewayEnabled,
+                initialListenAddr: self.extensionGatewayListenAddr,
+                initialPairingToken: self.extensionGatewayPairingToken,
+                onToggleGateway: { [weak self] enable in
+                    guard let self else {
+                        return ExtensionGatewayToggleResult(enabled: false, listenAddr: nil, pairingToken: nil)
+                    }
+                    let result = try await self.udsClient.toggleExtensionGateway(enabled: enable)
+                    self.extensionGatewayEnabled = result.enabled
+                    self.extensionGatewayListenAddr = result.listenAddr
+                    self.extensionGatewayPairingToken = result.enabled ? result.pairingToken : nil
+                    self.sidebarVC.updateExtensionGatewayState(
+                        enabled: result.enabled,
+                        listenAddr: result.listenAddr
+                    )
+                    return result
+                }
+            )
+            self.presentAsSheet(sheet)
+        }
     }
 
     public func focusActiveTerminal() {
@@ -338,6 +385,27 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarVC.onOpenRemoteHostSheet = { [weak self] in
             self?.openRemoteHostSheet()
         }
+        sidebarVC.onOpenExtensionPairing = { [weak self] in
+            self?.openExtensionPairingSheet()
+        }
+        sidebarVC.onToggleExtensionGateway = { [weak self] enable in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let result = try await self.udsClient.toggleExtensionGateway(enabled: enable)
+                    self.extensionGatewayEnabled = result.enabled
+                    self.extensionGatewayListenAddr = result.listenAddr
+                    self.extensionGatewayPairingToken = result.enabled ? result.pairingToken : nil
+                    self.sidebarVC.updateExtensionGatewayState(
+                        enabled: result.enabled,
+                        listenAddr: result.listenAddr
+                    )
+                } catch {
+                    self.presentErrorAlert(title: "切换 Design Mode 网关状态失败", error: error)
+                }
+            }
+        }
         sidebarVC.onRefreshRequested = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.refreshAllFromDaemon()
@@ -519,6 +587,17 @@ public final class MainSplitViewController: NSSplitViewController {
             if let reports = try? await radarTask {
                 self.conflictReports = reports
                 sidebarVC.updateConflictReports(reports)
+            }
+            if let extStatus = try? await udsClient.extensionStatus() {
+                self.extensionGatewayEnabled = extStatus.enabled
+                self.extensionGatewayListenAddr = extStatus.listenAddr
+                if !extStatus.enabled {
+                    self.extensionGatewayPairingToken = nil
+                }
+                sidebarVC.updateExtensionGatewayState(
+                    enabled: extStatus.enabled,
+                    listenAddr: extStatus.listenAddr
+                )
             }
 
             if let currentId = selectedWorktreeId,
@@ -1533,6 +1612,15 @@ public final class MainSplitViewController: NSSplitViewController {
                 keywords: ["ssh", "remote", "tunnel", "远程"]
             ),
             CommandPaletteEntry(
+                id: "action:extension-pairing",
+                title: "Chrome Design Mode 配对管理...",
+                subtitle: extensionGatewayEnabled
+                    ? "当前已开启 (\(extensionGatewayListenAddr ?? "127.0.0.1"))，查看配对 Token 或关闭回零"
+                    : "按需临时开启 127.0.0.1 认证网关并生成 32B 随机配对 Token",
+                category: "扩展",
+                keywords: ["chrome", "design", "mode", "extension", "pairing", "token", "配对", "浏览器"]
+            ),
+            CommandPaletteEntry(
                 id: "action:refresh",
                 title: "刷新仓库与 Worktree 状态",
                 subtitle: "立即向 keel-daemon 同步最新状态与进程树内存",
@@ -1644,6 +1732,10 @@ public final class MainSplitViewController: NSSplitViewController {
         }
         if id == "action:remote-host" {
             openRemoteHostSheet()
+            return
+        }
+        if id == "action:extension-pairing" {
+            openExtensionPairingSheet()
             return
         }
         if id == "action:refresh" {
@@ -1861,6 +1953,292 @@ public final class MainSplitViewController: NSSplitViewController {
             alert.beginSheetModal(for: window)
         } else {
             alert.runModal()
+        }
+    }
+}
+
+// MARK: - Chrome Design Mode 原生配对管理对话框
+
+@MainActor
+private final class ExtensionPairingSheetController: NSViewController {
+    private var enabled: Bool
+    private var listenAddr: String?
+    private var pairingToken: String?
+    private let onToggleGateway: @MainActor (Bool) async throws -> ExtensionGatewayToggleResult
+
+    private let statusBadgeLabel = NSTextField(labelWithString: "")
+    private let addrField = NSTextField()
+    private let tokenField = NSTextField()
+    private let copyAddrButton = NSButton(title: "复制地址", target: nil, action: nil)
+    private let copyTokenButton = NSButton(title: "复制 Token", target: nil, action: nil)
+    private let copyPairButton = NSButton(title: "一键复制配对信息", target: nil, action: nil)
+    private let toggleButton = NSButton(title: "", target: nil, action: nil)
+    private let closeButton = NSButton(title: "关闭", target: nil, action: nil)
+    private let feedbackLabel = NSTextField(wrappingLabelWithString: "")
+    private let spinner = NSProgressIndicator()
+
+    init(
+        initialEnabled: Bool,
+        initialListenAddr: String?,
+        initialPairingToken: String?,
+        onToggleGateway: @escaping @MainActor (Bool) async throws -> ExtensionGatewayToggleResult
+    ) {
+        self.enabled = initialEnabled
+        self.listenAddr = initialListenAddr
+        self.pairingToken = initialPairingToken
+        self.onToggleGateway = onToggleGateway
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 325))
+
+        let titleLabel = NSTextField(labelWithString: "Chrome Design Mode 配对管理")
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+
+        let subtitleLabel = NSTextField(
+            wrappingLabelWithString: "默认完全关闭（0 监听端口）。按需开启后将在 127.0.0.1 随机端口提供短期 WebSocket 桥接，并严格校验 Host、Origin 与 32 字节一次性配对 Token。"
+        )
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = NSFont.systemFont(ofSize: 12)
+        subtitleLabel.textColor = .secondaryLabelColor
+
+        statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusBadgeLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+
+        let addrTitle = NSTextField(labelWithString: "监听地址:")
+        addrTitle.translatesAutoresizingMaskIntoConstraints = false
+        addrTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+        addrField.translatesAutoresizingMaskIntoConstraints = false
+        addrField.isEditable = false
+        addrField.isSelectable = true
+        addrField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        addrField.placeholderString = "未开启（当前 0 监听端口）"
+
+        copyAddrButton.translatesAutoresizingMaskIntoConstraints = false
+        copyAddrButton.bezelStyle = .rounded
+        copyAddrButton.controlSize = .small
+        copyAddrButton.target = self
+        copyAddrButton.action = #selector(handleCopyAddr)
+
+        let tokenTitle = NSTextField(labelWithString: "配对 Token:")
+        tokenTitle.translatesAutoresizingMaskIntoConstraints = false
+        tokenTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+        tokenField.translatesAutoresizingMaskIntoConstraints = false
+        tokenField.isEditable = false
+        tokenField.isSelectable = true
+        tokenField.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        tokenField.placeholderString = "开启网关后自动生成 64 位随机 Hex Token"
+
+        copyTokenButton.translatesAutoresizingMaskIntoConstraints = false
+        copyTokenButton.bezelStyle = .rounded
+        copyTokenButton.controlSize = .small
+        copyTokenButton.target = self
+        copyTokenButton.action = #selector(handleCopyToken)
+
+        let guideLabel = NSTextField(
+            wrappingLabelWithString: "Chrome 加载目录：打开 chrome://extensions → 启用「开发者模式」→ 加载已解压的扩展程序 → 选择 extensions/chrome-design-mode"
+        )
+        guideLabel.translatesAutoresizingMaskIntoConstraints = false
+        guideLabel.font = NSFont.systemFont(ofSize: 11.5)
+        guideLabel.textColor = .tertiaryLabelColor
+
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        feedbackLabel.translatesAutoresizingMaskIntoConstraints = false
+        feedbackLabel.font = NSFont.systemFont(ofSize: 11.5)
+        feedbackLabel.textColor = .secondaryLabelColor
+
+        copyPairButton.translatesAutoresizingMaskIntoConstraints = false
+        copyPairButton.bezelStyle = .rounded
+        copyPairButton.target = self
+        copyPairButton.action = #selector(handleCopyPairingBundle)
+
+        toggleButton.translatesAutoresizingMaskIntoConstraints = false
+        toggleButton.bezelStyle = .rounded
+        toggleButton.target = self
+        toggleButton.action = #selector(handleToggleGateway)
+
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.bezelStyle = .rounded
+        closeButton.keyEquivalent = "\u{1b}"
+        closeButton.target = self
+        closeButton.action = #selector(handleClose)
+
+        root.addSubview(titleLabel)
+        root.addSubview(subtitleLabel)
+        root.addSubview(statusBadgeLabel)
+        root.addSubview(addrTitle)
+        root.addSubview(addrField)
+        root.addSubview(copyAddrButton)
+        root.addSubview(tokenTitle)
+        root.addSubview(tokenField)
+        root.addSubview(copyTokenButton)
+        root.addSubview(guideLabel)
+        root.addSubview(spinner)
+        root.addSubview(feedbackLabel)
+        root.addSubview(copyPairButton)
+        root.addSubview(toggleButton)
+        root.addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            titleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+
+            statusBadgeLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            statusBadgeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
+
+            addrTitle.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            addrTitle.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 18),
+            addrTitle.widthAnchor.constraint(equalToConstant: 78),
+
+            addrField.leadingAnchor.constraint(equalTo: addrTitle.trailingAnchor, constant: 8),
+            addrField.centerYAnchor.constraint(equalTo: addrTitle.centerYAnchor),
+
+            copyAddrButton.leadingAnchor.constraint(equalTo: addrField.trailingAnchor, constant: 8),
+            copyAddrButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            copyAddrButton.centerYAnchor.constraint(equalTo: addrTitle.centerYAnchor),
+            copyAddrButton.widthAnchor.constraint(equalToConstant: 86),
+
+            tokenTitle.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            tokenTitle.topAnchor.constraint(equalTo: addrTitle.bottomAnchor, constant: 14),
+            tokenTitle.widthAnchor.constraint(equalToConstant: 78),
+
+            tokenField.leadingAnchor.constraint(equalTo: tokenTitle.trailingAnchor, constant: 8),
+            tokenField.centerYAnchor.constraint(equalTo: tokenTitle.centerYAnchor),
+
+            copyTokenButton.leadingAnchor.constraint(equalTo: tokenField.trailingAnchor, constant: 8),
+            copyTokenButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            copyTokenButton.centerYAnchor.constraint(equalTo: tokenTitle.centerYAnchor),
+            copyTokenButton.widthAnchor.constraint(equalToConstant: 86),
+
+            guideLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            guideLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            guideLabel.topAnchor.constraint(equalTo: tokenTitle.bottomAnchor, constant: 16),
+
+            spinner.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            spinner.topAnchor.constraint(equalTo: guideLabel.bottomAnchor, constant: 14),
+
+            feedbackLabel.leadingAnchor.constraint(equalTo: spinner.trailingAnchor, constant: 8),
+            feedbackLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            feedbackLabel.centerYAnchor.constraint(equalTo: spinner.centerYAnchor),
+
+            copyPairButton.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            copyPairButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
+            copyPairButton.topAnchor.constraint(greaterThanOrEqualTo: feedbackLabel.bottomAnchor, constant: 14),
+
+            closeButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            closeButton.centerYAnchor.constraint(equalTo: copyPairButton.centerYAnchor),
+
+            toggleButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -10),
+            toggleButton.centerYAnchor.constraint(equalTo: copyPairButton.centerYAnchor),
+        ])
+
+        self.view = root
+        refreshUiState()
+    }
+
+    private func refreshUiState() {
+        if enabled {
+            statusBadgeLabel.stringValue = "● Design Mode · 1 临时端口"
+            statusBadgeLabel.textColor = .systemOrange
+            addrField.stringValue = listenAddr ?? ""
+            tokenField.stringValue = pairingToken ?? ""
+            toggleButton.title = "关闭网关（回归 0 端口）"
+            toggleButton.contentTintColor = .systemRed
+            let hasInfo = !(listenAddr ?? "").isEmpty && !(pairingToken ?? "").isEmpty
+            copyAddrButton.isEnabled = !(listenAddr ?? "").isEmpty
+            copyTokenButton.isEnabled = !(pairingToken ?? "").isEmpty
+            copyPairButton.isEnabled = hasInfo
+        } else {
+            statusBadgeLabel.stringValue = "● 零端口安全模式 (0 端口)"
+            statusBadgeLabel.textColor = .systemGreen
+            addrField.stringValue = ""
+            tokenField.stringValue = ""
+            toggleButton.title = "开启扩展网关"
+            toggleButton.contentTintColor = nil
+            copyAddrButton.isEnabled = false
+            copyTokenButton.isEnabled = false
+            copyPairButton.isEnabled = false
+        }
+    }
+
+    private func copyToPasteboard(_ text: String, notice: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        feedbackLabel.textColor = .systemGreen
+        feedbackLabel.stringValue = notice
+    }
+
+    @objc private func handleCopyAddr() {
+        guard let addr = listenAddr, !addr.isEmpty else { return }
+        copyToPasteboard(addr, notice: "已复制监听地址 \(addr)")
+    }
+
+    @objc private func handleCopyToken() {
+        guard let token = pairingToken, !token.isEmpty else { return }
+        copyToPasteboard(token, notice: "已复制 64 位配对 Token")
+    }
+
+    @objc private func handleCopyPairingBundle() {
+        guard let addr = listenAddr, !addr.isEmpty,
+              let token = pairingToken, !token.isEmpty
+        else { return }
+        let bundleText = "监听地址: \(addr)\n配对 Token: \(token)"
+        copyToPasteboard(bundleText, notice: "已复制完整配对地址与 Token")
+    }
+
+    @objc private func handleToggleGateway() {
+        let targetEnabled = !enabled
+        toggleButton.isEnabled = false
+        spinner.startAnimation(nil)
+        feedbackLabel.textColor = .secondaryLabelColor
+        feedbackLabel.stringValue = targetEnabled ? "正在绑定 127.0.0.1 随机端口..." : "正在关闭网关并释放端口..."
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.spinner.stopAnimation(nil)
+                self.toggleButton.isEnabled = true
+            }
+            do {
+                let res = try await self.onToggleGateway(targetEnabled)
+                self.enabled = res.enabled
+                self.listenAddr = res.listenAddr
+                self.pairingToken = res.enabled ? res.pairingToken : nil
+                self.refreshUiState()
+                self.feedbackLabel.textColor = res.enabled ? .systemOrange : .systemGreen
+                self.feedbackLabel.stringValue = res.enabled
+                    ? "网关已开启（\(res.listenAddr ?? "-")），用完请及时关闭回归 0 端口。"
+                    : "网关已关闭，已恢复 0 监听端口绿盾安全状态。"
+            } catch {
+                self.feedbackLabel.textColor = .systemRed
+                self.feedbackLabel.stringValue = "操作失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    @objc private func handleClose() {
+        if let sheetWindow = view.window, let parent = sheetWindow.sheetParent {
+            parent.endSheet(sheetWindow)
+        } else {
+            dismiss(nil)
         }
     }
 }

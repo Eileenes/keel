@@ -666,6 +666,8 @@ public final class SidebarViewController: NSViewController {
     private var availableAgents: [AvailableAgentInfo] = []
     private var activeSocketPath: String = KeelPaths.defaultSocketPath
     private var activeRemoteHost: String?
+    private var extensionGatewayEnabled: Bool = false
+    private var extensionGatewayAddr: String?
     private weak var activePopover: NSPopover?
 
     // 交互回调
@@ -685,6 +687,8 @@ public final class SidebarViewController: NSViewController {
     public var onOpenConflictRadar: (@MainActor () -> Void)?
     public var onOpenMcpBilling: (@MainActor () -> Void)?
     public var onOpenRemoteHostSheet: (@MainActor () -> Void)?
+    public var onOpenExtensionPairing: (@MainActor () -> Void)?
+    public var onToggleExtensionGateway: (@MainActor (Bool) -> Void)?
     public var onRefreshRequested: (@MainActor () -> Void)?
     public var onJumpNextAttention: (@MainActor () -> Void)?
 
@@ -1081,6 +1085,30 @@ public final class SidebarViewController: NSViewController {
         }
     }
 
+    /// 更新顶部安全徽章状态（默认绿盾 0 端口，开启 Design Mode 时显示琥珀色 1 临时端口）
+    public func updateExtensionGatewayState(enabled: Bool, listenAddr: String?) {
+        self.extensionGatewayEnabled = enabled
+        self.extensionGatewayAddr = listenAddr
+        if enabled {
+            zeroPortBadgeButton.title = "1 临时端口"
+            zeroPortBadgeButton.image = NSImage(
+                systemSymbolName: "bolt.shield.fill",
+                accessibilityDescription: "Design Mode 临时端口"
+            )
+            zeroPortBadgeButton.contentTintColor = .systemOrange
+            let addrDesc = listenAddr ?? "127.0.0.1"
+            zeroPortBadgeButton.toolTip = "Chrome Design Mode 网关已临时开启 (\(addrDesc))，点击打开配对管理或关闭"
+        } else {
+            zeroPortBadgeButton.title = "0 端口"
+            zeroPortBadgeButton.image = NSImage(
+                systemSymbolName: "lock.shield.fill",
+                accessibilityDescription: "零端口"
+            )
+            zeroPortBadgeButton.contentTintColor = .systemGreen
+            zeroPortBadgeButton.toolTip = "0 监听端口安全模式，点击查看安全状态或配对 Chrome Design Mode"
+        }
+    }
+
     public func updateConnectionStatus(state: UdsConnectionState, socketPath: String, remoteHost: String?) {
         self.activeSocketPath = socketPath
         self.activeRemoteHost = remoteHost
@@ -1190,13 +1218,67 @@ public final class SidebarViewController: NSViewController {
     // MARK: - 顶部按钮事件
 
     @objc private func handleZeroPortBadgeClick() {
+        let menu = NSMenu()
+        let statusTitle = extensionGatewayEnabled
+            ? "Design Mode 已开启 · \(extensionGatewayAddr ?? "127.0.0.1") (1 临时端口)"
+            : "零端口安全模式生效中（0 监听 TCP/UDP 端口）"
+        let statusItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        menu.addItem(.separator())
+
+        let pairingItem = NSMenuItem(
+            title: "Chrome Design Mode 配对管理...",
+            action: #selector(menuOpenExtensionPairing),
+            keyEquivalent: ""
+        )
+        pairingItem.target = self
+        menu.addItem(pairingItem)
+
+        if extensionGatewayEnabled {
+            let closeItem = NSMenuItem(
+                title: "立即关闭网关（回归 0 端口绿盾）",
+                action: #selector(menuDisableExtensionGateway),
+                keyEquivalent: ""
+            )
+            closeItem.target = self
+            menu.addItem(closeItem)
+        }
+
+        let detailsItem = NSMenuItem(
+            title: "查看 UDS 安全基线详情",
+            action: #selector(menuShowZeroPortPopover),
+            keyEquivalent: ""
+        )
+        detailsItem.target = self
+        menu.addItem(detailsItem)
+
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: 0, y: zeroPortBadgeButton.bounds.height + 4),
+            in: zeroPortBadgeButton
+        )
+    }
+
+    @objc private func menuOpenExtensionPairing() {
+        onOpenExtensionPairing?()
+    }
+
+    @objc private func menuDisableExtensionGateway() {
+        onToggleExtensionGateway?(false)
+    }
+
+    @objc private func menuShowZeroPortPopover() {
         activePopover?.close()
         let vc = NSViewController()
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 155))
         let modeDesc = activeRemoteHost.map { "远程 SSH UDS 隧道 (\($0))" } ?? "本机 AF_UNIX Socket"
+        let portLine = extensionGatewayEnabled
+            ? "1（Design Mode 临时回环端口 \(extensionGatewayAddr ?? "")）"
+            : "0"
         let info = """
-        零端口安全架构已生效
-        • 监听 TCP/UDP 端口数：0
+        Keel 零端口安全架构状态
+        • 监听 TCP/UDP 端口数：\(portLine)
         • 通信信道：\(modeDesc)
         • Socket 路径：\(activeSocketPath)
         • Web UI 加载：keel-ui:// 内存静态协议

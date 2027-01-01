@@ -115,6 +115,11 @@ enum Commands {
         #[command(subcommand)]
         action: CheckpointAction,
     },
+    /// 管理按需启停的 Chrome Design Mode 本地网关（status / on / off）
+    Design {
+        #[command(subcommand)]
+        action: DesignAction,
+    },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
     /// 查看全局与各会话实时 Token 用量及 USD 成本账单
@@ -415,6 +420,16 @@ enum CheckpointAction {
         /// 目标快照 ID
         checkpoint_id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum DesignAction {
+    /// 查看 Chrome Design Mode 扩展网关当前状态与监听端口数
+    Status,
+    /// 临时开启 Chrome Design Mode 本地网关（绑定 127.0.0.1:0 并生成 32B 配对 Token）
+    On,
+    /// 关闭 Chrome Design Mode 本地网关并立即释放端口回归 0 监听
+    Off,
 }
 
 /// 终端 Raw Mode 守护结构体，确保任何路径退出都能恢复原始终端状态
@@ -1175,6 +1190,11 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Design { action } => match action {
+            DesignAction::Status => cmd_design_status(socket_path).await,
+            DesignAction::On => cmd_design_on(socket_path).await,
+            DesignAction::Off => cmd_design_off(socket_path).await,
+        },
         Commands::Memory => cmd_memory(socket_path).await,
         Commands::Cost => cmd_cost(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
@@ -1492,6 +1512,81 @@ async fn cmd_attach(socket_path: &Path, session_id: &str) -> Result<(), String> 
     if detached_by_user {
         println!("\r\n[keel] 已脱离会话 {session_id}（进程仍在后台运行）。");
     }
+    Ok(())
+}
+
+async fn cmd_design_status(socket_path: &Path) -> Result<(), String> {
+    let ext = rpc_call(socket_path, methods::EXTENSION_STATUS, None).await?;
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+    let enabled = ext["enabled"].as_bool().unwrap_or(false);
+    let listen_addr = ext["listen_addr"].as_str().unwrap_or("-");
+    let token_active = ext["pairing_token_active"].as_bool().unwrap_or(false);
+    let ports = info["listening_tcp_ports"].as_u64().unwrap_or(0);
+
+    println!("=== Chrome Design Mode 扩展网关状态 ===");
+    println!(
+        "  网关状态        : {}",
+        if enabled {
+            "已临时开启（Design Mode）"
+        } else {
+            "已关闭（默认零端口安全模式）"
+        }
+    );
+    println!("  监听地址        : {listen_addr}");
+    println!(
+        "  配对 Token      : {}",
+        if token_active { "已激活（32 字节随机）" } else { "未生成" }
+    );
+    println!("  TCP 监听端口数  : {ports}");
+    Ok(())
+}
+
+async fn cmd_design_on(socket_path: &Path) -> Result<(), String> {
+    let res = rpc_call(
+        socket_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": true })),
+    )
+    .await?;
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+
+    let addr = res["listen_addr"].as_str().unwrap_or("-");
+    let token = res["pairing_token"].as_str().unwrap_or("-");
+    let ports = info["listening_tcp_ports"].as_u64().unwrap_or(0);
+
+    println!("=== Chrome Design Mode 本地网关已开启 ===");
+    println!("  监听地址 (Host) : {addr}");
+    println!("  一次性配对 Token: {token}");
+    println!("  当前 TCP 端口数 : {ports}（仅限 127.0.0.1 回环 + Host/Origin 校验）");
+    println!();
+    println!("Chrome 扩展加载与配对步骤:");
+    println!("  1. 在 Chrome 地址栏打开 chrome://extensions 并启用右上角「开发者模式」；");
+    println!("  2. 点击「加载已解压的扩展程序」，选择仓库目录下的:");
+    println!("     extensions/chrome-design-mode");
+    println!("  3. 点击扩展图标，填入监听地址 `{addr}` 与上方 64 位配对 Token 即可拾取页面元素；");
+    println!("  4. 使用完毕后请执行 `keel design off` 立即释放端口回归 0 监听。");
+    Ok(())
+}
+
+async fn cmd_design_off(socket_path: &Path) -> Result<(), String> {
+    let res = rpc_call(
+        socket_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": false })),
+    )
+    .await?;
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+    let enabled = res["enabled"].as_bool().unwrap_or(false);
+    let ports = info["listening_tcp_ports"].as_u64().unwrap_or(1);
+
+    if enabled || ports != 0 {
+        return Err(format!(
+            "关闭扩展网关后端口未归零 (enabled={enabled}, listening_tcp_ports={ports})"
+        ));
+    }
+
+    println!("=== Chrome Design Mode 本地网关已关闭 ===");
+    println!("  监听端口已释放，当前 listening_tcp_ports = 0（已回归默认零端口状态）。");
     Ok(())
 }
 

@@ -10,8 +10,11 @@ import type {
   ConflictRadarReport,
   CostSummary,
   DaemonInfo,
+  DesignDispatchResult,
   DispatchAnnotationsResponse,
   EnqueuePromptResult,
+  ExtensionGatewayStatus,
+  ExtensionGatewayToggleResult,
   FeedCiResult,
   GitDiffFile,
   GitDiffResponse,
@@ -50,6 +53,17 @@ class KeelMockEngine {
     daemon_rss_bytes: 19 * MB,
     socket_path: '~/.keel/keel.sock',
     listening_tcp_ports: 0,
+  };
+
+  /** Chrome Design Mode 扩展网关状态（默认彻底关闭，0 监听端口） */
+  private extensionGateway: {
+    enabled: boolean;
+    listen_addr: string | null;
+    pairing_token: string | null;
+  } = {
+    enabled: false,
+    listen_addr: null,
+    pairing_token: null,
   };
 
   private repos: Repo[] = [
@@ -2485,10 +2499,127 @@ class KeelMockEngine {
         return { deleted: false };
       }
 
+      case 'extension.status': {
+        const status: ExtensionGatewayStatus = {
+          enabled: this.extensionGateway.enabled,
+          listen_addr: this.extensionGateway.listen_addr,
+          pairing_token_active: Boolean(this.extensionGateway.pairing_token),
+        };
+        return status;
+      }
+
+      case 'extension.toggle': {
+        const enabled = Boolean(params.enabled);
+        if (!enabled) {
+          this.extensionGateway = {
+            enabled: false,
+            listen_addr: null,
+            pairing_token: null,
+          };
+          this.daemonInfo.listening_tcp_ports = 0;
+          const res: ExtensionGatewayToggleResult = {
+            enabled: false,
+            listen_addr: null,
+          };
+          return res;
+        }
+
+        if (!this.extensionGateway.enabled) {
+          const port = 52100 + Math.floor(Math.random() * 4800);
+          this.extensionGateway = {
+            enabled: true,
+            listen_addr: `127.0.0.1:${port}`,
+            pairing_token: generateRandomPairingTokenHex(),
+          };
+          this.daemonInfo.listening_tcp_ports = 1;
+        }
+        const res: ExtensionGatewayToggleResult = {
+          enabled: true,
+          listen_addr: this.extensionGateway.listen_addr,
+          pairing_token: this.extensionGateway.pairing_token,
+        };
+        return res;
+      }
+
+      case 'design.send_context': {
+        const worktreeId = String(params.worktree_id ?? '').trim();
+        const selector = String(params.selector ?? '').trim();
+        if (!worktreeId || !selector) {
+          throw new Error('worktree_id 与 selector 不能为空');
+        }
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target || !target.session) {
+          throw new Error(`Worktree ${worktreeId} 没有可注入的活跃会话`);
+        }
+
+        this.createMockCheckpoint(
+          worktreeId,
+          'Design Mode 改动前自动快照',
+          'before_dispatch',
+        );
+
+        const dataUrl =
+          typeof params.screenshot_data_url === 'string'
+            ? params.screenshot_data_url.trim()
+            : '';
+        const screenshotPath = dataUrl
+          ? `/tmp/keel-design-${worktreeId}/capture-${Date.now()}.png`
+          : null;
+        const pageUrl = String(params.page_url ?? '');
+        const userNote = String(params.user_note ?? '');
+        const promptSent = [
+          '## Keel Chrome Design Mode 页面修改指令',
+          `- 目标 Worktree: \`${worktreeId}\``,
+          `- 页面 URL: ${pageUrl || '（未提供 URL）'}`,
+          `- CSS 选择器: \`${selector}\``,
+          screenshotPath ? `- 视口参考截图（临时隔离路径）: \`${screenshotPath}\`` : '',
+          '',
+          '### 用户修改要求',
+          userNote || '（请优化该元素样式与交互）',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        target.session.state = 'working';
+        target.session.updated_at = Date.now();
+        this.emit('event.agent_state', {
+          session_id: target.session.id,
+          worktree_id: worktreeId,
+          state: 'working',
+        });
+
+        const result: DesignDispatchResult = {
+          worktree_id: worktreeId,
+          session_id: target.session.id,
+          selector,
+          screenshot_path: screenshotPath,
+          prompt_sent: promptSent,
+        };
+        this.emit('event.design_context_received', {
+          ...result,
+          page_url: pageUrl,
+          user_note: userNote,
+          received_at: Date.now(),
+        });
+        return result;
+      }
+
       default:
         throw new Error(`Mock 引擎尚未实现 RPC 方法: ${method}`);
     }
   }
+}
+
+function generateRandomPairingTokenHex(): string {
+  const bytes = new Uint8Array(32);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export const mockEngine = new KeelMockEngine();

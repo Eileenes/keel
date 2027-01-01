@@ -214,14 +214,15 @@ struct ProtocolModelsTests {
             RpcConstants.Method.costSummary,
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
+            RpcConstants.Method.designSendContext,
             RpcConstants.Method.checkpointCreate,
             RpcConstants.Method.checkpointList,
             RpcConstants.Method.checkpointDiff,
             RpcConstants.Method.checkpointRestore,
             RpcConstants.Method.checkpointDelete,
         ];
-        #expect(allMethods.count == 49)
-        #expect(Set(allMethods).count == 49)
+        #expect(allMethods.count == 50)
+        #expect(Set(allMethods).count == 50)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -234,8 +235,9 @@ struct ProtocolModelsTests {
             RpcConstants.Event.queueUpdated,
             RpcConstants.Event.checkpointCreated,
             RpcConstants.Event.costUpdated,
+            RpcConstants.Event.designContextReceived,
         ]
-        #expect(allEvents.count == 10)
+        #expect(allEvents.count == 11)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -742,5 +744,71 @@ struct ProtocolModelsTests {
         #expect(bundle.cost?.estimatedCostUsd == 0.185)
         #expect(bundle.cost?.inputTokens == 12_400)
         #expect(bundle.cost?.source == .outputParser)
+    }
+
+    @Test("ExtensionGatewayToggleResult、ExtensionGatewayStatus 与 DesignDispatchResult 编解码往返对齐")
+    func designModeAndExtensionGatewayRoundtrip() throws {
+        let statusJson = """
+        {
+          "enabled": false,
+          "listen_addr": null,
+          "pairing_token_active": false
+        }
+        """
+        let status = try JSONDecoder().decode(ExtensionGatewayStatus.self, from: Data(statusJson.utf8))
+        #expect(status.enabled == false)
+        #expect(status.listenAddr == nil)
+        #expect(status.pairingTokenActive == false)
+
+        let toggleJson = """
+        {
+          "enabled": true,
+          "listen_addr": "127.0.0.1:52144",
+          "pairing_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+        """
+        let toggle = try JSONDecoder().decode(ExtensionGatewayToggleResult.self, from: Data(toggleJson.utf8))
+        #expect(toggle.enabled == true)
+        #expect(toggle.listenAddr == "127.0.0.1:52144")
+        #expect(toggle.pairingToken?.count == 64)
+
+        let toggleReencoded = try JSONEncoder().encode(toggle)
+        let toggleReparsed = try JSONDecoder().decode(ExtensionGatewayToggleResult.self, from: toggleReencoded)
+        #expect(toggleReparsed == toggle)
+
+        let payload = DesignContextPayload(
+            worktreeId: "wt-design-1",
+            pageUrl: "http://127.0.0.1:14010/checkout",
+            selector: "#submit-btn",
+            tagName: "button",
+            textPreview: "立即提交",
+            rect: DesignElementRect(x: 120.5, y: 340.0, width: 148.0, height: 40.0),
+            computedStyles: ["border-radius": "8px", "display": "inline-flex"],
+            htmlSnippet: "<button id=\"submit-btn\">立即提交</button>",
+            screenshotDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+            userNote: "改成祖母绿圆角"
+        )
+        let payloadData = try JSONEncoder().encode(payload)
+        let payloadDecoded = try JSONDecoder().decode(DesignContextPayload.self, from: payloadData)
+        #expect(payloadDecoded == payload)
+
+        let dispatchJson = """
+        {
+          "worktree_id": "wt-design-1",
+          "session_id": "sess-design-1",
+          "selector": "#submit-btn",
+          "screenshot_path": "/tmp/keel-design-wt-design-1/capture-1767225630000.png",
+          "prompt_sent": "## Keel Chrome Design Mode 页面修改指令"
+        }
+        """
+        let dispatchRes = try JSONDecoder().decode(DesignDispatchResult.self, from: Data(dispatchJson.utf8))
+        #expect(dispatchRes.worktreeId == "wt-design-1")
+        #expect(dispatchRes.sessionId == "sess-design-1")
+        #expect(dispatchRes.selector == "#submit-btn")
+        #expect(dispatchRes.screenshotPath == "/tmp/keel-design-wt-design-1/capture-1767225630000.png")
+
+        let dispatchReencoded = try JSONEncoder().encode(dispatchRes)
+        let dispatchReparsed = try JSONDecoder().decode(DesignDispatchResult.self, from: dispatchReencoded)
+        #expect(dispatchReparsed == dispatchRes)
     }
 }

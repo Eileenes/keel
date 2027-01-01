@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Keel Design Mode",
+  "version": "0.1.0",
+  "description": "零常驻浏览器内存的 Keel Design Mode 伴侣扩展：拾取网页元素与样式并经按需认证网关直传本地 Coding Agent",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Keel Design Mode",
+    "default_popup": "popup.html"
+  }
+}

@@ -447,6 +447,51 @@ export interface CheckpointRestoreResult {
   removed_files: number;
 }
 
+/** Chrome Design Mode 扩展网关状态（extension.status） */
+export interface ExtensionGatewayStatus {
+  enabled: boolean;
+  listen_addr: string | null;
+  pairing_token_active: boolean;
+}
+
+/** extension.toggle 按需启停本地扩展网关返回体 */
+export interface ExtensionGatewayToggleResult {
+  enabled: boolean;
+  listen_addr: string | null;
+  pairing_token?: string | null;
+}
+
+/** Chrome Design Mode 选中元素的视口矩形尺寸与位置 */
+export interface DesignElementRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Chrome Design Mode 回传给 Coding Agent 的页面元素上下文载荷 */
+export interface DesignContextPayload {
+  worktree_id: string;
+  page_url: string;
+  selector: string;
+  tag_name: string;
+  text_preview: string;
+  rect: DesignElementRect | null;
+  computed_styles: Record<string, string>;
+  html_snippet: string;
+  screenshot_data_url: string | null;
+  user_note: string;
+}
+
+/** design.send_context RPC 注入返回体 */
+export interface DesignDispatchResult {
+  worktree_id: string;
+  session_id: string;
+  selector: string;
+  screenshot_path: string | null;
+  prompt_sent: string;
+}
+
 /** 前端主导航视图标识 */
 export type ViewTab = 'kanban' | 'diff' | 'race';
 
@@ -469,7 +514,8 @@ export type KeelEventMethod =
   | 'event.race_updated'
   | 'event.queue_updated'
   | 'event.checkpoint_created'
-  | 'event.cost_updated';
+  | 'event.cost_updated'
+  | 'event.design_context_received';
 
 /** JSON-RPC 2.0 错误对象 */
 export interface RpcErrorPayload {

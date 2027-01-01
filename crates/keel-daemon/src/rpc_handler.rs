@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 49 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 50 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,9 +7,10 @@ use keel_protocol::rpc::{
     error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
 };
 use keel_protocol::{
-    AgentKind, AnnotationStatus, CheckpointTrigger, CiCheckItem, ConflictRadarReport, DiffSide,
-    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session,
-    SessionCostUsage, SyncStrategy, Worktree, WorktreeStatus,
+    AgentKind, AnnotationStatus, CheckpointTrigger, CiCheckItem, ConflictRadarReport,
+    DesignContextPayload, DesignDispatchResult, DiffSide, FeedCiResult, PermissionDecision,
+    ProcessMetrics, ReviewAnnotation, Session, SessionCostUsage, SyncStrategy, Worktree,
+    WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,7 @@ use uuid::Uuid;
 
 use crate::config;
 use crate::core::{CoreError, DaemonCore};
+use crate::design_bridge;
 use crate::extension_gateway::RpcDispatchFn;
 use crate::process_monitor::{self, now_ms};
 use crate::race_manager::RaceManager;
@@ -1202,6 +1204,98 @@ async fn handle_method(
                 .map_err(|e| internal_err(e.to_string()))?;
             Ok((
                 serde_json::to_value(res).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+
+        // ==================== Chrome Design Mode 上下文注入 ====================
+        methods::DESIGN_SEND_CONTEXT => {
+            let payload: DesignContextPayload = parse_params(params)?;
+            if payload.worktree_id.trim().is_empty() {
+                return Err(invalid_params_err("worktree_id 不能为空".to_string()));
+            }
+            if payload.selector.trim().is_empty() {
+                return Err(invalid_params_err("selector 不能为空".to_string()));
+            }
+
+            let wt = load_worktree(core, &payload.worktree_id)?;
+            let session = core
+                .store
+                .get_latest_session_for_worktree(&wt.id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| {
+                    not_found_err(format!("Worktree {} 没有可注入的活跃会话", wt.id))
+                })?;
+
+            if core.agent_tracker.is_process_exited(&session.id) {
+                return Err(invalid_params_err(format!(
+                    "Worktree {} 的会话 {} 已退出，请先启动或重启会话",
+                    wt.id, session.id
+                )));
+            }
+
+            // 改动前静默创建零污染轮次快照（失败仅记日志，不阻断主流程）
+            if let Err(err) = core.create_checkpoint(
+                &wt.id,
+                Some("Design Mode 改动前自动快照"),
+                CheckpointTrigger::BeforeDispatch,
+            ) {
+                tracing::warn!(
+                    "Design Mode 改动前自动打快照失败（不阻断主流程，wt={}）: {err}",
+                    wt.id
+                );
+            }
+
+            // 若携带视口截图，严格校验后隔离落盘至 /tmp/keel-design-<wt_id>/
+            let screenshot_path = match payload
+                .screenshot_data_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(data_url) => {
+                    let saved = design_bridge::save_design_screenshot(&wt.id, data_url)
+                        .map_err(invalid_params_err)?;
+                    Some(saved)
+                }
+                None => None,
+            };
+
+            let prompt_sent =
+                design_bridge::build_design_prompt(&payload, screenshot_path.as_deref());
+
+            core.agent_tracker
+                .dispatch_prompt(&session.id, &prompt_sent)
+                .await
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+
+            let result = DesignDispatchResult {
+                worktree_id: wt.id.clone(),
+                session_id: session.id.clone(),
+                selector: payload.selector.clone(),
+                screenshot_path: screenshot_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                prompt_sent,
+            };
+
+            core.registry.broadcast_event(
+                events::DESIGN_CONTEXT_RECEIVED,
+                &serde_json::json!({
+                    "worktree_id": result.worktree_id,
+                    "session_id": result.session_id,
+                    "selector": result.selector,
+                    "page_url": payload.page_url,
+                    "tag_name": payload.tag_name,
+                    "user_note": payload.user_note,
+                    "screenshot_path": result.screenshot_path,
+                    "prompt_sent": result.prompt_sent,
+                    "received_at": now_ms(),
+                }),
+            );
+
+            Ok((
+                serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
                 None,
             ))
         }

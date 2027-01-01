@@ -3,6 +3,8 @@
 //! 本模块中的所有数据结构均实现 `Serialize`、`Deserialize`、`Clone`、`Debug` 与 `PartialEq`，
 //! 供 Daemon、CLI、macOS 原生客户端与 Web UI 共享使用。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// 支持托管的编程 Agent 类型
@@ -898,6 +900,67 @@ pub struct CheckpointRestoreResult {
     pub removed_files: usize,
 }
 
+/// Chrome Design Mode 选中元素的视口矩形尺寸与位置
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignElementRect {
+    /// 相对视口左上角的 X 坐标（像素）
+    pub x: f64,
+    /// 相对视口左上角的 Y 坐标（像素）
+    pub y: f64,
+    /// 元素渲染宽度（像素）
+    pub width: f64,
+    /// 元素渲染高度（像素）
+    pub height: f64,
+}
+
+/// Chrome Design Mode 回传给本地 Coding Agent 的页面元素上下文载荷
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignContextPayload {
+    /// 目标 Worktree 唯一标识
+    pub worktree_id: String,
+    /// 所在网页完整 URL
+    #[serde(default)]
+    pub page_url: String,
+    /// 目标元素稳定 CSS 选择器
+    pub selector: String,
+    /// 元素标签名（如 `button`、`div`）
+    #[serde(default)]
+    pub tag_name: String,
+    /// 元素内部文本摘要预览
+    #[serde(default)]
+    pub text_preview: String,
+    /// 元素在视口中的矩形坐标与尺寸（可选）
+    #[serde(default)]
+    pub rect: Option<DesignElementRect>,
+    /// 过滤降噪后的关键计算样式映射表
+    #[serde(default)]
+    pub computed_styles: BTreeMap<String, String>,
+    /// 已清理脚本与内联事件后的 HTML 片段
+    #[serde(default)]
+    pub html_snippet: String,
+    /// 可选的视口 PNG 截图 Data URL（`data:image/png;base64,...`）
+    #[serde(default)]
+    pub screenshot_data_url: Option<String>,
+    /// 用户补充的自然语言修改要求
+    #[serde(default)]
+    pub user_note: String,
+}
+
+/// `design.send_context` RPC 返回结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignDispatchResult {
+    /// 目标 Worktree ID
+    pub worktree_id: String,
+    /// 接收指令的 Agent 会话 ID
+    pub session_id: String,
+    /// 目标元素 CSS 选择器
+    pub selector: String,
+    /// 隔离保存的临时截图本地路径（`/tmp/keel-design-...`，无截图时为 `None`）
+    pub screenshot_path: Option<String>,
+    /// 实际注入目标会话的结构化提示词正文
+    pub prompt_sent: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,5 +1416,63 @@ resume_arg = "--restore"
         assert_eq!(legacy_entry.output_tokens, 0);
         assert_eq!(legacy_entry.cache_read_tokens, 0);
         assert_eq!(legacy_entry.estimated_cost_usd, Some(0.05));
+    }
+
+    #[test]
+    fn test_design_mode_models_roundtrip() {
+        let mut styles = BTreeMap::new();
+        styles.insert("background-color".to_string(), "rgb(16, 185, 129)".to_string());
+        styles.insert("border-radius".to_string(), "8px".to_string());
+        styles.insert("display".to_string(), "inline-flex".to_string());
+
+        let payload = DesignContextPayload {
+            worktree_id: "wt-design-1".to_string(),
+            page_url: "http://127.0.0.1:14010/dashboard".to_string(),
+            selector: "#submit-btn".to_string(),
+            tag_name: "button".to_string(),
+            text_preview: "立即提交".to_string(),
+            rect: Some(DesignElementRect {
+                x: 120.5,
+                y: 340.0,
+                width: 148.0,
+                height: 40.0,
+            }),
+            computed_styles: styles,
+            html_snippet: "<button id=\"submit-btn\">立即提交</button>".to_string(),
+            screenshot_data_url: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+            user_note: "请调整按钮为祖母绿渐变并增加禁用态 loading 动画".to_string(),
+        };
+
+        let payload_json =
+            serde_json::to_string(&payload).expect("序列化 DesignContextPayload 失败");
+        let payload_back: DesignContextPayload =
+            serde_json::from_str(&payload_json).expect("反序列化 DesignContextPayload 失败");
+        assert_eq!(payload_back, payload);
+
+        // 验证可选字段省略时的默认兼容性
+        let minimal_json = r#"{
+            "worktree_id": "wt-design-2",
+            "selector": ".hero-card"
+        }"#;
+        let minimal: DesignContextPayload =
+            serde_json::from_str(minimal_json).expect("反序列化最小 DesignContextPayload 失败");
+        assert_eq!(minimal.worktree_id, "wt-design-2");
+        assert_eq!(minimal.selector, ".hero-card");
+        assert_eq!(minimal.rect, None);
+        assert!(minimal.computed_styles.is_empty());
+        assert_eq!(minimal.screenshot_data_url, None);
+
+        let result = DesignDispatchResult {
+            worktree_id: "wt-design-1".to_string(),
+            session_id: "sess-design-1".to_string(),
+            selector: "#submit-btn".to_string(),
+            screenshot_path: Some("/tmp/keel-design-wt-design-1/capture-1767225600000.png".to_string()),
+            prompt_sent: "## Keel Chrome Design Mode 页面修改指令\n...".to_string(),
+        };
+        let res_json =
+            serde_json::to_string(&result).expect("序列化 DesignDispatchResult 失败");
+        let res_back: DesignDispatchResult =
+            serde_json::from_str(&res_json).expect("反序列化 DesignDispatchResult 失败");
+        assert_eq!(res_back, result);
     }
 }

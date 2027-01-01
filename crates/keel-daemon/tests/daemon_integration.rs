@@ -23,9 +23,9 @@ use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, CheckpointRestoreResult,
-    CheckpointTrigger, ConflictRadarReport, CostSummary, DiffSide, FeedCiResult, GitDiffResponse,
-    QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus, SessionCostUsage, SyncStrategy,
-    VerifyStatus, WorktreeCheckpoint, WorktreeSyncResult,
+    CheckpointTrigger, ConflictRadarReport, CostSummary, DesignDispatchResult, DiffSide,
+    FeedCiResult, GitDiffResponse, QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus,
+    SessionCostUsage, SyncStrategy, VerifyStatus, WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -2784,6 +2784,293 @@ sleep 0.2
         )
         .await;
     }
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 16：Chrome Design Mode 按需网关配对、零仓库污染截图、PTY 注入与回零验证
+// =========================================================================
+#[tokio::test]
+async fn test_16_design_mode_gateway_pairing_and_dispatch() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("design-mode.sock");
+    let db_path = dir.path().join("design-mode.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 1) 默认启动 extension.status 为 disabled，且监听 TCP 端口数为 0
+    let st0 = rpc_call_once(&sock_path, methods::EXTENSION_STATUS, None).await;
+    assert_eq!(st0["enabled"], json!(false));
+    assert_eq!(st0["listen_addr"], Value::Null);
+    assert_eq!(st0["pairing_token_active"], json!(false));
+
+    let info0 = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info0["listening_tcp_ports"], json!(0));
+
+    // 注册仓库并创建带 PTY 输入捕获的 Worktree 会话
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let captured_path = dir.path().join("design_prompt_captured.txt");
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-design-mode",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", format!("cat >> {}; sleep 3", captured_path.to_string_lossy())],
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_id = wt_res["session"]["id"].as_str().unwrap().to_string();
+
+    // 订阅 UDS 广播事件流以验证 event.design_context_received 推送
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    // 2) 开启按需网关并校验 listen_addr 与 64 位 hex 随机配对 Token
+    let toggle_on = rpc_call_once(
+        &sock_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(toggle_on["enabled"], json!(true));
+    let listen_addr = toggle_on["listen_addr"].as_str().unwrap().to_string();
+    let pairing_token = toggle_on["pairing_token"].as_str().unwrap().to_string();
+    assert!(listen_addr.starts_with("127.0.0.1:"));
+    assert_eq!(pairing_token.len(), 64);
+    assert!(pairing_token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let info_on = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info_on["listening_tcp_ports"], json!(1));
+
+    // 3) 模拟真实 Chrome 扩展握手校验：非法 Origin 必被拒绝
+    let mut evil_req = format!("ws://{listen_addr}/?token={pairing_token}")
+        .into_client_request()
+        .unwrap();
+    evil_req
+        .headers_mut()
+        .insert("Origin", "https://evil.attacker.example".parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(evil_req).await.is_err(),
+        "非法 Origin 必须被 ExtensionGateway 拒绝"
+    );
+
+    // 合法 chrome-extension:// Origin + ?token= 成功连接
+    let mut ok_req = format!("ws://{listen_addr}/?token={pairing_token}")
+        .into_client_request()
+        .unwrap();
+    ok_req
+        .headers_mut()
+        .insert("Origin", "chrome-extension://keeltestext123".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ok_req)
+        .await
+        .expect("合法 chrome-extension Origin 握手失败");
+
+    // 3a) 通过网关调用 worktree.list 验证目标 Worktree 可见
+    let list_req = RpcRequest::new(
+        RpcId::Number(101),
+        methods::WORKTREE_LIST,
+        Some(json!({ "include_archived": false })),
+    );
+    ws.send(Message::Text(serde_json::to_string(&list_req).unwrap().into()))
+        .await
+        .unwrap();
+    let list_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("等待 WS worktree.list 响应超时")
+        .unwrap()
+        .unwrap();
+    let list_resp: RpcResponse = serde_json::from_str(&list_msg.into_text().unwrap()).unwrap();
+    assert_eq!(list_resp.id, Some(RpcId::Number(101)));
+    assert!(list_resp.error.is_none());
+    let ws_worktrees = list_resp.result.unwrap()["worktrees"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        ws_worktrees.iter().any(|w| w["worktree"]["id"] == json!(wt_id)),
+        "通过 ExtensionGateway 查询 worktree.list 应当包含 {wt_id}"
+    );
+
+    // 3b) 通过网关调用 design.send_context（携带 1x1 合法 PNG base64、选择器、样式与中文意见）
+    let valid_1x1_png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let user_note = "请把提交按钮改成祖母绿圆角并增加加载中禁用态";
+    let design_req = RpcRequest::new(
+        RpcId::Number(102),
+        methods::DESIGN_SEND_CONTEXT,
+        Some(json!({
+            "worktree_id": wt_id,
+            "page_url": "http://127.0.0.1:14010/checkout",
+            "selector": "#submit-btn",
+            "tag_name": "button",
+            "text_preview": "确认支付",
+            "rect": { "x": 420.0, "y": 512.5, "width": 160.0, "height": 44.0 },
+            "computed_styles": {
+                "background-color": "rgb(39, 39, 42)",
+                "border-radius": "6px",
+                "display": "inline-flex"
+            },
+            "html_snippet": "<button id=\"submit-btn\" class=\"btn\">确认支付</button>",
+            "screenshot_data_url": valid_1x1_png_data_url,
+            "user_note": user_note
+        })),
+    );
+    ws.send(Message::Text(serde_json::to_string(&design_req).unwrap().into()))
+        .await
+        .unwrap();
+
+    let design_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("等待 WS design.send_context 响应超时")
+        .unwrap()
+        .unwrap();
+    let design_resp: RpcResponse =
+        serde_json::from_str(&design_msg.into_text().unwrap()).unwrap();
+    assert_eq!(design_resp.id, Some(RpcId::Number(102)));
+    assert!(
+        design_resp.error.is_none(),
+        "design.send_context 不应失败: {:?}",
+        design_resp.error
+    );
+
+    let dispatch_res: DesignDispatchResult =
+        serde_json::from_value(design_resp.result.unwrap()).expect("解析 DesignDispatchResult 失败");
+    assert_eq!(dispatch_res.worktree_id, wt_id);
+    assert_eq!(dispatch_res.session_id, sess_id);
+    assert_eq!(dispatch_res.selector, "#submit-btn");
+
+    // 验证截图保存在 /tmp/keel-design-... 且具备 PNG 魔数
+    let shot_path_str = dispatch_res
+        .screenshot_path
+        .as_ref()
+        .expect("携带 screenshot_data_url 时应当返回 screenshot_path");
+    assert!(
+        shot_path_str.starts_with("/tmp/keel-design-"),
+        "截图必须隔离在 /tmp/keel-design-...，实际: {shot_path_str}"
+    );
+    let shot_path = PathBuf::from(shot_path_str);
+    assert!(shot_path.exists(), "临时截图文件必须真实存在");
+    let shot_bytes = fs::read(&shot_path).unwrap();
+    assert_eq!(&shot_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 验证目标 Git 工作区保持 0 脏文件（零仓库污染）
+    let git_st = rpc_call_once(
+        &sock_path,
+        methods::GIT_STATUS,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert!(
+        git_st["files"].as_array().unwrap().is_empty(),
+        "Design Mode 截图绝不能写入 Git 工作区污染 git.status，实际: {:?}",
+        git_st["files"]
+    );
+
+    // 验证自动创建了改动前快照
+    let cps_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    let cps: Vec<WorktreeCheckpoint> =
+        serde_json::from_value(cps_val["checkpoints"].clone()).unwrap();
+    assert!(
+        cps.iter()
+            .any(|c| c.trigger == CheckpointTrigger::BeforeDispatch && c.label.contains("Design Mode")),
+        "design.send_context 应当静默创建 BeforeDispatch 快照"
+    );
+
+    // 验证目标 Agent PTY 真实收到了结构化 Design Mode 修改指令
+    let mut captured_text = String::new();
+    let pty_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < pty_deadline {
+        if let Ok(txt) = fs::read_to_string(&captured_path) {
+            captured_text = txt;
+            if captured_text.contains(user_note) && captured_text.contains(shot_path_str) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        captured_text.contains("Keel Chrome Design Mode"),
+        "PTY stdin 应收到结构化 Design Mode 提示词，实际: {captured_text}"
+    );
+    assert!(captured_text.contains("http://127.0.0.1:14010/checkout"));
+    assert!(captured_text.contains("#submit-btn"));
+    assert!(captured_text.contains(shot_path_str));
+    assert!(captured_text.contains(user_note));
+
+    // 验证 UDS 订阅客户端收到 event.design_context_received 实时推送
+    let mut saw_design_event = false;
+    let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < ev_deadline {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.design_context_received"
+                    && v["params"]["worktree_id"] == json!(wt_id)
+                    && v["params"]["selector"] == json!("#submit-btn")
+                {
+                    saw_design_event = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_design_event,
+        "UDS 订阅客户端必须收到 event.design_context_received 推送"
+    );
+
+    let _ = ws.close(None).await;
+
+    // 4) 关闭网关后立即恢复 0 监听端口状态并拒绝原端口 TCP 连接
+    let toggle_off = rpc_call_once(
+        &sock_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(toggle_off["enabled"], json!(false));
+    assert_eq!(toggle_off["listen_addr"], Value::Null);
+
+    let st_off = rpc_call_once(&sock_path, methods::EXTENSION_STATUS, None).await;
+    assert_eq!(st_off["enabled"], json!(false));
+
+    let info_off = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info_off["listening_tcp_ports"], json!(0));
+    assert!(
+        tokio::net::TcpStream::connect(&listen_addr).await.is_err(),
+        "关闭网关后端口 {listen_addr} 必须立刻释放"
+    );
+
+    // 清理临时截图目录与 Worktree
+    if let Some(parent) = shot_path.parent() {
+        let _ = fs::remove_dir_all(parent);
+    }
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
     inst.shutdown().await;
 }
 
