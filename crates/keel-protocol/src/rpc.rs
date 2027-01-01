@@ -35,6 +35,8 @@ pub mod methods {
     pub const WORKTREE_LIST: &str = "worktree.list";
     pub const WORKTREE_CREATE: &str = "worktree.create";
     pub const WORKTREE_ARCHIVE: &str = "worktree.archive";
+    pub const WORKTREE_CONFLICT_RADAR: &str = "worktree.conflict_radar";
+    pub const WORKTREE_SYNC_BASE: &str = "worktree.sync_base";
 
     // Agent 会话生命周期与 PTY 流挂载
     pub const SESSION_SPAWN: &str = "session.spawn";
@@ -271,6 +273,8 @@ mod tests {
             methods::WORKTREE_LIST,
             methods::WORKTREE_CREATE,
             methods::WORKTREE_ARCHIVE,
+            methods::WORKTREE_CONFLICT_RADAR,
+            methods::WORKTREE_SYNC_BASE,
             methods::SESSION_SPAWN,
             methods::SESSION_ATTACH,
             methods::SESSION_DETACH,
@@ -296,7 +300,7 @@ mod tests {
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
         ];
-        assert_eq!(all_methods.len(), 32);
+        assert_eq!(all_methods.len(), 34);
         for m in all_methods {
             assert!(m.contains('.'));
         }

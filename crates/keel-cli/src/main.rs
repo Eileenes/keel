@@ -16,7 +16,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
-use keel_protocol::AgentKind;
+use keel_protocol::{AgentKind, ConflictRadarReport, SyncStrategy, WorktreeSyncResult};
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
@@ -74,7 +74,7 @@ enum Commands {
         #[command(subcommand)]
         action: RepoAction,
     },
-    /// 管理隔离 Worktree（ls / create / archive）
+    /// 管理隔离 Worktree（ls / create / archive / conflicts / sync）
     Wt {
         #[command(subcommand)]
         action: WtAction,
@@ -153,6 +153,21 @@ impl From<CliAgentKind> for AgentKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSyncStrategy {
+    Rebase,
+    Merge,
+}
+
+impl From<CliSyncStrategy> for SyncStrategy {
+    fn from(value: CliSyncStrategy) -> Self {
+        match value {
+            CliSyncStrategy::Rebase => SyncStrategy::Rebase,
+            CliSyncStrategy::Merge => SyncStrategy::Merge,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum WtAction {
     /// 列出 Worktree 与关联会话状态
@@ -190,6 +205,19 @@ enum WtAction {
         /// 同时删除关联分支
         #[arg(long)]
         delete_branch: bool,
+    },
+    /// 扫描跨 Worktree 同文件修改冲突雷达
+    Conflicts {
+        /// 可选按仓库 ID 筛选
+        repo_id: Option<String>,
+    },
+    /// 将 Worktree 安全同步至基准分支（冲突时自动 --abort 回滚保持干净）
+    Sync {
+        /// Worktree ID
+        wt_id: String,
+        /// 同步策略（rebase 或 merge）
+        #[arg(long, value_enum, default_value_t = CliSyncStrategy::Rebase)]
+        strategy: CliSyncStrategy,
     },
 }
 
@@ -444,6 +472,95 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                     res["archived"].as_bool().unwrap_or(false),
                     killed
                 );
+                Ok(())
+            }
+            WtAction::Conflicts { repo_id } => {
+                let params = repo_id.map(|id| json!({ "repo_id": id }));
+                let res = rpc_call(socket_path, methods::WORKTREE_CONFLICT_RADAR, params).await?;
+                let reports: Vec<ConflictRadarReport> =
+                    serde_json::from_value(res["reports"].clone())
+                        .map_err(|e| format!("解析冲突雷达报告失败: {e}"))?;
+                if reports.is_empty() {
+                    println!("暂无已注册仓库可供扫描。");
+                    return Ok(());
+                }
+                for report in reports {
+                    println!(
+                        "=== 冲突雷达 | 仓库: {} | 已扫描活跃 Worktree: {} ===",
+                        report.repo_id, report.scanned_worktrees
+                    );
+                    if report.conflicts.is_empty() {
+                        println!("  [安全] 未检测到跨 Worktree 同文件撞车。");
+                    } else {
+                        for conflict in report.conflicts {
+                            println!(
+                                "  [冲突预警] {} ({} 个 Worktree)",
+                                conflict.file_path,
+                                conflict.worktree_ids.len()
+                            );
+                            for (wt_id, branch) in
+                                conflict.worktree_ids.iter().zip(conflict.branches.iter())
+                            {
+                                println!("    - 分支: {branch} (wt_id={wt_id})");
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            WtAction::Sync { wt_id, strategy } => {
+                let sync_strategy: SyncStrategy = strategy.into();
+                let res = rpc_call(
+                    socket_path,
+                    methods::WORKTREE_SYNC_BASE,
+                    Some(json!({
+                        "worktree_id": wt_id,
+                        "strategy": sync_strategy,
+                    })),
+                )
+                .await?;
+                let sync_res: WorktreeSyncResult = serde_json::from_value(res)
+                    .map_err(|e| format!("解析同步结果失败: {e}"))?;
+                let strategy_name = match sync_res.strategy {
+                    SyncStrategy::Rebase => "rebase",
+                    SyncStrategy::Merge => "merge",
+                };
+                if sync_res.synced {
+                    if sync_res.already_up_to_date {
+                        println!(
+                            "[已是最新] wt={} base={} strategy={} head={}\n  {}",
+                            sync_res.worktree_id,
+                            sync_res.base_ref,
+                            strategy_name,
+                            sync_res.new_head,
+                            sync_res.message
+                        );
+                    } else {
+                        println!(
+                            "[同步成功] wt={} base={} strategy={} new_head={}\n  {}",
+                            sync_res.worktree_id,
+                            sync_res.base_ref,
+                            strategy_name,
+                            sync_res.new_head,
+                            sync_res.message
+                        );
+                    }
+                } else {
+                    println!(
+                        "[未完成/已回滚] wt={} base={} strategy={} head={}\n  {}",
+                        sync_res.worktree_id,
+                        sync_res.base_ref,
+                        strategy_name,
+                        sync_res.new_head,
+                        sync_res.message
+                    );
+                    if !sync_res.conflict_files.is_empty() {
+                        println!("  冲突文件清单（工作区已自动 --abort 回滚保持干净）:");
+                        for f in &sync_res.conflict_files {
+                            println!("    - {f}");
+                        }
+                    }
+                }
                 Ok(())
             }
         },

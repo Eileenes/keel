@@ -9,14 +9,17 @@ import {
   FolderGit2,
   GitBranch,
   GitCompare,
+  GitMerge,
   MessageSquare,
   Pause,
   Play,
+  Radar,
   RefreshCw,
   Search,
   ShieldAlert,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   formatBytes,
@@ -26,10 +29,13 @@ import {
 } from '../../lib/format';
 import type {
   AgentState,
+  ConflictRadarReport,
   GlobalMemorySummary,
   PermissionDecision,
   PermissionRequest,
   Repo,
+  SyncStrategy,
+  WorktreeFileConflict,
   WorktreeListItem,
 } from '../../lib/types';
 import { McpMemoryLedger } from './McpMemoryLedger';
@@ -38,11 +44,13 @@ interface WorkspaceBoardProps {
   repos: Repo[];
   worktrees: WorktreeListItem[];
   memorySummary: GlobalMemorySummary | null;
+  conflictReports: ConflictRadarReport[];
   pendingPermissions: PermissionRequest[];
   loading: boolean;
   onRefresh: () => void;
   onSuspendSession: (sessionId: string) => Promise<void>;
   onResumeSession: (sessionId: string) => Promise<void>;
+  onSyncWorktreeBase: (worktreeId: string, strategy?: SyncStrategy) => Promise<void>;
   onRespondPermission: (
     requestId: string,
     decision: PermissionDecision,
@@ -94,11 +102,13 @@ export function WorkspaceBoard({
   repos,
   worktrees,
   memorySummary,
+  conflictReports,
   pendingPermissions,
   loading,
   onRefresh,
   onSuspendSession,
   onResumeSession,
+  onSyncWorktreeBase,
   onRespondPermission,
   onOpenDiff,
   onFocusTerminal,
@@ -106,6 +116,7 @@ export function WorkspaceBoard({
   const [selectedRepoId, setSelectedRepoId] = useState<string>('all');
   const [searchText, setSearchText] = useState('');
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [busySyncWtId, setBusySyncWtId] = useState<string | null>(null);
   const [busyPermissionId, setBusyPermissionId] = useState<string | null>(null);
   const [expandedProcessWt, setExpandedProcessWt] = useState<Record<string, boolean>>({});
 
@@ -147,6 +158,31 @@ export function WorkspaceBoard({
       setBusySessionId(null);
     }
   };
+
+  const handleSyncBase = async (worktreeId: string) => {
+    setBusySyncWtId(worktreeId);
+    try {
+      await onSyncWorktreeBase(worktreeId, 'rebase');
+    } finally {
+      setBusySyncWtId(null);
+    }
+  };
+
+  // 根据仓库筛选器聚合当前视图的跨 Worktree 冲突雷达明细
+  const radarSummary = useMemo(() => {
+    const relevant =
+      selectedRepoId === 'all'
+        ? conflictReports
+        : conflictReports.filter((r) => r.repo_id === selectedRepoId);
+    const scannedWorktrees = relevant.reduce((sum, r) => sum + r.scanned_worktrees, 0);
+    const items: Array<{ repoId: string; conflict: WorktreeFileConflict }> = [];
+    for (const report of relevant) {
+      for (const conflict of report.conflicts) {
+        items.push({ repoId: report.repo_id, conflict });
+      }
+    }
+    return { scannedWorktrees, items };
+  }, [conflictReports, selectedRepoId]);
 
   const handlePermissionDecision = async (
     reqId: string,
@@ -238,6 +274,104 @@ export function WorkspaceBoard({
 
       {/* 全局内存与重复 MCP Server 账单横幅 */}
       <McpMemoryLedger summary={memorySummary} worktrees={worktrees} />
+
+      {/* 跨 Worktree 冲突雷达预警卡片 */}
+      <section
+        className={`rounded-xl border backdrop-blur-sm ${
+          radarSummary.items.length > 0
+            ? 'border-rose-500/35 bg-rose-950/20'
+            : 'border-zinc-800/80 bg-zinc-900/50'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+          <div className="flex items-center gap-2.5">
+            <div
+              className={`flex h-7 w-7 items-center justify-center rounded-lg border ${
+                radarSummary.items.length > 0
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                  : 'border-zinc-700/70 bg-zinc-800/80 text-emerald-400'
+              }`}
+            >
+              <Radar className="h-3.5 w-3.5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xs font-semibold tracking-wide text-zinc-100">
+                  跨 Worktree 冲突雷达
+                </h2>
+                <span className="rounded border border-zinc-700/80 bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                  已扫描 {radarSummary.scannedWorktrees} 个活跃 Worktree
+                </span>
+                {radarSummary.items.length > 0 ? (
+                  <span className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-200">
+                    <Zap className="h-3 w-3 text-rose-400" />
+                    {radarSummary.items.length} 个文件撞车
+                  </span>
+                ) : (
+                  <span className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                    无跨分支同文件撞车
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {radarSummary.items.length > 0 && (
+          <div className="space-y-2 border-t border-rose-500/20 bg-zinc-950/45 px-4 py-2.5">
+            {radarSummary.items.map(({ repoId, conflict }) => {
+              const repo = repoMap.get(repoId);
+              const firstWtId = conflict.worktree_ids[0];
+              return (
+                <div
+                  key={`${repoId}:${conflict.file_path}`}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {repo && (
+                        <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          {repo.name}
+                        </span>
+                      )}
+                      <code className="truncate font-mono text-xs font-medium text-rose-100">
+                        {conflict.file_path}
+                      </code>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {conflict.worktree_ids.map((wtId, idx) => {
+                        const branch = conflict.branches[idx] ?? wtId;
+                        return (
+                          <button
+                            key={wtId}
+                            type="button"
+                            onClick={() => onOpenDiff(wtId)}
+                            title={`点击打开分支 ${branch} 的 Diff 审阅`}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-200 transition hover:border-amber-400/60 hover:bg-amber-500/20"
+                          >
+                            <GitBranch className="h-2.5 w-2.5" />
+                            {branch}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {firstWtId && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDiff(firstWtId)}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-100 transition hover:border-rose-400/60 hover:bg-rose-500/25"
+                    >
+                      <GitCompare className="h-3 w-3 text-rose-300" />
+                      点开 Diff
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* 筛选与工具栏 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -337,6 +471,7 @@ export function WorkspaceBoard({
                     const safeRss = Math.max(totalRss, 1);
                     const isSuspended = state === 'suspended';
                     const isBusy = session ? busySessionId === session.id : false;
+                    const isSyncing = busySyncWtId === worktree.id;
                     const showProcs = Boolean(expandedProcessWt[worktree.id]);
                     const procCount = metrics?.processes.length ?? 0;
                     const dirtyFilesCount = item.dirty_files_count ?? 0;
@@ -509,7 +644,7 @@ export function WorkspaceBoard({
                         )}
 
                         {/* 卡片操作区 */}
-                        <div className="mt-3 flex items-center gap-1.5 border-t border-zinc-800/70 pt-2.5">
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-zinc-800/70 pt-2.5">
                           <button
                             type="button"
                             onClick={() => onOpenDiff(worktree.id)}
@@ -527,6 +662,18 @@ export function WorkspaceBoard({
                           >
                             <Terminal className="h-3 w-3 text-emerald-400" />
                             终端
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSyncing}
+                            onClick={() => void handleSyncBase(worktree.id)}
+                            title={`安全同步基准分支 ${worktree.base_ref}（遇到冲突自动 --abort 回滚）`}
+                            className="inline-flex items-center justify-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-800/65 px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-emerald-500/40 hover:text-emerald-200 disabled:opacity-50"
+                          >
+                            <GitMerge
+                              className={`h-3 w-3 text-emerald-400 ${isSyncing ? 'animate-pulse' : ''}`}
+                            />
+                            {isSyncing ? '同步中...' : '同步主分支'}
                           </button>
                           {session && (
                             <button

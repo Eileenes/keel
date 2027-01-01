@@ -582,6 +582,7 @@ public final class SidebarViewController: NSViewController {
     private let daemonRssLabel = NSTextField(labelWithString: "Daemon: -- MB")
     private let connectionStatusLabel = NSTextField(labelWithString: "本机 UDS")
     private let duplicateMcpButton = NSButton(title: "", target: nil, action: nil)
+    private let conflictRadarButton = NSButton(title: "", target: nil, action: nil)
     private let attentionPillButton = NSButton(title: "", target: nil, action: nil)
 
     private let addRepoButton = NSButton(title: "+ 仓库", target: nil, action: nil)
@@ -597,6 +598,7 @@ public final class SidebarViewController: NSViewController {
     private var repos: [Repo] = []
     private var bundles: [WorktreeBundle] = []
     private var memorySummary: GlobalMemorySummary?
+    private var conflictReports: [ConflictRadarReport] = []
     private var activeSocketPath: String = KeelPaths.defaultSocketPath
     private var activeRemoteHost: String?
     private weak var activePopover: NSPopover?
@@ -612,6 +614,8 @@ public final class SidebarViewController: NSViewController {
     public var onResumeSession: (@MainActor (WorktreeBundle) -> Void)?
     public var onArchiveWorktree: (@MainActor (WorktreeBundle) -> Void)?
     public var onOpenDiffReview: (@MainActor (WorktreeBundle) -> Void)?
+    public var onSyncWorktreeBase: (@MainActor (WorktreeBundle, SyncStrategy) -> Void)?
+    public var onOpenConflictRadar: (@MainActor () -> Void)?
     public var onOpenMcpBilling: (@MainActor () -> Void)?
     public var onOpenRemoteHostSheet: (@MainActor () -> Void)?
     public var onRefreshRequested: (@MainActor () -> Void)?
@@ -662,6 +666,19 @@ public final class SidebarViewController: NSViewController {
         duplicateMcpButton.action = #selector(handleDuplicateMcpClick)
         duplicateMcpButton.toolTip = "发现重复运行的 MCP Server，点击打开看板账单"
 
+        conflictRadarButton.translatesAutoresizingMaskIntoConstraints = false
+        conflictRadarButton.isHidden = true
+        conflictRadarButton.bezelStyle = .recessed
+        conflictRadarButton.controlSize = .small
+        conflictRadarButton.wantsLayer = true
+        conflictRadarButton.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
+        conflictRadarButton.layer?.cornerRadius = 10
+        conflictRadarButton.contentTintColor = .systemRed
+        conflictRadarButton.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        conflictRadarButton.target = self
+        conflictRadarButton.action = #selector(handleConflictRadarClick)
+        conflictRadarButton.toolTip = "检测到跨 Worktree 同文件撞车，点击在看板中查看冲突雷达"
+
         attentionPillButton.translatesAutoresizingMaskIntoConstraints = false
         attentionPillButton.isHidden = true
         attentionPillButton.bezelStyle = .recessed
@@ -702,7 +719,7 @@ public final class SidebarViewController: NSViewController {
         actionRow.spacing = 6
         actionRow.distribution = .fillProportionally
 
-        let headerActionsStack = NSStackView(views: [attentionPillButton, duplicateMcpButton, actionRow])
+        let headerActionsStack = NSStackView(views: [conflictRadarButton, attentionPillButton, duplicateMcpButton, actionRow])
         headerActionsStack.translatesAutoresizingMaskIntoConstraints = false
         headerActionsStack.orientation = .vertical
         headerActionsStack.alignment = .leading
@@ -766,6 +783,7 @@ public final class SidebarViewController: NSViewController {
             headerActionsStack.topAnchor.constraint(equalTo: daemonRssLabel.bottomAnchor, constant: 8),
             headerActionsStack.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor),
 
+            conflictRadarButton.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
             attentionPillButton.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
             duplicateMcpButton.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
             actionRow.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
@@ -835,6 +853,22 @@ public final class SidebarViewController: NSViewController {
                 openAnnotationsCount: old.openAnnotationsCount
             )
             updateWorktreeNodeInPlace(worktreeId: event.worktreeId, with: bundles[idx])
+        }
+    }
+
+    /// 更新顶部「⚡ 冲突雷达 (N 文件)」告警胶囊（无冲突时自动隐藏）
+    public func updateConflictReports(_ reports: [ConflictRadarReport]) {
+        self.conflictReports = reports
+        let allConflicts = reports.flatMap(\.conflicts)
+        if allConflicts.isEmpty {
+            conflictRadarButton.title = ""
+            conflictRadarButton.isHidden = true
+            conflictRadarButton.toolTip = "跨 Worktree 冲突雷达：未发现撞车文件"
+        } else {
+            conflictRadarButton.title = "⚡ 冲突雷达 (\(allConflicts.count) 文件)"
+            conflictRadarButton.isHidden = false
+            let preview = allConflicts.prefix(3).map(\.filePath).joined(separator: ", ")
+            conflictRadarButton.toolTip = "检测到 \(allConflicts.count) 个撞车文件（\(preview)），点击跳转看板查看冲突雷达"
         }
     }
 
@@ -1007,6 +1041,10 @@ public final class SidebarViewController: NSViewController {
         onOpenMcpBilling?()
     }
 
+    @objc private func handleConflictRadarClick() {
+        onOpenConflictRadar?()
+    }
+
     @objc private func handleAttentionPillClick() {
         onJumpNextAttention?()
     }
@@ -1078,6 +1116,11 @@ public final class SidebarViewController: NSViewController {
     @objc private func menuOpenDiffReview(_ sender: NSMenuItem) {
         guard let bundle = sender.representedObject as? WorktreeBundle else { return }
         onOpenDiffReview?(bundle)
+    }
+
+    @objc private func menuSyncWorktreeBase(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSyncWorktreeBase?(bundle, .rebase)
     }
 
     @objc private func menuArchiveWorktree(_ sender: NSMenuItem) {
@@ -1230,6 +1273,11 @@ extension SidebarViewController: NSMenuDelegate {
             diffItem.target = self
             diffItem.representedObject = bundle
             menu.addItem(diffItem)
+
+            let syncItem = NSMenuItem(title: "同步基准分支（Rebase）", action: #selector(menuSyncWorktreeBase(_:)), keyEquivalent: "")
+            syncItem.target = self
+            syncItem.representedObject = bundle
+            menu.addItem(syncItem)
 
             menu.addItem(.separator())
 

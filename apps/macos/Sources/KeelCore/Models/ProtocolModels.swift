@@ -222,6 +222,101 @@ public enum RaceStatus: String, Codable, Hashable, Sendable {
     case cancelled
 }
 
+/// 跨 Worktree 同一文件撞车冲突明细
+public struct WorktreeFileConflict: Codable, Hashable, Sendable {
+    public let filePath: String
+    public let worktreeIds: [String]
+    public let branches: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case filePath = "file_path"
+        case worktreeIds = "worktree_ids"
+        case branches
+    }
+
+    public init(filePath: String, worktreeIds: [String], branches: [String]) {
+        self.filePath = filePath
+        self.worktreeIds = worktreeIds
+        self.branches = branches
+    }
+}
+
+/// 单个仓库的跨 Worktree 冲突雷达扫描报告
+public struct ConflictRadarReport: Codable, Hashable, Sendable {
+    public let repoId: String
+    public let scannedWorktrees: Int
+    public let conflicts: [WorktreeFileConflict]
+    public let scannedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case repoId = "repo_id"
+        case scannedWorktrees = "scanned_worktrees"
+        case conflicts
+        case scannedAt = "scanned_at"
+    }
+
+    public init(
+        repoId: String,
+        scannedWorktrees: Int,
+        conflicts: [WorktreeFileConflict],
+        scannedAt: Int64
+    ) {
+        self.repoId = repoId
+        self.scannedWorktrees = scannedWorktrees
+        self.conflicts = conflicts
+        self.scannedAt = scannedAt
+    }
+}
+
+/// Worktree 同步基准分支所采用的 Git 合并策略
+public enum SyncStrategy: String, Codable, Hashable, Sendable {
+    case rebase
+    case merge
+}
+
+/// `worktree.sync_base` 安全同步操作结果
+public struct WorktreeSyncResult: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let baseRef: String
+    public let strategy: SyncStrategy
+    public let synced: Bool
+    public let alreadyUpToDate: Bool
+    public let conflictFiles: [String]
+    public let newHead: String
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case baseRef = "base_ref"
+        case strategy
+        case synced
+        case alreadyUpToDate = "already_up_to_date"
+        case conflictFiles = "conflict_files"
+        case newHead = "new_head"
+        case message
+    }
+
+    public init(
+        worktreeId: String,
+        baseRef: String,
+        strategy: SyncStrategy,
+        synced: Bool,
+        alreadyUpToDate: Bool,
+        conflictFiles: [String],
+        newHead: String,
+        message: String
+    ) {
+        self.worktreeId = worktreeId
+        self.baseRef = baseRef
+        self.strategy = strategy
+        self.synced = synced
+        self.alreadyUpToDate = alreadyUpToDate
+        self.conflictFiles = conflictFiles
+        self.newHead = newHead
+        self.message = message
+    }
+}
+
 /// 用户对权限请求的审批决策
 public enum PermissionDecision: String, Codable, Hashable, Sendable {
     /// 仅本次允许
@@ -978,6 +1073,8 @@ public enum RpcConstants {
         public static let worktreeList = "worktree.list"
         public static let worktreeCreate = "worktree.create"
         public static let worktreeArchive = "worktree.archive"
+        public static let worktreeConflictRadar = "worktree.conflict_radar"
+        public static let worktreeSyncBase = "worktree.sync_base"
 
         public static let sessionSpawn = "session.spawn"
         public static let sessionAttach = "session.attach"

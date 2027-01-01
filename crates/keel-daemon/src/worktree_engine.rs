@@ -17,15 +17,16 @@ use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::Item as StatusIterItem;
 use gix::status::UntrackedFiles;
 use keel_protocol::{
-    GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffResponse, GitFileStatus,
-    KeelConfig, PortsConfig,
+    ConflictRadarReport, GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffResponse,
+    GitFileStatus, KeelConfig, PortsConfig, SyncStrategy, Worktree, WorktreeFileConflict,
+    WorktreeStatus, WorktreeSyncResult,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::process_monitor;
+use crate::process_monitor::{self, now_ms};
 
 /// Worktree 引擎错误
 #[derive(Debug, Error)]
@@ -1162,6 +1163,283 @@ pub fn has_uncommitted_changes(path: &Path) -> bool {
         return false;
     };
     !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+// ==================== 跨 Worktree 冲突雷达与主分支安全同步 ====================
+
+/// 扫描同仓库下活跃且目录存在的 Worktree，检出被 >= 2 个 Worktree 同时触碰的潜在冲突文件
+pub fn scan_conflict_radar(
+    repo_id: &str,
+    worktrees: &[Worktree],
+) -> Result<ConflictRadarReport, WorktreeError> {
+    let mut file_touches: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut scanned_worktrees = 0usize;
+
+    for wt in worktrees {
+        if wt.status != WorktreeStatus::Active {
+            continue;
+        }
+        let wt_path = Path::new(&wt.worktree_path);
+        if !wt_path.exists() {
+            continue;
+        }
+        scanned_worktrees += 1;
+
+        let mut touched_files: BTreeSet<String> = BTreeSet::new();
+
+        // 1. 统计相对 base_ref 分叉点以来在当前分支已提交的改动文件
+        let range_expr = format!("{}...HEAD", wt.base_ref);
+        let diff_out = Command::new("git")
+            .args([
+                "-C",
+                &wt_path.to_string_lossy(),
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                &range_expr,
+            ])
+            .output()?;
+        if diff_out.status.success() {
+            let stdout = String::from_utf8_lossy(&diff_out.stdout);
+            for line in stdout.lines() {
+                let path = line.trim();
+                if !path.is_empty() {
+                    touched_files.insert(path.to_string());
+                }
+            }
+        }
+
+        // 2. 收集当前工作区未提交/未跟踪改动文件（复用 git_status）
+        if let Ok(status) = git_status(&wt.id, wt_path) {
+            for f in status.files {
+                let path = f.path.trim();
+                if !path.is_empty() {
+                    touched_files.insert(path.to_string());
+                }
+            }
+        }
+
+        for file_path in touched_files {
+            file_touches
+                .entry(file_path)
+                .or_default()
+                .push((wt.id.clone(), wt.branch.clone()));
+        }
+    }
+
+    let mut conflicts: Vec<WorktreeFileConflict> = file_touches
+        .into_iter()
+        .filter(|(_, touches)| touches.len() >= 2)
+        .map(|(file_path, touches)| {
+            let mut worktree_ids = Vec::with_capacity(touches.len());
+            let mut branches = Vec::with_capacity(touches.len());
+            for (wt_id, branch) in touches {
+                if !worktree_ids.contains(&wt_id) {
+                    worktree_ids.push(wt_id);
+                    branches.push(branch);
+                }
+            }
+            WorktreeFileConflict {
+                file_path,
+                worktree_ids,
+                branches,
+            }
+        })
+        .collect();
+
+    // 按冲突 Worktree 数量降序 + 文件路径升序排列
+    conflicts.sort_by(|a, b| {
+        b.worktree_ids
+            .len()
+            .cmp(&a.worktree_ids.len())
+            .then_with(|| a.file_path.cmp(&b.file_path))
+    });
+
+    Ok(ConflictRadarReport {
+        repo_id: repo_id.to_string(),
+        scanned_worktrees,
+        conflicts,
+        scanned_at: now_ms(),
+    })
+}
+
+/// 将指定 Worktree 安全同步至基准分支（遇到未提交改动不破坏现场；遇到冲突自动执行 `--abort` 回滚保持工作区干净）
+pub fn sync_worktree_with_base(
+    worktree: &Worktree,
+    strategy: SyncStrategy,
+) -> Result<WorktreeSyncResult, WorktreeError> {
+    let wt_path = Path::new(&worktree.worktree_path);
+    if !wt_path.exists() {
+        return Err(WorktreeError::InvalidRepo {
+            path: worktree.worktree_path.clone(),
+            reason: "Worktree 目录不存在".to_string(),
+        });
+    }
+
+    // 第一步：检查工作区是否有未提交改动（复用 git_status，严禁破坏未提交代码）
+    let status = git_status(&worktree.id, wt_path)?;
+    if !status.files.is_empty() {
+        return Ok(WorktreeSyncResult {
+            worktree_id: worktree.id.clone(),
+            base_ref: worktree.base_ref.clone(),
+            strategy,
+            synced: false,
+            already_up_to_date: false,
+            conflict_files: Vec::new(),
+            new_head: status.commit_hash,
+            message: format!(
+                "工作区存在 {} 个未提交改动，请先提交或暂存后再同步基准分支 {}",
+                status.files.len(),
+                worktree.base_ref
+            ),
+        });
+    }
+
+    // 第二步：检测 base_ref 是否已是 HEAD 的祖先（已是最新时直接幂等返回）
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    let ancestor_out = Command::new("git")
+        .args([
+            "-C",
+            &wt_str,
+            "merge-base",
+            "--is-ancestor",
+            &worktree.base_ref,
+            "HEAD",
+        ])
+        .output()?;
+    if ancestor_out.status.success() {
+        return Ok(WorktreeSyncResult {
+            worktree_id: worktree.id.clone(),
+            base_ref: worktree.base_ref.clone(),
+            strategy,
+            synced: true,
+            already_up_to_date: true,
+            conflict_files: Vec::new(),
+            new_head: current_head_hash(wt_path),
+            message: format!(
+                "当前分支 {} 已包含基准分支 {} 的最新提交，无需同步",
+                worktree.branch, worktree.base_ref
+            ),
+        });
+    }
+    if ancestor_out.status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&ancestor_out.stderr)
+            .trim()
+            .to_string();
+        return Err(WorktreeError::Git(format!(
+            "无法校验基准引用 `{}`: {stderr}",
+            worktree.base_ref
+        )));
+    }
+
+    // 第三步：按策略执行 git rebase 或 git merge --no-edit
+    let sync_out = match strategy {
+        SyncStrategy::Rebase => Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "-c",
+                "user.name=Keel Agent",
+                "-c",
+                "user.email=keel@local",
+                "rebase",
+                &worktree.base_ref,
+            ])
+            .output()?,
+        SyncStrategy::Merge => Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "-c",
+                "user.name=Keel Agent",
+                "-c",
+                "user.email=keel@local",
+                "merge",
+                "--no-edit",
+                &worktree.base_ref,
+            ])
+            .output()?,
+    };
+
+    // 第四步：若退出非 0，提取冲突文件并立即 --abort 回滚保持 Worktree 干净
+    if !sync_out.status.success() {
+        let conflict_out = Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                "--diff-filter=U",
+            ])
+            .output()?;
+        let mut conflict_files: Vec<String> = String::from_utf8_lossy(&conflict_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        conflict_files.sort();
+        conflict_files.dedup();
+
+        let abort_subcmd = match strategy {
+            SyncStrategy::Rebase => "rebase",
+            SyncStrategy::Merge => "merge",
+        };
+        let _ = Command::new("git")
+            .args(["-C", &wt_str, abort_subcmd, "--abort"])
+            .output();
+
+        let new_head = current_head_hash(wt_path);
+        let message = if conflict_files.is_empty() {
+            let stderr = String::from_utf8_lossy(&sync_out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&sync_out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            format!(
+                "同步基准分支 {} 失败，已自动执行 `git {abort_subcmd} --abort` 回滚保持工作区干净: {detail}",
+                worktree.base_ref
+            )
+        } else {
+            format!(
+                "同步基准分支 {} 时在 [{}] 发生冲突，已自动执行 `git {abort_subcmd} --abort` 回滚保持工作区干净",
+                worktree.base_ref,
+                conflict_files.join(", ")
+            )
+        };
+
+        return Ok(WorktreeSyncResult {
+            worktree_id: worktree.id.clone(),
+            base_ref: worktree.base_ref.clone(),
+            strategy,
+            synced: false,
+            already_up_to_date: false,
+            conflict_files,
+            new_head,
+            message,
+        });
+    }
+
+    // 第五步：同步成功，返回更新后的 HEAD
+    let new_head = current_head_hash(wt_path);
+    let strategy_label = match strategy {
+        SyncStrategy::Rebase => "Rebase",
+        SyncStrategy::Merge => "Merge",
+    };
+    Ok(WorktreeSyncResult {
+        worktree_id: worktree.id.clone(),
+        base_ref: worktree.base_ref.clone(),
+        strategy,
+        synced: true,
+        already_up_to_date: false,
+        conflict_files: Vec::new(),
+        new_head,
+        message: format!(
+            "已通过 {strategy_label} 将分支 {} 安全同步至 {}",
+            worktree.branch, worktree.base_ref
+        ),
+    })
 }
 
 /// 执行 `.keel.toml` 声明的生命周期钩子命令

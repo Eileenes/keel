@@ -3,6 +3,7 @@
 
 import type {
   AgentKind,
+  ConflictRadarReport,
   DaemonInfo,
   DispatchAnnotationsResponse,
   GitDiffResponse,
@@ -16,7 +17,10 @@ import type {
   Repo,
   ReviewAnnotation,
   ReviewListResponse,
+  SyncStrategy,
+  WorktreeFileConflict,
   WorktreeListItem,
+  WorktreeSyncResult,
 } from './types';
 
 const MB = 1024 * 1024;
@@ -618,6 +622,38 @@ class KeelMockEngine {
         },
       ],
     },
+    // 故意与 wt-auth-refactor 同时触碰 uds_server.rs，默认演示 1 个跨 Worktree 冲突雷达撞车文件
+    'wt-frame-codec': {
+      worktree_id: 'wt-frame-codec',
+      commit_hash: 'b7e1209c441100aa',
+      files: [
+        {
+          path: 'crates/keel-daemon/src/uds_server.rs',
+          old_path: null,
+          status: 'modified',
+          additions: 9,
+          deletions: 3,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -118,8 +118,14 @@ async fn flush_outbound_frames(writer: &mut WriteHalf<UnixStream>) {',
+              old_start: 118,
+              old_lines: 8,
+              new_start: 118,
+              new_lines: 14,
+              lines: [
+                { kind: 'context', old_line: 118, new_line: 118, content: '    while let Some(frame) = rx.recv().await {' },
+                { kind: 'del', old_line: 119, new_line: null, content: '        let buf = frame.encode_to_vec();' },
+                { kind: 'del', old_line: 120, new_line: null, content: '        writer.write_all(&buf).await?;' },
+                { kind: 'add', old_line: null, new_line: 119, content: '        // 零拷贝写出帧头与共享 Bytes 载荷，避免多余内存分配' },
+                { kind: 'add', old_line: null, new_line: 120, content: '        write_frame_vectored(writer, &frame).await?;' },
+                { kind: 'context', old_line: 121, new_line: 121, content: '    }' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
     'wt-rate-limiter': {
       worktree_id: 'wt-rate-limiter',
       commit_hash: 'e91b42c88d105f01',
@@ -766,6 +802,55 @@ class KeelMockEngine {
       ],
     },
   ];
+
+  /** 记录 Mock 中已同步过主分支的 Worktree 最新 HEAD */
+  private syncedWorktreeHeads = new Map<string, string>();
+
+  /** 动态扫描同仓库活跃 Worktree 触碰的文件，生成跨分支冲突雷达报告 */
+  private computeConflictRadar(targetRepoId?: string): ConflictRadarReport[] {
+    const targetRepos = targetRepoId
+      ? this.repos.filter((r) => r.id === targetRepoId)
+      : this.repos;
+
+    return targetRepos.map((repo) => {
+      const activeWts = this.worktrees.filter(
+        (item) => item.worktree.status === 'active' && item.worktree.repo_id === repo.id,
+      );
+      const fileTouches = new Map<string, Array<{ wtId: string; branch: string }>>();
+
+      for (const item of activeWts) {
+        const diff = this.diffsByWorktree[item.worktree.id];
+        if (!diff) continue;
+        const touched = new Set(diff.files.map((f) => f.path));
+        for (const filePath of touched) {
+          const list = fileTouches.get(filePath) ?? [];
+          list.push({ wtId: item.worktree.id, branch: item.worktree.branch });
+          fileTouches.set(filePath, list);
+        }
+      }
+
+      const conflicts: WorktreeFileConflict[] = Array.from(fileTouches.entries())
+        .filter(([, touches]) => touches.length >= 2)
+        .map(([file_path, touches]) => ({
+          file_path,
+          worktree_ids: touches.map((t) => t.wtId),
+          branches: touches.map((t) => t.branch),
+        }))
+        .sort((a, b) => {
+          if (b.worktree_ids.length !== a.worktree_ids.length) {
+            return b.worktree_ids.length - a.worktree_ids.length;
+          }
+          return a.file_path.localeCompare(b.file_path);
+        });
+
+      return {
+        repo_id: repo.id,
+        scanned_worktrees: activeWts.length,
+        conflicts,
+        scanned_at: Date.now(),
+      };
+    });
+  }
 
   /** 注册事件回调（供 bridge.ts 接收 Mock 推送） */
   setEventSink(listener: (method: KeelEventMethod, params: unknown) => void): void {
@@ -1269,6 +1354,72 @@ class KeelMockEngine {
 
       case 'memory.summary':
         return this.computeGlobalMemory();
+
+      case 'worktree.conflict_radar': {
+        const repoId = params.repo_id as string | undefined;
+        return { reports: this.computeConflictRadar(repoId) };
+      }
+
+      case 'worktree.sync_base': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const strategy = (params.strategy as SyncStrategy | undefined) ?? 'rebase';
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+
+        // wt-frame-codec 默认用于演示遇到同行冲突时自动 --abort 回滚保持工作区干净
+        if (worktreeId === 'wt-frame-codec') {
+          const abortCmd = strategy === 'merge' ? 'merge --abort' : 'rebase --abort';
+          const res: WorktreeSyncResult = {
+            worktree_id: worktreeId,
+            base_ref: target.worktree.base_ref,
+            strategy,
+            synced: false,
+            already_up_to_date: false,
+            conflict_files: ['crates/keel-daemon/src/uds_server.rs'],
+            new_head: this.diffsByWorktree[worktreeId]?.commit_hash ?? 'b7e1209c441100aa',
+            message: `同步基准分支 ${target.worktree.base_ref} 时在 [crates/keel-daemon/src/uds_server.rs] 发生冲突，已自动执行 git ${abortCmd} 回滚保持工作区干净`,
+          };
+          return res;
+        }
+
+        const existingHead = this.syncedWorktreeHeads.get(worktreeId);
+        if (existingHead) {
+          const res: WorktreeSyncResult = {
+            worktree_id: worktreeId,
+            base_ref: target.worktree.base_ref,
+            strategy,
+            synced: true,
+            already_up_to_date: true,
+            conflict_files: [],
+            new_head: existingHead,
+            message: `当前分支 ${target.worktree.branch} 已包含基准分支 ${target.worktree.base_ref} 的最新提交，无需同步`,
+          };
+          return res;
+        }
+
+        const nextHead = `e8f${Date.now().toString(16).slice(-5)}9a1b2c`;
+        this.syncedWorktreeHeads.set(worktreeId, nextHead);
+        if (this.diffsByWorktree[worktreeId]) {
+          this.diffsByWorktree[worktreeId].commit_hash = nextHead;
+        }
+        this.emit('event.git_changed', {
+          worktree_id: worktreeId,
+          commit_hash: nextHead,
+        });
+        const res: WorktreeSyncResult = {
+          worktree_id: worktreeId,
+          base_ref: target.worktree.base_ref,
+          strategy,
+          synced: true,
+          already_up_to_date: false,
+          conflict_files: [],
+          new_head: nextHead,
+          message: `已通过 ${strategy === 'merge' ? 'Merge' : 'Rebase'} 将分支 ${target.worktree.branch} 安全同步至 ${target.worktree.base_ref}`,
+        };
+        return res;
+      }
 
       case 'permission.respond': {
         const requestId = String(params.request_id ?? '');

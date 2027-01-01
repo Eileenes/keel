@@ -22,7 +22,8 @@ use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, DiffSide, RaceStatus, VerifyStatus,
+    AgentKind, AgentState, AnnotationStatus, ConflictRadarReport, DiffSide, RaceStatus,
+    SyncStrategy, VerifyStatus, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -1465,6 +1466,252 @@ async fn test_10_extension_gateway_default_off_and_pairing_token() {
         "关闭网关后不应再监听原端口 {addr}"
     );
 
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 11：跨 Worktree 冲突雷达与主分支安全同步（含自动 --abort 回滚）测试
+// =========================================================================
+#[tokio::test]
+async fn test_11_conflict_radar_and_safe_sync_base() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    // 在 main 分支预先放置一个共享文件 `shared.rs`，便于构造同行冲突场景
+    fs::write(
+        repo_dir.join("shared.rs"),
+        "pub fn shared_value() -> &'static str {\n    \"base\"\n}\n",
+    )
+    .unwrap();
+    let run_main_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("在主仓库执行 git 失败");
+        assert!(
+            out.status.success(),
+            "主仓库 git {:?} 失败: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_main_git(&["add", "shared.rs"]);
+    run_main_git(&["commit", "-m", "add shared.rs"]);
+
+    let sock_path = dir.path().join("radar-sync.sock");
+    let db_path = dir.path().join("radar-sync.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 创建两个活跃 Worktree：wt-a 与 wt-b
+    let wt_a_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-radar-a",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 2"],
+        })),
+    )
+    .await;
+    let wt_a_id = wt_a_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_a_path = PathBuf::from(wt_a_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    let wt_b_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-radar-b",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 2"],
+        })),
+    )
+    .await;
+    let wt_b_id = wt_b_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_b_path = PathBuf::from(wt_b_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    // 1) wt-a 修改 shared.rs 并提交；wt-b 修改同一文件 shared.rs 但保留为未提交改动
+    fs::write(
+        wt_a_path.join("shared.rs"),
+        "pub fn shared_value() -> &'static str {\n    \"branch-a\"\n}\n",
+    )
+    .unwrap();
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::GIT_COMMIT,
+        Some(json!({
+            "worktree_id": wt_a_id,
+            "message": "wt-a modify shared.rs",
+            "stage_all": true,
+        })),
+    )
+    .await;
+
+    fs::write(
+        wt_b_path.join("shared.rs"),
+        "pub fn shared_value() -> &'static str {\n    \"branch-b-dirty\"\n}\n",
+    )
+    .unwrap();
+
+    // 调用 worktree.conflict_radar，断言精确检出 shared.rs
+    let radar_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CONFLICT_RADAR,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let reports: Vec<ConflictRadarReport> =
+        serde_json::from_value(radar_res["reports"].clone()).expect("解析 ConflictRadarReport 失败");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].repo_id, repo_id);
+    assert_eq!(reports[0].scanned_worktrees, 2);
+    let shared_conflict = reports[0]
+        .conflicts
+        .iter()
+        .find(|c| c.file_path == "shared.rs")
+        .expect("冲突雷达应当检出被两路工作区同时修改的 shared.rs");
+    assert!(shared_conflict.worktree_ids.contains(&wt_a_id));
+    assert!(shared_conflict.worktree_ids.contains(&wt_b_id));
+    assert_eq!(shared_conflict.branches.len(), 2);
+
+    // 验证存在未提交改动的 wt-b 同步会被安全拒绝，且保留其未提交代码
+    let dirty_sync_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_b_id, "strategy": SyncStrategy::Rebase })),
+    )
+    .await;
+    let dirty_sync: WorktreeSyncResult = serde_json::from_value(dirty_sync_val).unwrap();
+    assert!(!dirty_sync.synced);
+    assert!(fs::read_to_string(wt_b_path.join("shared.rs"))
+        .unwrap()
+        .contains("branch-b-dirty"));
+
+    // 2) main 前进一个无冲突提交 -> wt-a sync_base(rebase) 成功同步；再次调用返回 already_up_to_date
+    fs::write(repo_dir.join("upstream.txt"), "from main\n").unwrap();
+    run_main_git(&["add", "upstream.txt"]);
+    run_main_git(&["commit", "-m", "main add upstream.txt"]);
+
+    let sync_ok_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_a_id, "strategy": SyncStrategy::Rebase })),
+    )
+    .await;
+    let sync_ok: WorktreeSyncResult = serde_json::from_value(sync_ok_val).unwrap();
+    assert!(sync_ok.synced, "无冲突同步应当成功: {:?}", sync_ok);
+    assert!(!sync_ok.already_up_to_date);
+    assert!(sync_ok.conflict_files.is_empty());
+    assert!(!sync_ok.new_head.is_empty());
+    assert_eq!(
+        fs::read_to_string(wt_a_path.join("upstream.txt")).unwrap(),
+        "from main\n"
+    );
+
+    // 再次调用应返回 already_up_to_date == true
+    let sync_noop_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_a_id, "strategy": SyncStrategy::Rebase })),
+    )
+    .await;
+    let sync_noop: WorktreeSyncResult = serde_json::from_value(sync_noop_val).unwrap();
+    assert!(sync_noop.synced);
+    assert!(sync_noop.already_up_to_date);
+
+    // 3) main 前进一个与 wt-a 同行冲突的提交 -> sync_base 失败并返回冲突文件，且自动 --abort 回滚保持干净
+    fs::write(
+        repo_dir.join("shared.rs"),
+        "pub fn shared_value() -> &'static str {\n    \"main-conflict\"\n}\n",
+    )
+    .unwrap();
+    run_main_git(&["add", "shared.rs"]);
+    run_main_git(&["commit", "-m", "main conflicting change on shared.rs"]);
+
+    let head_before_conflict = keel_daemon::worktree_engine::current_head_hash(&wt_a_path);
+    let sync_conflict_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_a_id, "strategy": SyncStrategy::Rebase })),
+    )
+    .await;
+    let sync_conflict: WorktreeSyncResult = serde_json::from_value(sync_conflict_val).unwrap();
+    assert!(!sync_conflict.synced, "冲突时 synced 必须为 false");
+    assert!(!sync_conflict.already_up_to_date);
+    assert!(
+        sync_conflict.conflict_files.contains(&"shared.rs".to_string()),
+        "conflict_files 应包含 shared.rs，实际: {:?}",
+        sync_conflict.conflict_files
+    );
+    assert_eq!(
+        keel_daemon::worktree_engine::current_head_hash(&wt_a_path),
+        head_before_conflict,
+        "冲突自动回滚后 HEAD 必须还原为同步前"
+    );
+
+    // 验证 git.status 干净无冲突残留，且文件内容未被冲突标记污染
+    let status_after = rpc_call_once(
+        &sock_path,
+        methods::GIT_STATUS,
+        Some(json!({ "worktree_id": wt_a_id })),
+    )
+    .await;
+    assert_eq!(
+        status_after["files"].as_array().unwrap().len(),
+        0,
+        "自动 rebase --abort 后 git.status 必须保持完全干净: {:?}",
+        status_after
+    );
+    assert!(fs::read_to_string(wt_a_path.join("shared.rs"))
+        .unwrap()
+        .contains("branch-a"));
+
+    // 同步验证 merge 策略同样会在冲突时自动 merge --abort 回滚保持干净
+    let sync_merge_conflict_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_a_id, "strategy": SyncStrategy::Merge })),
+    )
+    .await;
+    let sync_merge_conflict: WorktreeSyncResult =
+        serde_json::from_value(sync_merge_conflict_val).unwrap();
+    assert!(!sync_merge_conflict.synced);
+    assert!(sync_merge_conflict
+        .conflict_files
+        .contains(&"shared.rs".to_string()));
+    let status_after_merge = rpc_call_once(
+        &sock_path,
+        methods::GIT_STATUS,
+        Some(json!({ "worktree_id": wt_a_id })),
+    )
+    .await;
+    assert_eq!(
+        status_after_merge["files"].as_array().unwrap().len(),
+        0,
+        "自动 merge --abort 后 git.status 也必须完全干净"
+    );
+
+    for wid in [wt_a_id, wt_b_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
     inst.shutdown().await;
 }
 

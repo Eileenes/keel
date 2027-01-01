@@ -19,6 +19,7 @@ import { countListeningPorts, formatBytes, formatUptime } from './lib/format';
 import type {
   AgentKind,
   AgentState,
+  ConflictRadarReport,
   DaemonInfo,
   GlobalMemorySummary,
   PermissionDecision,
@@ -27,8 +28,10 @@ import type {
   ProcessMetrics,
   RaceGroup,
   Repo,
+  SyncStrategy,
   ViewTab,
   WorktreeListItem,
+  WorktreeSyncResult,
 } from './lib/types';
 
 export function App() {
@@ -37,6 +40,7 @@ export function App() {
   const [repos, setRepos] = useState<Repo[]>([]);
   const [worktrees, setWorktrees] = useState<WorktreeListItem[]>([]);
   const [memorySummary, setMemorySummary] = useState<GlobalMemorySummary | null>(null);
+  const [conflictReports, setConflictReports] = useState<ConflictRadarReport[]>([]);
   const [races, setRaces] = useState<RaceGroup[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<PermissionRequest[]>(
     () => keelBridge.getInitialPendingPermissions(),
@@ -52,18 +56,20 @@ export function App() {
   const loadWorkspaceSnapshot = useCallback(async () => {
     setLoadingBoard(true);
     try {
-      const [info, repoResp, wtResp, memResp] = await Promise.all([
+      const [info, repoResp, wtResp, memResp, radarResp] = await Promise.all([
         keelBridge.call<DaemonInfo>('daemon.info'),
         keelBridge.call<{ repos: Repo[] }>('repo.list'),
         keelBridge.call<{ worktrees: WorktreeListItem[] }>('worktree.list', {
           include_archived: false,
         }),
         keelBridge.call<GlobalMemorySummary>('memory.summary'),
+        keelBridge.call<{ reports: ConflictRadarReport[] }>('worktree.conflict_radar'),
       ]);
       setDaemonInfo(info);
       setRepos(repoResp.repos);
       setWorktrees(wtResp.worktrees);
       setMemorySummary(memResp);
+      setConflictReports(radarResp.reports);
       setSelectedDiffWorktreeId((prev) =>
         wtResp.worktrees.some((w) => w.worktree.id === prev)
           ? prev
@@ -169,6 +175,13 @@ export function App() {
           setMemorySummary(params as GlobalMemorySummary);
           break;
         }
+        case 'event.git_changed': {
+          void keelBridge
+            .call<{ reports: ConflictRadarReport[] }>('worktree.conflict_radar')
+            .then((resp) => setConflictReports(resp.reports))
+            .catch(() => {});
+          break;
+        }
         case 'event.permission_requested': {
           const req = params as PermissionRequest;
           setPendingPermissions((prev) =>
@@ -204,6 +217,52 @@ export function App() {
     await keelBridge.call('session.resume', { session_id: sessionId });
     await loadWorkspaceSnapshot();
     keelBridge.notifyToast({ title: '已唤醒 Agent 会话', tone: 'success' });
+  };
+
+  const handleSyncWorktreeBase = async (
+    worktreeId: string,
+    strategy: SyncStrategy = 'rebase',
+  ) => {
+    try {
+      const res = await keelBridge.call<WorktreeSyncResult>('worktree.sync_base', {
+        worktree_id: worktreeId,
+        strategy,
+      });
+      await loadWorkspaceSnapshot();
+      if (res.synced) {
+        if (res.already_up_to_date) {
+          keelBridge.notifyToast({
+            title: `分支已是最新（${res.base_ref}）`,
+            detail: res.message,
+            tone: 'info',
+          });
+        } else {
+          keelBridge.notifyToast({
+            title: `已安全同步至 ${res.base_ref}`,
+            detail: `新 HEAD: ${res.new_head.slice(0, 7)}`,
+            tone: 'success',
+          });
+        }
+      } else if (res.conflict_files.length > 0) {
+        keelBridge.notifyToast({
+          title: '检测到冲突，已自动回滚保持工作区干净',
+          detail: `冲突文件: ${res.conflict_files.join(', ')}`,
+          tone: 'warning',
+        });
+      } else {
+        keelBridge.notifyToast({
+          title: '未执行基准同步',
+          detail: res.message,
+          tone: 'warning',
+        });
+      }
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '同步基准分支失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    }
   };
 
   const handleRespondPermission = async (
@@ -552,11 +611,13 @@ export function App() {
             repos={repos}
             worktrees={worktrees}
             memorySummary={memorySummary}
+            conflictReports={conflictReports}
             pendingPermissions={pendingPermissions}
             loading={loadingBoard}
             onRefresh={() => void loadWorkspaceSnapshot()}
             onSuspendSession={handleSuspendSession}
             onResumeSession={handleResumeSession}
+            onSyncWorktreeBase={handleSyncWorktreeBase}
             onRespondPermission={handleRespondPermission}
             onOpenDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}

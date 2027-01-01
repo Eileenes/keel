@@ -266,6 +266,36 @@ export interface PermissionRespondResponse {
   accepted: boolean;
 }
 
+/** 跨 Worktree 同一文件撞车冲突明细 */
+export interface WorktreeFileConflict {
+  file_path: string;
+  worktree_ids: string[];
+  branches: string[];
+}
+
+/** 单个仓库的跨 Worktree 冲突雷达扫描报告 */
+export interface ConflictRadarReport {
+  repo_id: string;
+  scanned_worktrees: number;
+  conflicts: WorktreeFileConflict[];
+  scanned_at: number;
+}
+
+/** Worktree 同步基准分支所采用的 Git 合并策略 */
+export type SyncStrategy = 'rebase' | 'merge';
+
+/** worktree.sync_base 安全同步操作结果 */
+export interface WorktreeSyncResult {
+  worktree_id: string;
+  base_ref: string;
+  strategy: SyncStrategy;
+  synced: boolean;
+  already_up_to_date: boolean;
+  conflict_files: string[];
+  new_head: string;
+  message: string;
+}
+
 /** 前端主导航视图标识 */
 export type ViewTab = 'kanban' | 'diff' | 'race';
 

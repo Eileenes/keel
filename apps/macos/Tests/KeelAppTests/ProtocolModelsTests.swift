@@ -178,6 +178,8 @@ struct ProtocolModelsTests {
             RpcConstants.Method.worktreeList,
             RpcConstants.Method.worktreeCreate,
             RpcConstants.Method.worktreeArchive,
+            RpcConstants.Method.worktreeConflictRadar,
+            RpcConstants.Method.worktreeSyncBase,
             RpcConstants.Method.sessionSpawn,
             RpcConstants.Method.sessionAttach,
             RpcConstants.Method.sessionDetach,
@@ -203,8 +205,8 @@ struct ProtocolModelsTests {
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
         ]
-        #expect(allMethods.count == 32)
-        #expect(Set(allMethods).count == 32)
+        #expect(allMethods.count == 34)
+        #expect(Set(allMethods).count == 34)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -358,5 +360,59 @@ struct ProtocolModelsTests {
         let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(json.utf8))
         #expect(bundle.dirtyFilesCount == 5)
         #expect(bundle.openAnnotationsCount == 2)
+    }
+
+    @Test("ConflictRadarReport 与 WorktreeSyncResult 编解码往返对齐")
+    func conflictRadarAndSyncResultRoundtrip() throws {
+        let radarJson = """
+        {
+          "repo_id": "repo-keel",
+          "scanned_worktrees": 3,
+          "conflicts": [
+            {
+              "file_path": "crates/keel-daemon/src/rpc_handler.rs",
+              "worktree_ids": ["wt-1", "wt-2"],
+              "branches": ["keel/feat-a", "keel/feat-b"]
+            }
+          ],
+          "scanned_at": 1767225600999
+        }
+        """
+        let report = try JSONDecoder().decode(ConflictRadarReport.self, from: Data(radarJson.utf8))
+        #expect(report.repoId == "repo-keel")
+        #expect(report.scannedWorktrees == 3)
+        #expect(report.conflicts.count == 1)
+        #expect(report.conflicts[0].filePath == "crates/keel-daemon/src/rpc_handler.rs")
+        #expect(report.conflicts[0].worktreeIds == ["wt-1", "wt-2"])
+        #expect(report.conflicts[0].branches == ["keel/feat-a", "keel/feat-b"])
+
+        let reportReencoded = try JSONEncoder().encode(report)
+        let reportReparsed = try JSONDecoder().decode(ConflictRadarReport.self, from: reportReencoded)
+        #expect(reportReparsed == report)
+
+        let syncJson = """
+        {
+          "worktree_id": "wt-1",
+          "base_ref": "main",
+          "strategy": "rebase",
+          "synced": false,
+          "already_up_to_date": false,
+          "conflict_files": ["shared.rs"],
+          "new_head": "abc1234",
+          "message": "检测到冲突并已自动回滚"
+        }
+        """
+        let syncResult = try JSONDecoder().decode(WorktreeSyncResult.self, from: Data(syncJson.utf8))
+        #expect(syncResult.worktreeId == "wt-1")
+        #expect(syncResult.baseRef == "main")
+        #expect(syncResult.strategy == .rebase)
+        #expect(syncResult.synced == false)
+        #expect(syncResult.alreadyUpToDate == false)
+        #expect(syncResult.conflictFiles == ["shared.rs"])
+        #expect(syncResult.newHead == "abc1234")
+
+        let syncReencoded = try JSONEncoder().encode(syncResult)
+        let syncReparsed = try JSONDecoder().decode(WorktreeSyncResult.self, from: syncReencoded)
+        #expect(syncReparsed == syncResult)
     }
 }

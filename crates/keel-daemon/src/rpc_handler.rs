@@ -1,12 +1,14 @@
-//! JSON-RPC 2.0 全部 32 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 34 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
 
-use keel_protocol::rpc::{error_codes, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse};
+use keel_protocol::rpc::{
+    error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
+};
 use keel_protocol::{
-    AgentKind, AnnotationStatus, DiffSide, PermissionDecision, ProcessMetrics, ReviewAnnotation,
-    Session, Worktree, WorktreeStatus,
+    AgentKind, AnnotationStatus, ConflictRadarReport, DiffSide, PermissionDecision, ProcessMetrics,
+    ReviewAnnotation, Session, SyncStrategy, Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -241,6 +243,75 @@ async fn handle_method(
                 .map_err(core_err_to_rpc)?;
             Ok((
                 serde_json::json!({ "archived": archived, "killed_pids": killed_pids }),
+                None,
+            ))
+        }
+        methods::WORKTREE_CONFLICT_RADAR => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                repo_id: Option<String>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let mut reports: Vec<ConflictRadarReport> = Vec::new();
+            if let Some(repo_id) = p.repo_id {
+                let _repo = core
+                    .store
+                    .get_repo(&repo_id)
+                    .map_err(|e| internal_err(e.to_string()))?
+                    .ok_or_else(|| not_found_err(format!("仓库 {repo_id}")))?;
+                let wts = core
+                    .store
+                    .list_worktrees(Some(&repo_id), false)
+                    .map_err(|e| internal_err(e.to_string()))?;
+                let report =
+                    worktree_engine::scan_conflict_radar(&repo_id, &wts).map_err(wt_err_to_rpc)?;
+                reports.push(report);
+            } else {
+                let repos = core
+                    .store
+                    .list_repos()
+                    .map_err(|e| internal_err(e.to_string()))?;
+                let all_wts = core
+                    .store
+                    .list_worktrees(None, false)
+                    .map_err(|e| internal_err(e.to_string()))?;
+                for repo in repos {
+                    let repo_wts: Vec<Worktree> = all_wts
+                        .iter()
+                        .filter(|wt| wt.repo_id == repo.id)
+                        .cloned()
+                        .collect();
+                    let report = worktree_engine::scan_conflict_radar(&repo.id, &repo_wts)
+                        .map_err(wt_err_to_rpc)?;
+                    reports.push(report);
+                }
+            }
+            Ok((serde_json::json!({ "reports": reports }), None))
+        }
+        methods::WORKTREE_SYNC_BASE => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                strategy: Option<SyncStrategy>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let strategy = p.strategy.unwrap_or(SyncStrategy::Rebase);
+            let sync_res = worktree_engine::sync_worktree_with_base(&wt, strategy)
+                .map_err(wt_err_to_rpc)?;
+            if sync_res.synced && !sync_res.already_up_to_date {
+                core.registry.broadcast_event(
+                    events::GIT_CHANGED,
+                    &serde_json::json!({
+                        "worktree_id": wt.id,
+                        "commit_hash": sync_res.new_head,
+                    }),
+                );
+            }
+            Ok((
+                serde_json::to_value(sync_res).map_err(|e| internal_err(e.to_string()))?,
                 None,
             ))
         }

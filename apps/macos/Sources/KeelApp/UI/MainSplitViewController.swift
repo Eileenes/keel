@@ -27,6 +27,7 @@ public final class MainSplitViewController: NSSplitViewController {
     // 业务状态缓存
     private var repos: [Repo] = []
     private var bundles: [WorktreeBundle] = []
+    private var conflictReports: [ConflictRadarReport] = []
     private var selectedWorktreeId: String?
     private var surfacesByStreamId: [UInt32: any TerminalSurfaceView] = [:]
     /// 记录每个流尚待消费的历史回放字节数，用于精确边界切片路由至 `feedReplayBytes`
@@ -315,6 +316,13 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarVC.onOpenDiffReview = { [weak self] bundle in
             self?.openDiffReview(for: bundle)
         }
+        sidebarVC.onSyncWorktreeBase = { [weak self] bundle, strategy in
+            self?.syncWorktreeBase(bundle, strategy: strategy)
+        }
+        sidebarVC.onOpenConflictRadar = { [weak self] in
+            self?.workspaceVC.setDisplayMode(.web)
+            self?.webBridgeController.navigateTo(view: "kanban", worktreeId: nil)
+        }
         sidebarVC.onOpenMcpBilling = { [weak self] in
             self?.workspaceVC.setDisplayMode(.web)
             self?.webBridgeController.navigateTo(view: "kanban", worktreeId: nil)
@@ -399,6 +407,7 @@ public final class MainSplitViewController: NSSplitViewController {
             async let reposTask = udsClient.listRepos()
             async let bundlesTask = udsClient.listWorktrees()
             async let summaryTask = udsClient.memorySummary()
+            async let radarTask = udsClient.conflictRadar()
 
             let fetchedRepos = try await reposTask
             let fetchedBundles = try await bundlesTask
@@ -416,6 +425,10 @@ public final class MainSplitViewController: NSSplitViewController {
 
             if let summary = try? await summaryTask {
                 sidebarVC.updateMemorySummary(summary)
+            }
+            if let reports = try? await radarTask {
+                self.conflictReports = reports
+                sidebarVC.updateConflictReports(reports)
             }
 
             if let currentId = selectedWorktreeId,
@@ -573,6 +586,15 @@ public final class MainSplitViewController: NSSplitViewController {
         case RpcConstants.Event.globalMemory:
             if let summary = try? notification.params?.decode(GlobalMemorySummary.self) {
                 sidebarVC.updateMemorySummary(summary)
+            }
+
+        case RpcConstants.Event.gitChanged:
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let reports = try? await self.udsClient.conflictRadar() {
+                    self.conflictReports = reports
+                    self.sidebarVC.updateConflictReports(reports)
+                }
             }
 
         case RpcConstants.Event.ptyResync:
@@ -925,6 +947,100 @@ public final class MainSplitViewController: NSSplitViewController {
         webBridgeController.navigateTo(view: "diff", worktreeId: bundle.worktree.id)
     }
 
+    /// 执行同步基准分支并在冲突时清晰展示已自动回滚的文件清单
+    private func syncWorktreeBase(_ bundle: WorktreeBundle, strategy: SyncStrategy = .rebase) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.udsClient.syncWorktreeBase(
+                    worktreeId: bundle.worktree.id,
+                    strategy: strategy
+                )
+                await self.refreshAllFromDaemon()
+                self.presentSyncBaseFeedback(bundle: bundle, result: result)
+            } catch {
+                self.presentErrorAlert(title: "同步基准分支失败", error: error)
+            }
+        }
+    }
+
+    private func presentSyncBaseFeedback(bundle: WorktreeBundle, result: WorktreeSyncResult) {
+        let alert = NSAlert()
+        if result.synced {
+            alert.alertStyle = .informational
+            if result.alreadyUpToDate {
+                alert.messageText = "已是最新（\(bundle.worktree.branch)）"
+                alert.informativeText = "\(result.message)\n当前 HEAD：\(String(result.newHead.prefix(7)))"
+            } else {
+                alert.messageText = "已同步基准分支 \(result.baseRef)"
+                alert.informativeText = "\(result.message)\n最新 HEAD：\(String(result.newHead.prefix(7)))"
+            }
+        } else {
+            alert.alertStyle = .warning
+            if !result.conflictFiles.isEmpty {
+                alert.messageText = "检测到冲突，已自动回滚保持工作区干净"
+                let fileLines = result.conflictFiles.map { "• \($0)" }.joined(separator: "\n")
+                alert.informativeText = "\(result.message)\n\n冲突文件清单：\n\(fileLines)"
+            } else {
+                alert.messageText = "未执行同步（\(bundle.worktree.branch)）"
+                alert.informativeText = result.message
+            }
+        }
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    /// 手动扫描跨 Worktree 冲突雷达并展示实时报告
+    private func scanConflictRadarFromPalette() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let reports = try await self.udsClient.conflictRadar()
+                self.conflictReports = reports
+                self.sidebarVC.updateConflictReports(reports)
+
+                let allConflicts = reports.flatMap(\.conflicts)
+                let scannedTotal = reports.reduce(0) { $0 + $1.scannedWorktrees }
+                let alert = NSAlert()
+                if allConflicts.isEmpty {
+                    alert.alertStyle = .informational
+                    alert.messageText = "跨 Worktree 冲突雷达：安全"
+                    alert.informativeText = "已扫描 \(scannedTotal) 个活跃 Worktree，暂未发现多分支同时修改同一文件。"
+                    alert.addButton(withTitle: "好的")
+                    if let window = self.view.window {
+                        alert.beginSheetModal(for: window, completionHandler: nil)
+                    } else {
+                        alert.runModal()
+                    }
+                } else {
+                    alert.alertStyle = .warning
+                    alert.messageText = "发现 \(allConflicts.count) 个跨 Worktree 同文件冲突预警"
+                    let lines = allConflicts.prefix(8).map { conflict in
+                        "• \(conflict.filePath)  ←  \(conflict.branches.joined(separator: " / "))"
+                    }
+                    alert.informativeText = lines.joined(separator: "\n")
+                    alert.addButton(withTitle: "前往看板查看")
+                    alert.addButton(withTitle: "关闭")
+                    let handleModal: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                        guard resp == .alertFirstButtonReturn else { return }
+                        self?.workspaceVC.setDisplayMode(.web)
+                        self?.webBridgeController.navigateTo(view: "kanban", worktreeId: nil)
+                    }
+                    if let window = self.view.window {
+                        alert.beginSheetModal(for: window, completionHandler: handleModal)
+                    } else {
+                        handleModal(alert.runModal())
+                    }
+                }
+            } catch {
+                self.presentErrorAlert(title: "扫描冲突雷达失败", error: error)
+            }
+        }
+    }
+
     private func archiveWorktree(_ bundle: WorktreeBundle) {
         let alert = NSAlert()
         alert.messageText = "归档并清理 Worktree（\(bundle.worktree.branch)）？"
@@ -1023,6 +1139,31 @@ public final class MainSplitViewController: NSSplitViewController {
                 category: "节能",
                 shortcutHint: "⇧⌘S",
                 keywords: ["suspend", "sleep", "idle", "sigstop", "休眠", "空闲", "内存"]
+            )
+        )
+
+        let totalConflictFiles = conflictReports.reduce(0) { $0 + $1.conflicts.count }
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:scan-conflict-radar",
+                title: "扫描跨 Worktree 冲突雷达",
+                subtitle: totalConflictFiles > 0
+                    ? "当前检测到 \(totalConflictFiles) 个跨分支同文件撞车预警"
+                    : "检查同仓库多分支是否修改了相同文件",
+                category: "协同",
+                keywords: ["conflict", "radar", "collision", "冲突", "雷达", "撞车"]
+            )
+        )
+
+        let selectedBundle = bundles.first(where: { $0.worktree.id == selectedWorktreeId && $0.worktree.status == .active })
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:sync-current-base",
+                title: "同步当前分支基准（Rebase）",
+                subtitle: selectedBundle.map { "将 \($0.worktree.branch) 安全变基同步至 \($0.worktree.baseRef)（冲突自动回滚）" }
+                    ?? "请先选择需要同步的活跃 Worktree",
+                category: "Git",
+                keywords: ["sync", "rebase", "base", "同步", "基准", "主分支"]
             )
         )
 
@@ -1137,6 +1278,28 @@ public final class MainSplitViewController: NSSplitViewController {
         }
         if id == "action:suspend-all-idle" {
             suspendAllIdleSessions()
+            return
+        }
+        if id == "action:scan-conflict-radar" {
+            scanConflictRadarFromPalette()
+            return
+        }
+        if id == "action:sync-current-base" {
+            if let wtId = selectedWorktreeId,
+               let bundle = bundles.first(where: { $0.worktree.id == wtId && $0.worktree.status == .active })
+            {
+                syncWorktreeBase(bundle, strategy: .rebase)
+            } else {
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "请先选择一个活跃 Worktree"
+                alert.informativeText = "在左侧边栏选中要同步基准分支的 Worktree 后再执行同步。"
+                if let window = view.window {
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                } else {
+                    alert.runModal()
+                }
+            }
             return
         }
         if id == "mode:terminal" {

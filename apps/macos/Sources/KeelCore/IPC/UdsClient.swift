@@ -410,6 +410,34 @@ public final class UdsClient: @unchecked Sendable {
         )
     }
 
+    /// 扫描跨 Worktree 同文件修改冲突雷达
+    public func conflictRadar(repoId: String? = nil) async throws -> [ConflictRadarReport] {
+        var params: JSONValue? = nil
+        if let repoId, !repoId.isEmpty {
+            params = .object(["repo_id": .string(repoId)])
+        }
+        let value = try await call(method: RpcConstants.Method.worktreeConflictRadar, params: params)
+        if let reports = value.objectValue?["reports"] {
+            return try reports.decode([ConflictRadarReport].self)
+        }
+        return try value.decode([ConflictRadarReport].self)
+    }
+
+    /// 安全同步 Worktree 基准分支（遇到冲突由服务端自动执行 `--abort` 回滚保持干净）
+    public func syncWorktreeBase(
+        worktreeId: String,
+        strategy: SyncStrategy = .rebase
+    ) async throws -> WorktreeSyncResult {
+        try await callDecodable(
+            method: RpcConstants.Method.worktreeSyncBase,
+            params: .object([
+                "worktree_id": .string(worktreeId),
+                "strategy": .string(strategy.rawValue),
+            ]),
+            as: WorktreeSyncResult.self
+        )
+    }
+
     public func spawnSession(worktreeId: String, agentKind: AgentKind, prompt: String? = nil) async throws -> Session {
         var obj: [String: JSONValue] = [
             "worktree_id": .string(worktreeId),

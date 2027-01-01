@@ -97,6 +97,62 @@ pub struct Worktree {
     pub created_at: i64,
 }
 
+/// 跨 Worktree 同一文件撞车冲突明细
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeFileConflict {
+    /// 被多个活跃 Worktree 同时触碰的相对文件路径
+    pub file_path: String,
+    /// 涉及冲突的 Worktree ID 列表
+    pub worktree_ids: Vec<String>,
+    /// 涉及冲突的 Git 分支名称列表（与 `worktree_ids` 对应）
+    pub branches: Vec<String>,
+}
+
+/// 单个仓库的跨 Worktree 冲突雷达扫描报告
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictRadarReport {
+    /// 所属仓库 ID
+    pub repo_id: String,
+    /// 实际扫描的活跃 Worktree 数量
+    pub scanned_worktrees: usize,
+    /// 按冲突 Worktree 数量降序 + 路径升序排列的文件冲突列表
+    pub conflicts: Vec<WorktreeFileConflict>,
+    /// 扫描完成时间戳（Unix 毫秒）
+    pub scanned_at: i64,
+}
+
+/// Worktree 同步基准分支所采用的 Git 合并策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStrategy {
+    /// 基于基准分支变基重放提交（默认）
+    #[default]
+    Rebase,
+    /// 直接合并基准分支到当前分支
+    Merge,
+}
+
+/// `worktree.sync_base` 安全同步操作结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSyncResult {
+    /// 目标 Worktree ID
+    pub worktree_id: String,
+    /// 同步对齐的基准引用（如 `main`）
+    pub base_ref: String,
+    /// 本次采用的同步策略
+    pub strategy: SyncStrategy,
+    /// 是否已完成同步（未提交阻塞或冲突回滚时为 `false`）
+    pub synced: bool,
+    /// 当前分支是否已包含基准分支最新提交（无需变更）
+    pub already_up_to_date: bool,
+    /// 若发生冲突并已自动回滚，此处列出冲突文件路径清单
+    pub conflict_files: Vec<String>,
+    /// 操作完成后的当前 `HEAD` Commit Hash
+    pub new_head: String,
+    /// 面向用户与日志的可读状态说明
+    pub message: String,
+}
+
 /// 与 Worktree 绑定的 Agent 会话记录
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -697,5 +753,48 @@ post_create = "pnpm install"
         let race_decoded: RaceGroup =
             serde_json::from_str(&race_json).expect("反序列化 RaceGroup 失败");
         assert_eq!(race_decoded, race);
+    }
+
+    #[test]
+    fn test_conflict_radar_and_sync_base_roundtrip() {
+        let report = ConflictRadarReport {
+            repo_id: "repo-1".to_string(),
+            scanned_worktrees: 3,
+            conflicts: vec![WorktreeFileConflict {
+                file_path: "crates/keel-daemon/src/rpc_handler.rs".to_string(),
+                worktree_ids: vec!["wt-a".to_string(), "wt-b".to_string()],
+                branches: vec!["keel/feat-a".to_string(), "keel/feat-b".to_string()],
+            }],
+            scanned_at: 1_767_225_600_123,
+        };
+        let report_json =
+            serde_json::to_string(&report).expect("序列化 ConflictRadarReport 失败");
+        let report_decoded: ConflictRadarReport =
+            serde_json::from_str(&report_json).expect("反序列化 ConflictRadarReport 失败");
+        assert_eq!(report_decoded, report);
+
+        let sync_res = WorktreeSyncResult {
+            worktree_id: "wt-a".to_string(),
+            base_ref: "main".to_string(),
+            strategy: SyncStrategy::Rebase,
+            synced: false,
+            already_up_to_date: false,
+            conflict_files: vec!["src/shared.rs".to_string()],
+            new_head: "deadbeef1234".to_string(),
+            message: "检测到冲突并已自动回滚".to_string(),
+        };
+        let sync_json =
+            serde_json::to_string(&sync_res).expect("序列化 WorktreeSyncResult 失败");
+        assert!(sync_json.contains("\"strategy\":\"rebase\""));
+        let sync_decoded: WorktreeSyncResult =
+            serde_json::from_str(&sync_json).expect("反序列化 WorktreeSyncResult 失败");
+        assert_eq!(sync_decoded, sync_res);
+
+        let merge_strategy_json =
+            serde_json::to_string(&SyncStrategy::Merge).expect("序列化 SyncStrategy 失败");
+        assert_eq!(merge_strategy_json, "\"merge\"");
+        let merge_decoded: SyncStrategy =
+            serde_json::from_str(&merge_strategy_json).expect("反序列化 SyncStrategy 失败");
+        assert_eq!(merge_decoded, SyncStrategy::Merge);
     }
 }
