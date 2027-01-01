@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Coins,
   Cpu,
   FileDiff,
   Flag,
@@ -20,9 +21,10 @@ import {
 } from 'lucide-react';
 import {
   formatBytes,
-  formatCostUsd,
   formatDuration,
   formatRelativeTime,
+  formatTokens,
+  formatUsd,
   getAgentKindMeta,
   getAgentStateMeta,
   getVerifyStatusMeta,
@@ -85,6 +87,25 @@ export function RaceCompareBoard({
     () => races.find((r) => r.id === selectedRaceId) ?? races[0] ?? null,
     [races, selectedRaceId],
   );
+
+  // 多参赛者对比：自动找出有效费用最低与峰值内存最低的参赛者
+  const { minCostUsd, minPeakRss } = useMemo(() => {
+    const entries = currentRace?.entries ?? [];
+    if (entries.length < 2) {
+      return { minCostUsd: null as number | null, minPeakRss: null as number | null };
+    }
+    const validCosts = entries
+      .map((e) => e.estimated_cost_usd)
+      .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v) && v > 0);
+    const validRss = entries
+      .map((e) => e.peak_rss_bytes)
+      .filter((v) => Number.isFinite(v) && v > 0);
+
+    return {
+      minCostUsd: validCosts.length >= 2 ? Math.min(...validCosts) : null,
+      minPeakRss: validRss.length >= 2 ? Math.min(...validRss) : null,
+    };
+  }, [currentRace]);
 
   const handleRunVerify = async (raceId: string, worktreeId?: string) => {
     const key = worktreeId ?? `${raceId}__all`;
@@ -259,6 +280,16 @@ export function RaceCompareBoard({
                 verifyingKey === `${currentRace.id}__all` ||
                 entry.verify_status === 'running';
               const isPicking = pickingWtId === entry.worktree_id;
+              const isCheapest =
+                minCostUsd !== null &&
+                entry.estimated_cost_usd !== null &&
+                entry.estimated_cost_usd !== undefined &&
+                Math.abs(entry.estimated_cost_usd - minCostUsd) < 1e-9;
+              const isLowestRss =
+                minPeakRss !== null && entry.peak_rss_bytes === minPeakRss;
+              const inTok = entry.input_tokens ?? 0;
+              const outTok = entry.output_tokens ?? 0;
+              const cacheTok = entry.cache_read_tokens ?? 0;
 
               return (
                 <article
@@ -369,10 +400,23 @@ export function RaceCompareBoard({
                       </div>
                     </div>
 
-                    <div className="rounded-lg border border-zinc-800/70 bg-zinc-950/50 px-2.5 py-2">
-                      <div className="flex items-center gap-1 text-[10px] text-zinc-500">
-                        <Cpu className="h-3 w-3" />
-                        峰值 RSS
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 ${
+                        isLowestRss
+                          ? 'border-sky-500/45 bg-sky-950/25'
+                          : 'border-zinc-800/70 bg-zinc-950/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-500">
+                        <span className="inline-flex items-center gap-1">
+                          <Cpu className="h-3 w-3" />
+                          峰值 RSS
+                        </span>
+                        {isLowestRss && (
+                          <span className="rounded border border-sky-500/45 bg-sky-500/15 px-1 py-0.2 text-[9px] font-semibold text-sky-200">
+                            最省内存
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 font-mono font-semibold text-zinc-200">
                         {formatBytes(entry.peak_rss_bytes)}
@@ -395,10 +439,52 @@ export function RaceCompareBoard({
                       </div>
                     </div>
 
-                    <div className="rounded-lg border border-zinc-800/70 bg-zinc-950/50 px-2.5 py-2">
-                      <div className="text-[10px] text-zinc-500">估算费用</div>
-                      <div className="mt-0.5 font-mono font-semibold text-zinc-200">
-                        {formatCostUsd(entry.estimated_cost_usd)}
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 ${
+                        isCheapest
+                          ? 'border-emerald-500/45 bg-emerald-950/25'
+                          : 'border-zinc-800/70 bg-zinc-950/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-500">
+                        <span className="inline-flex items-center gap-1">
+                          <Coins className="h-3 w-3" />
+                          USD 成本
+                        </span>
+                        {isCheapest && (
+                          <span className="rounded border border-emerald-500/45 bg-emerald-500/15 px-1 py-0.2 text-[9px] font-semibold text-emerald-200">
+                            最省费用
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 font-mono font-semibold text-emerald-300">
+                        {formatUsd(entry.estimated_cost_usd)}
+                      </div>
+                    </div>
+
+                    <div className="col-span-2 rounded-lg border border-zinc-800/70 bg-zinc-950/50 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-500">
+                        Input / Output / Cache Tokens
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]">
+                        <span className="text-zinc-400">
+                          In{' '}
+                          <strong className="text-zinc-200">
+                            {formatTokens(inTok)}
+                          </strong>
+                        </span>
+                        <span className="text-zinc-400">
+                          Out{' '}
+                          <strong className="text-zinc-200">
+                            {formatTokens(outTok)}
+                          </strong>
+                        </span>
+                        <span className="text-zinc-400">
+                          Cache{' '}
+                          <strong className="text-emerald-300">
+                            {formatTokens(cacheTok)}
+                          </strong>
+                        </span>
                       </div>
                     </div>
                   </div>

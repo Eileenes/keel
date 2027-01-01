@@ -81,6 +81,9 @@ pub mod methods {
     // 全局内存与重复 MCP 检测汇总
     pub const MEMORY_SUMMARY: &str = "memory.summary";
 
+    // 真实 Token 与 USD 成本实时汇总账单
+    pub const COST_SUMMARY: &str = "cost.summary";
+
     // 扩展（如共享 MCP 或辅助插件）状态与开关
     pub const EXTENSION_STATUS: &str = "extension.status";
     pub const EXTENSION_TOGGLE: &str = "extension.toggle";
@@ -113,6 +116,8 @@ pub mod events {
     pub const QUEUE_UPDATED: &str = "event.queue_updated";
     /// 轮次快照创建完成推送
     pub const CHECKPOINT_CREATED: &str = "event.checkpoint_created";
+    /// 会话 Token 用量或 USD 费用更新推送
+    pub const COST_UPDATED: &str = "event.cost_updated";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -326,6 +331,7 @@ mod tests {
             methods::COMPARE_PICK_WINNER,
             methods::PERMISSION_RESPOND,
             methods::MEMORY_SUMMARY,
+            methods::COST_SUMMARY,
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
             methods::CHECKPOINT_CREATE,
@@ -334,7 +340,7 @@ mod tests {
             methods::CHECKPOINT_RESTORE,
             methods::CHECKPOINT_DELETE,
         ];
-        assert_eq!(all_methods.len(), 48);
+        assert_eq!(all_methods.len(), 49);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -349,8 +355,9 @@ mod tests {
             events::RACE_UPDATED,
             events::QUEUE_UPDATED,
             events::CHECKPOINT_CREATED,
+            events::COST_UPDATED,
         ];
-        assert_eq!(all_events.len(), 9);
+        assert_eq!(all_events.len(), 10);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

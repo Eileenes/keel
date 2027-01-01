@@ -3,6 +3,7 @@ import type {
   AgentKind,
   AgentState,
   AnnotationStatus,
+  CostSource,
   VerifyStatus,
 } from './types';
 
@@ -70,12 +71,51 @@ export function formatRelativeTime(tsMs: number): string {
   return `${days} 天前`;
 }
 
-/** 格式化估算美元费用 */
-export function formatCostUsd(cost: number | null | undefined): string {
-  if (cost === null || cost === undefined || !Number.isFinite(cost)) {
+/** 格式化 Token 数为紧凑可读串（例如 `12.4k`、`1.20m`、`850`） */
+export function formatTokens(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n) || n <= 0) {
+    return '0';
+  }
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)}m`;
+  }
+  if (n >= 1_000) {
+    return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return `${Math.round(n)}`;
+}
+
+/** 格式化美元成本（例如 `$0.185`、`$1.42`、`$0.00`） */
+export function formatUsd(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) {
     return '—';
   }
-  return `$${cost.toFixed(3)}`;
+  if (v <= 0) {
+    return '$0.00';
+  }
+  if (v < 1) {
+    return `$${v.toFixed(3)}`;
+  }
+  return `$${v.toFixed(2)}`;
+}
+
+/** 格式化估算美元费用（向后兼容别名） */
+export function formatCostUsd(cost: number | null | undefined): string {
+  return formatUsd(cost);
+}
+
+/** 成本数据来源中文标签 */
+export function getCostSourceLabel(source: CostSource): string {
+  switch (source) {
+    case 'output_parser':
+      return '终端解析';
+    case 'hook':
+      return 'Hook';
+    case 'acp':
+      return 'ACP';
+    case 'estimated':
+      return '单价估算';
+  }
 }
 
 /** 截取短 Commit Hash */

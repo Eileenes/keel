@@ -612,12 +612,127 @@ public struct GlobalMemorySummary: Codable, Hashable, Sendable {
     }
 }
 
+/// 真实 Token 与 USD 费用数据来源
+public enum CostSource: String, Codable, Hashable, Sendable {
+    /// 从 CLI PTY 终端文本流实时解析
+    case outputParser = "output_parser"
+    /// 从隔离临时 Hook 事件流采集
+    case hook
+    /// 从 ACP 结构化 JSON-RPC 通知提取
+    case acp
+    /// 按内置模型单价表估算
+    case estimated
+
+    /// 中文展示名称
+    public var displayName: String {
+        switch self {
+        case .outputParser: return "输出解析"
+        case .hook: return "Hook"
+        case .acp: return "ACP"
+        case .estimated: return "估算"
+        }
+    }
+}
+
+/// 单个会话的实时 Token 用量与 USD 成本账单
+public struct SessionCostUsage: Codable, Hashable, Sendable, Identifiable {
+    public let sessionId: String
+    public let worktreeId: String
+    public let agentKind: AgentKind
+    public let inputTokens: UInt64
+    public let outputTokens: UInt64
+    public let cacheReadTokens: UInt64
+    public let cacheWriteTokens: UInt64
+    public let estimatedCostUsd: Double
+    public let modelHint: String?
+    public let source: CostSource
+    public let updatedAt: Int64
+
+    public var id: String { sessionId }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case agentKind = "agent_kind"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case estimatedCostUsd = "estimated_cost_usd"
+        case modelHint = "model_hint"
+        case source
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        sessionId: String,
+        worktreeId: String,
+        agentKind: AgentKind,
+        inputTokens: UInt64,
+        outputTokens: UInt64,
+        cacheReadTokens: UInt64,
+        cacheWriteTokens: UInt64,
+        estimatedCostUsd: Double,
+        modelHint: String? = nil,
+        source: CostSource,
+        updatedAt: Int64
+    ) {
+        self.sessionId = sessionId
+        self.worktreeId = worktreeId
+        self.agentKind = agentKind
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.estimatedCostUsd = estimatedCostUsd
+        self.modelHint = modelHint
+        self.source = source
+        self.updatedAt = updatedAt
+    }
+}
+
+/// 全局 Token 用量与 USD 成本汇总账单
+public struct CostSummary: Codable, Hashable, Sendable {
+    public let totalCostUsd: Double
+    public let totalInputTokens: UInt64
+    public let totalOutputTokens: UInt64
+    public let totalCacheReadTokens: UInt64
+    public let sessions: [SessionCostUsage]
+    public let sampledAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case totalCostUsd = "total_cost_usd"
+        case totalInputTokens = "total_input_tokens"
+        case totalOutputTokens = "total_output_tokens"
+        case totalCacheReadTokens = "total_cache_read_tokens"
+        case sessions
+        case sampledAt = "sampled_at"
+    }
+
+    public init(
+        totalCostUsd: Double,
+        totalInputTokens: UInt64,
+        totalOutputTokens: UInt64,
+        totalCacheReadTokens: UInt64,
+        sessions: [SessionCostUsage],
+        sampledAt: Int64
+    ) {
+        self.totalCostUsd = totalCostUsd
+        self.totalInputTokens = totalInputTokens
+        self.totalOutputTokens = totalOutputTokens
+        self.totalCacheReadTokens = totalCacheReadTokens
+        self.sessions = sessions
+        self.sampledAt = sampledAt
+    }
+}
+
 /// Worktree 与关联会话、实时资源指标聚合视图（用于侧边栏与看板渲染）
 public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
     public let worktree: Worktree
     public let session: Session?
     public let sessions: [Session]?
     public let metrics: ProcessMetrics?
+    public let cost: SessionCostUsage?
     public let dirtyFilesCount: Int?
     public let openAnnotationsCount: Int?
     public let queuedPromptsCount: Int?
@@ -634,6 +749,7 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         case session
         case sessions
         case metrics
+        case cost
         case dirtyFilesCount = "dirty_files_count"
         case openAnnotationsCount = "open_annotations_count"
         case queuedPromptsCount = "queued_prompts_count"
@@ -644,6 +760,7 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         session: Session? = nil,
         sessions: [Session]? = nil,
         metrics: ProcessMetrics? = nil,
+        cost: SessionCostUsage? = nil,
         dirtyFilesCount: Int? = nil,
         openAnnotationsCount: Int? = nil,
         queuedPromptsCount: Int? = nil
@@ -652,6 +769,7 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         self.session = session
         self.sessions = sessions
         self.metrics = metrics
+        self.cost = cost
         self.dirtyFilesCount = dirtyFilesCount
         self.openAnnotationsCount = openAnnotationsCount
         self.queuedPromptsCount = queuedPromptsCount
@@ -1286,6 +1404,9 @@ public struct RaceEntry: Codable, Hashable, Sendable {
     public let linesAdded: UInt32
     public let linesDeleted: UInt32
     public let estimatedCostUsd: Double?
+    public let inputTokens: UInt64
+    public let outputTokens: UInt64
+    public let cacheReadTokens: UInt64
 
     enum CodingKeys: String, CodingKey {
         case raceId = "race_id"
@@ -1301,6 +1422,29 @@ public struct RaceEntry: Codable, Hashable, Sendable {
         case linesAdded = "lines_added"
         case linesDeleted = "lines_deleted"
         case estimatedCostUsd = "estimated_cost_usd"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.raceId = try container.decode(String.self, forKey: .raceId)
+        self.worktreeId = try container.decode(String.self, forKey: .worktreeId)
+        self.sessionId = try container.decode(String.self, forKey: .sessionId)
+        self.agentKind = try container.decode(AgentKind.self, forKey: .agentKind)
+        self.state = try container.decode(AgentState.self, forKey: .state)
+        self.verifyStatus = try container.decode(VerifyStatus.self, forKey: .verifyStatus)
+        self.verifyOutput = try container.decodeIfPresent(String.self, forKey: .verifyOutput)
+        self.durationMs = try container.decode(UInt64.self, forKey: .durationMs)
+        self.peakRssBytes = try container.decode(UInt64.self, forKey: .peakRssBytes)
+        self.filesChanged = try container.decode(UInt32.self, forKey: .filesChanged)
+        self.linesAdded = try container.decode(UInt32.self, forKey: .linesAdded)
+        self.linesDeleted = try container.decode(UInt32.self, forKey: .linesDeleted)
+        self.estimatedCostUsd = try container.decodeIfPresent(Double.self, forKey: .estimatedCostUsd)
+        self.inputTokens = try container.decodeIfPresent(UInt64.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try container.decodeIfPresent(UInt64.self, forKey: .outputTokens) ?? 0
+        self.cacheReadTokens = try container.decodeIfPresent(UInt64.self, forKey: .cacheReadTokens) ?? 0
     }
 }
 
@@ -1482,6 +1626,7 @@ public enum RpcConstants {
 
         public static let permissionRespond = "permission.respond"
         public static let memorySummary = "memory.summary"
+        public static let costSummary = "cost.summary"
         public static let extensionStatus = "extension.status"
         public static let extensionToggle = "extension.toggle"
 
@@ -1503,6 +1648,7 @@ public enum RpcConstants {
         public static let raceUpdated = "event.race_updated"
         public static let queueUpdated = "event.queue_updated"
         public static let checkpointCreated = "event.checkpoint_created"
+        public static let costUpdated = "event.cost_updated"
     }
 }
 
@@ -1700,4 +1846,25 @@ public func formatBytesMB(_ bytes: UInt64) -> String {
     } else {
         return String(format: "%.1f MB", mb)
     }
+}
+
+/// 辅助格式化美元费用为紧凑字符串（如 `$0.42` / `$0.185`）
+public func formatCostUsd(_ usd: Double) -> String {
+    guard usd.isFinite, usd > 0 else {
+        return "$0.00"
+    }
+    if usd < 0.1 {
+        return String(format: "$%.3f", usd)
+    }
+    return String(format: "$%.2f", usd)
+}
+
+/// 辅助格式化 Token 数为紧凑字符串（如 `12.4k` / `1.20m`）
+public func formatTokensCompact(_ tokens: UInt64) -> String {
+    if tokens >= 1_000_000 {
+        return String(format: "%.2fm", Double(tokens) / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        return String(format: "%.1fk", Double(tokens) / 1_000.0)
+    }
+    return "\(tokens)"
 }

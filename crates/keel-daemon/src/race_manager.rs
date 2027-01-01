@@ -106,6 +106,9 @@ impl RaceManager {
                 lines_added: 0,
                 lines_deleted: 0,
                 estimated_cost_usd: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             });
         }
 
@@ -142,6 +145,15 @@ impl RaceManager {
                 if let Ok(Some(sess)) = self.core.store.get_session(&entry.session_id) {
                     entry.state = sess.state;
                     entry.peak_rss_bytes = entry.peak_rss_bytes.max(sess.peak_rss_bytes);
+                }
+                if let Ok(Some(cost)) = self.core.store.get_session_cost(&entry.session_id) {
+                    entry.input_tokens = entry.input_tokens.max(cost.input_tokens);
+                    entry.output_tokens = entry.output_tokens.max(cost.output_tokens);
+                    entry.cache_read_tokens = entry.cache_read_tokens.max(cost.cache_read_tokens);
+                    let prev_usd = entry.estimated_cost_usd.unwrap_or(0.0);
+                    if cost.estimated_cost_usd > 0.0 && cost.estimated_cost_usd >= prev_usd {
+                        entry.estimated_cost_usd = Some(cost.estimated_cost_usd);
+                    }
                 }
                 if let Ok(Some(wt)) = self.core.store.get_worktree(&entry.worktree_id) {
                     let (fc, la, ld) = worktree_engine::git_diff_stats(
@@ -369,6 +381,16 @@ async fn verify_single_entry(
             .peak_rss_bytes
             .max(sess.peak_rss_bytes)
             .max(live_rss);
+    }
+
+    if let Ok(Some(cost)) = core.store.get_session_cost(&entry.session_id) {
+        entry.input_tokens = entry.input_tokens.max(cost.input_tokens);
+        entry.output_tokens = entry.output_tokens.max(cost.output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.max(cost.cache_read_tokens);
+        let prev_usd = entry.estimated_cost_usd.unwrap_or(0.0);
+        if cost.estimated_cost_usd > 0.0 && cost.estimated_cost_usd >= prev_usd {
+            entry.estimated_cost_usd = Some(cost.estimated_cost_usd);
+        }
     }
 
     let wt_path = Path::new(&wt.worktree_path);

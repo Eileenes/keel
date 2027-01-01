@@ -462,6 +462,9 @@ public final class MainSplitViewController: NSSplitViewController {
                     if let summary = try? await self.udsClient.memorySummary() {
                         self.sidebarVC.updateMemorySummary(summary)
                     }
+                    if let costSummary = try? await self.udsClient.costSummary() {
+                        self.sidebarVC.updateCostSummary(costSummary)
+                    }
                 }
             }
         }
@@ -472,6 +475,7 @@ public final class MainSplitViewController: NSSplitViewController {
             async let reposTask = udsClient.listRepos()
             async let bundlesTask = udsClient.listWorktrees()
             async let summaryTask = udsClient.memorySummary()
+            async let costTask = udsClient.costSummary()
             async let radarTask = udsClient.conflictRadar()
 
             let fetchedRepos = try await reposTask
@@ -508,6 +512,9 @@ public final class MainSplitViewController: NSSplitViewController {
 
             if let summary = try? await summaryTask {
                 sidebarVC.updateMemorySummary(summary)
+            }
+            if let costSummary = try? await costTask {
+                sidebarVC.updateCostSummary(costSummary)
             }
             if let reports = try? await radarTask {
                 self.conflictReports = reports
@@ -630,6 +637,7 @@ public final class MainSplitViewController: NSSplitViewController {
                             session: newSession,
                             sessions: old.sessions,
                             metrics: old.metrics,
+                            cost: old.cost,
                             dirtyFilesCount: old.dirtyFilesCount,
                             openAnnotationsCount: old.openAnnotationsCount,
                             queuedPromptsCount: old.queuedPromptsCount
@@ -658,6 +666,7 @@ public final class MainSplitViewController: NSSplitViewController {
                         session: old.session,
                         sessions: old.sessions,
                         metrics: metrics,
+                        cost: old.cost,
                         dirtyFilesCount: old.dirtyFilesCount,
                         openAnnotationsCount: old.openAnnotationsCount,
                         queuedPromptsCount: old.queuedPromptsCount
@@ -718,6 +727,7 @@ public final class MainSplitViewController: NSSplitViewController {
                         session: updatedSession,
                         sessions: old.sessions,
                         metrics: old.metrics,
+                        cost: old.cost,
                         dirtyFilesCount: old.dirtyFilesCount,
                         openAnnotationsCount: old.openAnnotationsCount,
                         queuedPromptsCount: old.queuedPromptsCount
@@ -735,6 +745,29 @@ public final class MainSplitViewController: NSSplitViewController {
                 }
             }
 
+        case RpcConstants.Event.costUpdated:
+            if let usage = try? notification.params?.decode(SessionCostUsage.self) {
+                sidebarVC.updateSessionCost(usage)
+                if let idx = bundles.firstIndex(where: {
+                    $0.worktree.id == usage.worktreeId || $0.primarySession?.id == usage.sessionId
+                }) {
+                    let old = bundles[idx]
+                    bundles[idx] = WorktreeBundle(
+                        worktree: old.worktree,
+                        session: old.session,
+                        sessions: old.sessions,
+                        metrics: old.metrics,
+                        cost: usage,
+                        dirtyFilesCount: old.dirtyFilesCount,
+                        openAnnotationsCount: old.openAnnotationsCount,
+                        queuedPromptsCount: old.queuedPromptsCount
+                    )
+                    if selectedWorktreeId == old.worktree.id {
+                        workspaceVC.updateSelectedBundle(bundles[idx])
+                    }
+                }
+            }
+
         default:
             break
         }
@@ -748,6 +781,7 @@ public final class MainSplitViewController: NSSplitViewController {
                 session: old.session,
                 sessions: old.sessions,
                 metrics: old.metrics,
+                cost: old.cost,
                 dirtyFilesCount: old.dirtyFilesCount,
                 openAnnotationsCount: old.openAnnotationsCount,
                 queuedPromptsCount: pendingCount
@@ -2443,7 +2477,12 @@ private final class WorkspaceContainerViewController: NSViewController {
         let rssBytes = bundle.metrics?.totalRssBytes ?? session?.lastRssBytes ?? 0
         let stateText = session?.state.displayName ?? "无活动会话"
         let agentText = session?.agentKind.displayName ?? "未分配"
-        metaLabel.stringValue = "WORKTREE_PORT :\(bundle.worktree.allocatedPort)  |  \(agentText) (\(stateText))  |  RSS \(formatBytesMB(rssBytes))"
+        let costSegment = bundle.cost.flatMap { cost in
+            (cost.estimatedCostUsd > 0 || cost.inputTokens > 0 || cost.outputTokens > 0)
+                ? "  |  费用 \(formatCostUsd(cost.estimatedCostUsd))"
+                : nil
+        } ?? ""
+        metaLabel.stringValue = "WORKTREE_PORT :\(bundle.worktree.allocatedPort)  |  \(agentText) (\(stateText))  |  RSS \(formatBytesMB(rssBytes))\(costSegment)"
 
         currentSessionId = session?.id
         currentQueueCount = bundle.queuedPromptsCount ?? 0

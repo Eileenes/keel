@@ -24,8 +24,8 @@ use keel_protocol::acp::{
     SessionPromptParams, SessionUpdateNotification,
 };
 use keel_protocol::{
-    AgentKind, AgentState, AvailableAgentInfo, KeelConfig, PermissionDecision, PermissionRequest,
-    RpcId, RpcRequest, RpcResponse, TransportMode,
+    AgentKind, AgentState, AvailableAgentInfo, CostSource, KeelConfig, PermissionDecision,
+    PermissionRequest, RpcId, RpcRequest, RpcResponse, SessionCostUsage, TransportMode,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -34,6 +34,7 @@ use tokio::process::{ChildStdin, Command as TokioCommand};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 use uuid::Uuid;
 
+use crate::cost_tracker::SessionCostParser;
 use crate::process_monitor::{self, now_ms};
 use crate::pty_manager::{kill_process_tree, PtyManager};
 use crate::review_store::ReviewStore;
@@ -87,6 +88,8 @@ pub enum TrackerEvent {
         stream_id: u32,
         data: Bytes,
     },
+    /// 会话 Token 用量或 USD 费用发生更新 -> 落盘并推送 `event.cost_updated`
+    CostUpdated(SessionCostUsage),
 }
 
 /// 挂起的权限审批上下文
@@ -121,6 +124,7 @@ struct TrackedSession {
     vt_parser: vt100::Parser<OscCollector>,
     osc_queue: Arc<Mutex<Vec<OscNotification>>>,
     acp_handle: Option<Arc<AcpRuntimeHandle>>,
+    cost_parser: SessionCostParser,
 }
 
 /// ACP 子进程双向运行句柄
@@ -390,6 +394,7 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
             vt_parser,
             osc_queue,
             acp_handle: None,
+            cost_parser: SessionCostParser::new(session_id, worktree_id, agent_kind),
         };
 
         let pgid = match transport_mode {
@@ -593,6 +598,16 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
     ) -> Result<(), TrackerError> {
         let val: Value = serde_json::from_str(raw_line)
             .map_err(|e| TrackerError::Acp(format!("非 JSON 输出 `{raw_line}`: {e}")))?;
+
+        // 第 2 层 ACP 结构化 Token / Cost 实时提取
+        let acp_cost_update = {
+            let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+            map.get_mut(session_id)
+                .and_then(|sess| sess.cost_parser.feed_structured_json_with_source(&val, CostSource::Acp))
+        };
+        if let Some(usage) = acp_cost_update {
+            let _ = self.event_tx.send(TrackerEvent::CostUpdated(usage));
+        }
 
         // 情况 A：子进程请求或通知（包含 `method` 字段）
         if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
@@ -823,13 +838,14 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
             },
         }
 
-        let action = {
+        let (action, cost_update) = {
             let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
             let Some(sess) = map.get_mut(session_id) else {
                 return;
             };
             sess.last_output_at = Instant::now();
             sess.vt_parser.process(data);
+            let cost_update = sess.cost_parser.feed_pty_bytes(data);
 
             // 1. 优先消费本次触发的 OSC 9/99/777 通知
             let osc_events: Vec<OscNotification> = {
@@ -891,8 +907,12 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
                 }
             }
 
-            decided
+            (decided, cost_update)
         };
+
+        if let Some(usage) = cost_update {
+            let _ = self.event_tx.send(TrackerEvent::CostUpdated(usage));
+        }
 
         match action {
             Action::None => {}
@@ -917,15 +937,19 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
 
     /// 处理进程退出事件（仅当不是主动休眠引起时切换至 `Done` 或 `Error`）
     pub fn on_process_exited(&self, session_id: &str, exit_code: Option<i32>) {
-        let is_suspending = {
+        let (is_suspending, flushed_cost) = {
             let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
             if let Some(s) = map.get_mut(session_id) {
                 s.exited = true;
-                s.suspending
+                let flushed = s.cost_parser.flush_pending();
+                (s.suspending, flushed)
             } else {
-                false
+                (false, None)
             }
         };
+        if let Some(usage) = flushed_cost {
+            let _ = self.event_tx.send(TrackerEvent::CostUpdated(usage));
+        }
         if is_suspending {
             return;
         }
@@ -1251,6 +1275,17 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             return;
         };
+
+        // 第 1 层隔离 Hook 结构化 Token / Cost 实时提取
+        let hook_cost_update = {
+            let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+            map.get_mut(session_id)
+                .and_then(|sess| sess.cost_parser.feed_structured_json_with_source(&val, CostSource::Hook))
+        };
+        if let Some(usage) = hook_cost_update {
+            let _ = self.event_tx.send(TrackerEvent::CostUpdated(usage));
+        }
+
         let ev_name = val
             .get("event")
             .and_then(|v| v.as_str())
@@ -1292,22 +1327,32 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
         }
     }
 
-    /// 第 3 层静默超时检测：长时间无输出将 `Working` 状态优雅回落至 `Idle`
+    /// 第 3 层静默超时检测：长时间无输出将 `Working` 状态优雅回落至 `Idle`，并冲刷残留未换行成本统计
     fn check_silence_timeouts(&self) {
-        let to_idle: Vec<String> = {
-            let map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+        let (to_idle, stale_costs): (Vec<String>, Vec<SessionCostUsage>) = {
+            let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
             let now = Instant::now();
-            map.iter()
-                .filter(|(_, s)| {
-                    s.transport_mode == TransportMode::Pty
-                        && s.state == AgentState::Working
-                        && now.duration_since(s.last_output_at)
-                            >= Duration::from_millis(SILENCE_TO_IDLE_MS)
-                })
-                .map(|(sid, _)| sid.clone())
-                .collect()
+            let mut idle_sids = Vec::new();
+            let mut costs = Vec::new();
+
+            for (sid, s) in map.iter_mut() {
+                if let Some(usage) = s.cost_parser.flush_if_stale() {
+                    costs.push(usage);
+                }
+                if s.transport_mode == TransportMode::Pty
+                    && s.state == AgentState::Working
+                    && now.duration_since(s.last_output_at)
+                        >= Duration::from_millis(SILENCE_TO_IDLE_MS)
+                {
+                    idle_sids.push(sid.clone());
+                }
+            }
+            (idle_sids, costs)
         };
 
+        for usage in stale_costs {
+            let _ = self.event_tx.send(TrackerEvent::CostUpdated(usage));
+        }
         for sid in to_idle {
             self.transition_state(&sid, AgentState::Idle);
         }

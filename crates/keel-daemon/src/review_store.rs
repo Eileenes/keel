@@ -1,16 +1,18 @@
 //! SQLite 持久化存储层（`rusqlite` bundled + WAL 模式）
 //!
-//! 管理全部 8 张核心表：`repos`、`worktrees`、`sessions`、
+//! 管理全部 9 张核心表：`repos`、`worktrees`、`sessions`、`session_costs`、
 //! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`、`worktree_checkpoints`，
-//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化、零污染轮次快照记录及修复指令拼接能力。
+//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化、零污染轮次快照记录、实时成本账单及修复指令拼接能力。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, CheckpointTrigger, DiffSide, QueuedPromptItem,
-    QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session,
-    TransportMode, VerifyStatus, Worktree, WorktreeCheckpoint, WorktreeStatus,
+    AgentKind, AgentState, AnnotationStatus, CheckpointTrigger, CostSource, CostSummary, DiffSide,
+    QueuedPromptItem, QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, Repo,
+    ReviewAnnotation, Session, SessionCostUsage, TransportMode, VerifyStatus, Worktree,
+    WorktreeCheckpoint, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -71,7 +73,7 @@ impl ReviewStore {
         Ok(store)
     }
 
-    /// 初始化 WAL 模式、外键约束及 8 张核心数据表（向后兼容已有数据库）
+    /// 初始化 WAL 模式、外键约束及 9 张核心数据表（向后兼容已有数据库）
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -114,6 +116,20 @@ impl ReviewStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS session_costs (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                agent_kind TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                model_hint TEXT,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS review_annotations (
                 id TEXT PRIMARY KEY,
                 worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
@@ -153,6 +169,9 @@ impl ReviewStore {
                 lines_added INTEGER NOT NULL DEFAULT 0,
                 lines_deleted INTEGER NOT NULL DEFAULT 0,
                 estimated_cost_usd REAL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (race_id, worktree_id)
             );
 
@@ -182,11 +201,23 @@ impl ReviewStore {
 
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
+            CREATE INDEX IF NOT EXISTS idx_session_costs_worktree ON session_costs(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_annotations_worktree ON review_annotations(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_race_groups_repo ON race_groups(repo_id);
             CREATE INDEX IF NOT EXISTS idx_prompt_queue_session_status_pos ON prompt_queue(session_id, status, position);
             CREATE INDEX IF NOT EXISTS idx_checkpoints_worktree_seq ON worktree_checkpoints(worktree_id, seq DESC);
             "#,
+        )?;
+
+        // 向后兼容旧版 SQLite 数据库：幂等检查并补齐 race_entries Token 统计列
+        ensure_table_columns(
+            &conn,
+            "race_entries",
+            &[
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ],
         )?;
         Ok(())
     }
@@ -725,8 +756,8 @@ impl ReviewStore {
             let verify_str = enum_to_db(&entry.verify_status)?;
             tx.execute(
                 "INSERT INTO race_entries
-                 (race_id, worktree_id, session_id, agent_kind, state, verify_status, verify_output, duration_ms, peak_rss_bytes, files_changed, lines_added, lines_deleted, estimated_cost_usd)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 (race_id, worktree_id, session_id, agent_kind, state, verify_status, verify_output, duration_ms, peak_rss_bytes, files_changed, lines_added, lines_deleted, estimated_cost_usd, input_tokens, output_tokens, cache_read_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     entry.race_id,
                     entry.worktree_id,
@@ -740,7 +771,10 @@ impl ReviewStore {
                     entry.files_changed as i64,
                     entry.lines_added as i64,
                     entry.lines_deleted as i64,
-                    entry.estimated_cost_usd
+                    entry.estimated_cost_usd,
+                    entry.input_tokens as i64,
+                    entry.output_tokens as i64,
+                    entry.cache_read_tokens as i64
                 ],
             )?;
         }
@@ -801,9 +835,21 @@ impl ReviewStore {
         {
             let status: RaceStatus = db_to_enum(&status_s)?;
             let mut stmt = conn.prepare(
-                "SELECT race_id, worktree_id, session_id, agent_kind, state, verify_status, verify_output,
-                        duration_ms, peak_rss_bytes, files_changed, lines_added, lines_deleted, estimated_cost_usd
-                 FROM race_entries WHERE race_id = ?1",
+                "SELECT re.race_id, re.worktree_id, re.session_id, re.agent_kind, re.state,
+                        re.verify_status, re.verify_output, re.duration_ms, re.peak_rss_bytes,
+                        re.files_changed, re.lines_added, re.lines_deleted,
+                        CASE
+                            WHEN re.estimated_cost_usd IS NULL AND sc.session_id IS NULL THEN NULL
+                            WHEN re.estimated_cost_usd IS NULL AND (sc.estimated_cost_usd <= 0.0 AND sc.input_tokens = 0 AND sc.output_tokens = 0 AND sc.cache_read_tokens = 0) THEN NULL
+                            WHEN sc.session_id IS NOT NULL AND sc.estimated_cost_usd >= COALESCE(re.estimated_cost_usd, 0.0) THEN sc.estimated_cost_usd
+                            ELSE re.estimated_cost_usd
+                        END AS merged_cost_usd,
+                        MAX(COALESCE(re.input_tokens, 0), COALESCE(sc.input_tokens, 0)) AS merged_input_tokens,
+                        MAX(COALESCE(re.output_tokens, 0), COALESCE(sc.output_tokens, 0)) AS merged_output_tokens,
+                        MAX(COALESCE(re.cache_read_tokens, 0), COALESCE(sc.cache_read_tokens, 0)) AS merged_cache_read_tokens
+                 FROM race_entries re
+                 LEFT JOIN session_costs sc ON sc.session_id = re.session_id
+                 WHERE re.race_id = ?1",
             )?;
             let entry_rows = stmt.query_map(params![&id], extract_race_entry_tuple)?;
             let mut entries = Vec::new();
@@ -840,8 +886,11 @@ impl ReviewStore {
                  files_changed = ?6,
                  lines_added = ?7,
                  lines_deleted = ?8,
-                 estimated_cost_usd = ?9
-             WHERE race_id = ?10 AND worktree_id = ?11",
+                 estimated_cost_usd = ?9,
+                 input_tokens = MAX(input_tokens, ?10),
+                 output_tokens = MAX(output_tokens, ?11),
+                 cache_read_tokens = MAX(cache_read_tokens, ?12)
+             WHERE race_id = ?13 AND worktree_id = ?14",
             params![
                 state_str,
                 verify_str,
@@ -852,6 +901,9 @@ impl ReviewStore {
                 entry.lines_added as i64,
                 entry.lines_deleted as i64,
                 entry.estimated_cost_usd,
+                entry.input_tokens as i64,
+                entry.output_tokens as i64,
+                entry.cache_read_tokens as i64,
                 entry.race_id,
                 entry.worktree_id
             ],
@@ -1230,6 +1282,103 @@ impl ReviewStore {
         )?;
         Ok(count.max(0) as u32)
     }
+
+    // ==================== 会话 Token / USD 实时成本账单 CRUD ====================
+
+    /// 幂等写入或单调更新指定会话的 Token 用量与费用记录
+    pub fn upsert_session_cost(&self, usage: &SessionCostUsage) -> Result<(), StoreError> {
+        let agent_str = enum_to_db(&usage.agent_kind)?;
+        let source_str = enum_to_db(&usage.source)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO session_costs
+             (session_id, worktree_id, agent_kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, model_hint, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 input_tokens = MAX(session_costs.input_tokens, excluded.input_tokens),
+                 output_tokens = MAX(session_costs.output_tokens, excluded.output_tokens),
+                 cache_read_tokens = MAX(session_costs.cache_read_tokens, excluded.cache_read_tokens),
+                 cache_write_tokens = MAX(session_costs.cache_write_tokens, excluded.cache_write_tokens),
+                 estimated_cost_usd = MAX(session_costs.estimated_cost_usd, excluded.estimated_cost_usd),
+                 model_hint = COALESCE(excluded.model_hint, session_costs.model_hint),
+                 source = excluded.source,
+                 updated_at = MAX(session_costs.updated_at, excluded.updated_at)",
+            params![
+                usage.session_id,
+                usage.worktree_id,
+                agent_str,
+                usage.input_tokens as i64,
+                usage.output_tokens as i64,
+                usage.cache_read_tokens as i64,
+                usage.cache_write_tokens as i64,
+                usage.estimated_cost_usd,
+                usage.model_hint,
+                source_str,
+                usage.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按会话 ID 查询成本记录
+    pub fn get_session_cost(&self, session_id: &str) -> Result<Option<SessionCostUsage>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let row_opt = conn
+            .query_row(
+                "SELECT session_id, worktree_id, agent_kind, input_tokens, output_tokens,
+                        cache_read_tokens, cache_write_tokens, estimated_cost_usd,
+                        model_hint, source, updated_at
+                 FROM session_costs WHERE session_id = ?1",
+                params![session_id],
+                extract_session_cost_tuple,
+            )
+            .optional()?;
+        row_opt.map(row_to_session_cost).transpose()
+    }
+
+    /// 列出全部已采集的会话成本明细（按最近更新时间倒序）
+    pub fn list_session_costs(&self) -> Result<Vec<SessionCostUsage>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT session_id, worktree_id, agent_kind, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, estimated_cost_usd,
+                    model_hint, source, updated_at
+             FROM session_costs
+             ORDER BY updated_at DESC, session_id ASC",
+        )?;
+        let rows = stmt.query_map([], extract_session_cost_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_session_cost(item?)?);
+        }
+        Ok(out)
+    }
+
+    /// 汇总全局 Token 与 USD 成本账单
+    pub fn get_cost_summary(&self) -> Result<CostSummary, StoreError> {
+        let sessions = self.list_session_costs()?;
+        let mut total_cost_usd = 0.0_f64;
+        let mut total_input_tokens = 0_u64;
+        let mut total_output_tokens = 0_u64;
+        let mut total_cache_read_tokens = 0_u64;
+
+        for s in &sessions {
+            total_cost_usd += s.estimated_cost_usd;
+            total_input_tokens = total_input_tokens.saturating_add(s.input_tokens);
+            total_output_tokens = total_output_tokens.saturating_add(s.output_tokens);
+            total_cache_read_tokens = total_cache_read_tokens.saturating_add(s.cache_read_tokens);
+        }
+        let rounded_usd = (total_cost_usd * 1_000_000.0).round() / 1_000_000.0;
+
+        Ok(CostSummary {
+            total_cost_usd: rounded_usd,
+            total_input_tokens,
+            total_output_tokens,
+            total_cache_read_tokens,
+            sessions,
+            sampled_at: now_ms(),
+        })
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -1470,6 +1619,9 @@ type RaceEntryTuple = (
     i64,
     i64,
     Option<f64>,
+    i64,
+    i64,
+    i64,
 );
 
 fn extract_race_entry_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RaceEntryTuple> {
@@ -1487,6 +1639,9 @@ fn extract_race_entry_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RaceEnt
         row.get(10)?,
         row.get(11)?,
         row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -1505,7 +1660,78 @@ fn row_to_race_entry(t: RaceEntryTuple) -> Result<RaceEntry, StoreError> {
         lines_added: t.10.max(0) as u32,
         lines_deleted: t.11.max(0) as u32,
         estimated_cost_usd: t.12,
+        input_tokens: t.13.max(0) as u64,
+        output_tokens: t.14.max(0) as u64,
+        cache_read_tokens: t.15.max(0) as u64,
     })
+}
+
+type SessionCostTuple = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    f64,
+    Option<String>,
+    String,
+    i64,
+);
+
+fn extract_session_cost_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionCostTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn row_to_session_cost(t: SessionCostTuple) -> Result<SessionCostUsage, StoreError> {
+    Ok(SessionCostUsage {
+        session_id: t.0,
+        worktree_id: t.1,
+        agent_kind: db_to_enum::<AgentKind>(&t.2)?,
+        input_tokens: t.3.max(0) as u64,
+        output_tokens: t.4.max(0) as u64,
+        cache_read_tokens: t.5.max(0) as u64,
+        cache_write_tokens: t.6.max(0) as u64,
+        estimated_cost_usd: t.7,
+        model_hint: t.8,
+        source: db_to_enum::<CostSource>(&t.9)?,
+        updated_at: t.10,
+    })
+}
+
+/// 幂等补齐已有 SQLite 表的扩展列（确保兼容旧版本持久化库）
+fn ensure_table_columns(
+    conn: &Connection,
+    table_name: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), StoreError> {
+    let mut existing = HashSet::new();
+    let pragma_sql = format!("PRAGMA table_info({table_name})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows {
+        existing.insert(col?);
+    }
+    for (name, definition) in columns {
+        if !existing.contains(*name) {
+            let alter_sql = format!("ALTER TABLE {table_name} ADD COLUMN {name} {definition}");
+            conn.execute(&alter_sql, [])?;
+        }
+    }
+    Ok(())
 }
 
 type QueuedPromptTuple = (
@@ -1666,5 +1892,110 @@ mod tests {
         assert!(store.delete_repo(&repo.id).unwrap());
         assert_eq!(store.count_checkpoints(&wt.id).unwrap(), 0);
         assert_eq!(store.get_checkpoint("cp-1").unwrap(), None);
+    }
+
+    #[test]
+    fn test_session_costs_crud_race_fusion_and_cascade() {
+        let store = ReviewStore::open_in_memory().expect("初始化内存库失败");
+        let repo = Repo {
+            id: "repo-cost".to_string(),
+            name: "keel".to_string(),
+            root_path: "/tmp/keel-repo-cost".to_string(),
+            default_branch: "main".to_string(),
+            created_at: 1000,
+        };
+        store.insert_repo(&repo).unwrap();
+
+        let wt = Worktree {
+            id: "wt-cost".to_string(),
+            repo_id: repo.id.clone(),
+            name: "feat-cost".to_string(),
+            branch: "keel/feat-cost".to_string(),
+            base_ref: "main".to_string(),
+            worktree_path: "/tmp/keel-wt-cost".to_string(),
+            allocated_port: 14020,
+            status: WorktreeStatus::Active,
+            created_at: 1001,
+        };
+        store.insert_worktree(&wt).unwrap();
+
+        let sess = Session {
+            id: "sess-cost".to_string(),
+            stream_id: 1,
+            worktree_id: wt.id.clone(),
+            agent_kind: AgentKind::Claude,
+            transport_mode: TransportMode::Pty,
+            state: AgentState::Working,
+            pgid: Some(1234),
+            resume_token: None,
+            last_rss_bytes: 0,
+            peak_rss_bytes: 0,
+            updated_at: 1002,
+        };
+        store.insert_session(&sess).unwrap();
+
+        let race = RaceGroup {
+            id: "race-cost".to_string(),
+            repo_id: repo.id.clone(),
+            prompt_text: "测试成本融合".to_string(),
+            base_ref: "main".to_string(),
+            verify_cmd: None,
+            winner_wt_id: None,
+            status: RaceStatus::Running,
+            entries: vec![RaceEntry {
+                race_id: "race-cost".to_string(),
+                worktree_id: wt.id.clone(),
+                session_id: sess.id.clone(),
+                agent_kind: AgentKind::Claude,
+                state: AgentState::Working,
+                verify_status: VerifyStatus::Pending,
+                verify_output: None,
+                duration_ms: 0,
+                peak_rss_bytes: 0,
+                files_changed: 0,
+                lines_added: 0,
+                lines_deleted: 0,
+                estimated_cost_usd: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+            }],
+            created_at: 1003,
+        };
+        store.insert_race(&race).unwrap();
+
+        // 插入会话成本后，查询 race 应自动融合实测值
+        let cost = SessionCostUsage {
+            session_id: sess.id.clone(),
+            worktree_id: wt.id.clone(),
+            agent_kind: AgentKind::Claude,
+            input_tokens: 12_400,
+            output_tokens: 3_200,
+            cache_read_tokens: 8_100,
+            cache_write_tokens: 1_500,
+            estimated_cost_usd: 0.185,
+            model_hint: Some("claude-sonnet-4-5".to_string()),
+            source: CostSource::OutputParser,
+            updated_at: 2000,
+        };
+        store.upsert_session_cost(&cost).unwrap();
+
+        assert_eq!(store.get_session_cost(&sess.id).unwrap(), Some(cost.clone()));
+        assert_eq!(store.list_session_costs().unwrap().len(), 1);
+        let summary = store.get_cost_summary().unwrap();
+        assert!((summary.total_cost_usd - 0.185).abs() < 1e-6);
+        assert_eq!(summary.total_input_tokens, 12_400);
+        assert_eq!(summary.total_output_tokens, 3_200);
+        assert_eq!(summary.total_cache_read_tokens, 8_100);
+
+        let loaded_race = store.get_race("race-cost").unwrap().unwrap();
+        assert_eq!(loaded_race.entries[0].input_tokens, 12_400);
+        assert_eq!(loaded_race.entries[0].output_tokens, 3_200);
+        assert_eq!(loaded_race.entries[0].cache_read_tokens, 8_100);
+        assert_eq!(loaded_race.entries[0].estimated_cost_usd, Some(0.185));
+
+        // 级联删除仓库后 session_costs 自动清理
+        assert!(store.delete_repo(&repo.id).unwrap());
+        assert!(store.list_session_costs().unwrap().is_empty());
     }
 }

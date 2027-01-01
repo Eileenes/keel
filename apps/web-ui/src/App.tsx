@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BellRing,
+  Coins,
   Cpu,
   GitCompare,
   KanbanSquare,
@@ -15,11 +16,18 @@ import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
 import { RaceCompareBoard } from './features/race-compare/RaceCompareBoard';
 import { keelBridge, type UiToastMessage } from './lib/bridge';
-import { countListeningPorts, formatBytes, formatUptime } from './lib/format';
+import {
+  countListeningPorts,
+  formatBytes,
+  formatTokens,
+  formatUptime,
+  formatUsd,
+} from './lib/format';
 import type {
   AgentKind,
   AgentState,
   ConflictRadarReport,
+  CostSummary,
   DaemonInfo,
   GlobalMemorySummary,
   PermissionDecision,
@@ -28,6 +36,7 @@ import type {
   ProcessMetrics,
   RaceGroup,
   Repo,
+  SessionCostUsage,
   SyncStrategy,
   ViewTab,
   WorktreeListItem,
@@ -40,6 +49,7 @@ export function App() {
   const [repos, setRepos] = useState<Repo[]>([]);
   const [worktrees, setWorktrees] = useState<WorktreeListItem[]>([]);
   const [memorySummary, setMemorySummary] = useState<GlobalMemorySummary | null>(null);
+  const [costSummary, setCostSummary] = useState<CostSummary | null>(null);
   const [conflictReports, setConflictReports] = useState<ConflictRadarReport[]>([]);
   const [races, setRaces] = useState<RaceGroup[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<PermissionRequest[]>(
@@ -57,19 +67,21 @@ export function App() {
   const loadWorkspaceSnapshot = useCallback(async () => {
     setLoadingBoard(true);
     try {
-      const [info, repoResp, wtResp, memResp, radarResp] = await Promise.all([
+      const [info, repoResp, wtResp, memResp, costResp, radarResp] = await Promise.all([
         keelBridge.call<DaemonInfo>('daemon.info'),
         keelBridge.call<{ repos: Repo[] }>('repo.list'),
         keelBridge.call<{ worktrees: WorktreeListItem[] }>('worktree.list', {
           include_archived: false,
         }),
         keelBridge.call<GlobalMemorySummary>('memory.summary'),
+        keelBridge.call<CostSummary>('cost.summary'),
         keelBridge.call<{ reports: ConflictRadarReport[] }>('worktree.conflict_radar'),
       ]);
       setDaemonInfo(info);
       setRepos(repoResp.repos);
       setWorktrees(wtResp.worktrees);
       setMemorySummary(memResp);
+      setCostSummary(costResp);
       setConflictReports(radarResp.reports);
       setSelectedDiffWorktreeId((prev) =>
         wtResp.worktrees.some((w) => w.worktree.id === prev)
@@ -217,6 +229,43 @@ export function App() {
             );
             setQueueVersion((v) => v + 1);
           }
+          break;
+        }
+        case 'event.cost_updated': {
+          const usage = params as SessionCostUsage;
+          if (!usage?.session_id) break;
+          setWorktrees((prev) =>
+            prev.map((item) =>
+              item.session?.id === usage.session_id ||
+              item.worktree.id === usage.worktree_id
+                ? { ...item, cost: usage }
+                : item,
+            ),
+          );
+          setCostSummary((prev) => {
+            const existing = prev?.sessions ?? [];
+            const nextSessions = existing.some((s) => s.session_id === usage.session_id)
+              ? existing.map((s) => (s.session_id === usage.session_id ? usage : s))
+              : [usage, ...existing];
+            let totalUsd = 0;
+            let totalIn = 0;
+            let totalOut = 0;
+            let totalCache = 0;
+            for (const s of nextSessions) {
+              totalUsd += s.estimated_cost_usd;
+              totalIn += s.input_tokens;
+              totalOut += s.output_tokens;
+              totalCache += s.cache_read_tokens;
+            }
+            return {
+              total_cost_usd: Math.round(totalUsd * 1_000_000) / 1_000_000,
+              total_input_tokens: totalIn,
+              total_output_tokens: totalOut,
+              total_cache_read_tokens: totalCache,
+              sessions: nextSessions,
+              sampled_at: Date.now(),
+            };
+          });
           break;
         }
       }
@@ -603,6 +652,21 @@ export function App() {
             Daemon RSS {formatBytes(daemonRss)}
           </span>
 
+          {/* 全局实时 USD 费用胶囊 */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('kanban')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] text-emerald-200 transition hover:bg-emerald-500/20"
+            title={
+              costSummary
+                ? `累计费用 ${formatUsd(costSummary.total_cost_usd)} | In ${formatTokens(costSummary.total_input_tokens)} · Out ${formatTokens(costSummary.total_output_tokens)} · Cache ${formatTokens(costSummary.total_cache_read_tokens)}`
+                : '实时 Token / USD 成本账单'
+            }
+          >
+            <Coins className="h-3.5 w-3.5 text-emerald-400" />
+            总费用 {formatUsd(costSummary?.total_cost_usd ?? 0)}
+          </button>
+
           {/* 重复 MCP 告警数 */}
           <button
             type="button"
@@ -627,6 +691,7 @@ export function App() {
             repos={repos}
             worktrees={worktrees}
             memorySummary={memorySummary}
+            costSummary={costSummary}
             conflictReports={conflictReports}
             pendingPermissions={pendingPermissions}
             loading={loadingBoard}

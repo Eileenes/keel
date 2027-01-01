@@ -18,8 +18,8 @@ use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AvailableAgentInfo, CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport,
-    FeedCiResult, GitDiffLineKind, GitDiffResponse, PrChecksResult, PrCreateResult,
-    QueuedPromptItem, SyncStrategy, WorktreeCheckpoint, WorktreeSyncResult,
+    CostSource, CostSummary, FeedCiResult, GitDiffLineKind, GitDiffResponse, PrChecksResult,
+    PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
@@ -117,6 +117,8 @@ enum Commands {
     },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
+    /// 查看全局与各会话实时 Token 用量及 USD 成本账单
+    Cost,
     /// 安全基线检查（UDS 0o600 权限与 0 监听端口验证）
     SecurityCheck,
 }
@@ -1174,6 +1176,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
             }
         },
         Commands::Memory => cmd_memory(socket_path).await,
+        Commands::Cost => cmd_cost(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
     }
 }
@@ -1564,6 +1567,59 @@ async fn cmd_memory(socket_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_cost(socket_path: &Path) -> Result<(), String> {
+    let res = rpc_call(socket_path, methods::COST_SUMMARY, None).await?;
+    let summary: CostSummary =
+        serde_json::from_value(res).map_err(|e| format!("解析 CostSummary 失败: {e}"))?;
+
+    println!("=== Keel 真实 Token 用量与 USD 成本账单 ===");
+    println!("全局总费用 (USD)   : {}", format_usd(summary.total_cost_usd));
+    println!(
+        "总 Input Tokens    : {} ({})",
+        summary.total_input_tokens,
+        format_tokens(summary.total_input_tokens)
+    );
+    println!(
+        "总 Output Tokens   : {} ({})",
+        summary.total_output_tokens,
+        format_tokens(summary.total_output_tokens)
+    );
+    println!(
+        "总 Cache Read      : {} ({})",
+        summary.total_cache_read_tokens,
+        format_tokens(summary.total_cache_read_tokens)
+    );
+
+    if summary.sessions.is_empty() {
+        println!("\n暂无已采集到的会话 Token / 费用记录。");
+        return Ok(());
+    }
+
+    println!(
+        "\n{:<38} {:<10} {:<18} {:<9} {:<9} {:<9} {:<10} {:<10}",
+        "SESSION_ID", "AGENT", "模型", "INPUT", "OUTPUT", "CACHE_R", "费用(USD)", "来源"
+    );
+    for s in &summary.sessions {
+        let agent_str = serde_json::to_value(s.agent_kind)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "-".to_string());
+        let model_str = s.model_hint.as_deref().unwrap_or("-");
+        println!(
+            "{:<38} {:<10} {:<18} {:<9} {:<9} {:<9} {:<10} {:<10}",
+            s.session_id,
+            agent_str,
+            model_str,
+            format_tokens(s.input_tokens),
+            format_tokens(s.output_tokens),
+            format_tokens(s.cache_read_tokens),
+            format_usd(s.estimated_cost_usd),
+            cost_source_label(s.source),
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_security_check(socket_path: &Path) -> Result<(), String> {
     println!("==> 正在执行 Keel 安全基线检查...");
     let mut violations = Vec::new();
@@ -1703,19 +1759,59 @@ fn print_race(race: &Value) {
     );
     if let Some(entries) = race["entries"].as_array() {
         for e in entries {
+            let in_tok = e["input_tokens"].as_u64().unwrap_or(0);
+            let out_tok = e["output_tokens"].as_u64().unwrap_or(0);
+            let cache_tok = e["cache_read_tokens"].as_u64().unwrap_or(0);
+            let cost_str = e["estimated_cost_usd"]
+                .as_f64()
+                .map(format_usd)
+                .unwrap_or_else(|| "-".to_string());
             println!(
-                "  • wt={} agent={} state={} verify={} duration={}ms peak_rss={} diff=(+{} / -{}, files={})",
+                "  • wt={} agent={} state={} verify={} duration={}ms peak_rss={} tokens=(in={}, out={}, cache={}) cost={} diff=(+{} / -{}, files={})",
                 e["worktree_id"].as_str().unwrap_or("-"),
                 e["agent_kind"].as_str().unwrap_or("-"),
                 e["state"].as_str().unwrap_or("-"),
                 e["verify_status"].as_str().unwrap_or("-"),
                 e["duration_ms"].as_u64().unwrap_or(0),
                 format_bytes(e["peak_rss_bytes"].as_u64().unwrap_or(0)),
+                format_tokens(in_tok),
+                format_tokens(out_tok),
+                format_tokens(cache_tok),
+                cost_str,
                 e["lines_added"].as_u64().unwrap_or(0),
                 e["lines_deleted"].as_u64().unwrap_or(0),
                 e["files_changed"].as_u64().unwrap_or(0),
             );
         }
+    }
+}
+
+fn cost_source_label(source: CostSource) -> &'static str {
+    match source {
+        CostSource::OutputParser => "输出解析",
+        CostSource::Hook => "Hook",
+        CostSource::Acp => "ACP",
+        CostSource::Estimated => "估算",
+    }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}m", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_usd(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        "$0.00".to_string()
+    } else if usd < 1.0 {
+        format!("${usd:.3}")
+    } else {
+        format!("${usd:.2}")
     }
 }
 

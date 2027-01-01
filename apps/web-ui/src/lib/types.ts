@@ -134,6 +134,34 @@ export interface ProcessMetrics {
   sampled_at: number;
 }
 
+/** 真实 Token 与 USD 费用数据来源 */
+export type CostSource = 'output_parser' | 'hook' | 'acp' | 'estimated';
+
+/** 单个会话的实时 Token 用量与 USD 成本账单 */
+export interface SessionCostUsage {
+  session_id: string;
+  worktree_id: string;
+  agent_kind: AgentKind;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  estimated_cost_usd: number;
+  model_hint: string | null;
+  source: CostSource;
+  updated_at: number;
+}
+
+/** 全局 Token 用量与 USD 成本汇总账单 */
+export interface CostSummary {
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  sessions: SessionCostUsage[];
+  sampled_at: number;
+}
+
 /** 全局内存概览汇总（含重复 MCP 检测） */
 export interface GlobalMemorySummary {
   daemon_rss_bytes: number;
@@ -232,6 +260,9 @@ export interface RaceEntry {
   lines_added: number;
   lines_deleted: number;
   estimated_cost_usd: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
 }
 
 /** 多模型并行赛马（Compare Race）任务组 */
@@ -276,6 +307,8 @@ export interface WorktreeListItem {
   worktree: Worktree;
   session: Session | null;
   metrics: ProcessMetrics | null;
+  /** 当前会话实时 Token 与 USD 成本（未采集到时为 null/undefined） */
+  cost?: SessionCostUsage | null;
   /** 工作区未提交变更文件数 */
   dirty_files_count?: number;
   /** 待处理的红笔批注数量 */
@@ -435,7 +468,8 @@ export type KeelEventMethod =
   | 'event.pty_resync'
   | 'event.race_updated'
   | 'event.queue_updated'
-  | 'event.checkpoint_created';
+  | 'event.checkpoint_created'
+  | 'event.cost_updated';
 
 /** JSON-RPC 2.0 错误对象 */
 export interface RpcErrorPayload {

@@ -650,6 +650,11 @@ public final class UdsClient: @unchecked Sendable {
         try await callDecodable(method: RpcConstants.Method.memorySummary, as: GlobalMemorySummary.self)
     }
 
+    /// 获取全局与各会话实时 Token 用量及 USD 成本汇总（`cost.summary`）
+    public func costSummary() async throws -> CostSummary {
+        try await callDecodable(method: RpcConstants.Method.costSummary, as: CostSummary.self)
+    }
+
     // MARK: - 零污染轮次快照（Checkpoint / Time-Travel）
 
     /// 为指定 Worktree 创建零污染轮次快照

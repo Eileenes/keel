@@ -3,6 +3,7 @@
 pub mod agent_tracker;
 pub mod config;
 pub mod core;
+pub mod cost_tracker;
 pub mod extension_gateway;
 pub mod process_monitor;
 pub mod pty_manager;

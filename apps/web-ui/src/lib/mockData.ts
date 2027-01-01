@@ -8,6 +8,7 @@ import type {
   CheckpointTrigger,
   CiCheckItem,
   ConflictRadarReport,
+  CostSummary,
   DaemonInfo,
   DispatchAnnotationsResponse,
   EnqueuePromptResult,
@@ -27,6 +28,7 @@ import type {
   Repo,
   ReviewAnnotation,
   ReviewListResponse,
+  SessionCostUsage,
   SyncStrategy,
   WorktreeCheckpoint,
   WorktreeFileConflict,
@@ -751,6 +753,88 @@ class KeelMockEngine {
     ],
   };
 
+  /** Mock 各会话实测 Token 与 USD 成本台账 */
+  private sessionCosts: Record<string, SessionCostUsage> = {
+    'sess-claude-01': {
+      session_id: 'sess-claude-01',
+      worktree_id: 'wt-auth-refactor',
+      agent_kind: 'claude',
+      input_tokens: 18_400,
+      output_tokens: 4_120,
+      cache_read_tokens: 12_600,
+      cache_write_tokens: 2_100,
+      estimated_cost_usd: 0.142,
+      model_hint: 'claude-sonnet-4-5',
+      source: 'output_parser',
+      updated_at: now - 1000 * 14,
+    },
+    'sess-codex-02': {
+      session_id: 'sess-codex-02',
+      worktree_id: 'wt-frame-codec',
+      agent_kind: 'codex',
+      input_tokens: 19_200,
+      output_tokens: 4_800,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      estimated_cost_usd: 0.077,
+      model_hint: 'gpt-5-codex',
+      source: 'output_parser',
+      updated_at: now - 1000 * 9,
+    },
+    'sess-claude-03': {
+      session_id: 'sess-claude-03',
+      worktree_id: 'wt-webhook-retry',
+      agent_kind: 'claude',
+      input_tokens: 14_900,
+      output_tokens: 3_100,
+      cache_read_tokens: 6_400,
+      cache_write_tokens: 900,
+      estimated_cost_usd: 0.098,
+      model_hint: 'claude-sonnet-4-5',
+      source: 'hook',
+      updated_at: now - 1000 * 52,
+    },
+    'sess-acp-04': {
+      session_id: 'sess-acp-04',
+      worktree_id: 'wt-rate-limiter',
+      agent_kind: 'acp',
+      input_tokens: 16_000,
+      output_tokens: 2_800,
+      cache_read_tokens: 5_200,
+      cache_write_tokens: 0,
+      estimated_cost_usd: 0.038,
+      model_hint: 'gemini-2.5-pro',
+      source: 'acp',
+      updated_at: now - 1000 * 60 * 4,
+    },
+    'sess-claude-05': {
+      session_id: 'sess-claude-05',
+      worktree_id: 'wt-race-claude',
+      agent_kind: 'claude',
+      input_tokens: 21_500,
+      output_tokens: 5_400,
+      cache_read_tokens: 9_200,
+      cache_write_tokens: 1_800,
+      estimated_cost_usd: 0.114,
+      model_hint: 'claude-sonnet-4-5',
+      source: 'output_parser',
+      updated_at: now - 1000 * 60 * 6,
+    },
+    'sess-codex-race-01': {
+      session_id: 'sess-codex-race-01',
+      worktree_id: 'wt-webhook-retry',
+      agent_kind: 'codex',
+      input_tokens: 16_800,
+      output_tokens: 4_100,
+      cache_read_tokens: 3_200,
+      cache_write_tokens: 0,
+      estimated_cost_usd: 0.067,
+      model_hint: 'gpt-5-codex',
+      source: 'output_parser',
+      updated_at: now - 1000 * 60 * 5,
+    },
+  };
+
   private races: RaceGroup[] = [
     {
       id: 'race-01',
@@ -777,6 +861,9 @@ class KeelMockEngine {
           lines_added: 146,
           lines_deleted: 42,
           estimated_cost_usd: 0.038,
+          input_tokens: 16_000,
+          output_tokens: 2_800,
+          cache_read_tokens: 5_200,
         },
         {
           race_id: 'race-01',
@@ -793,6 +880,9 @@ class KeelMockEngine {
           lines_added: 218,
           lines_deleted: 65,
           estimated_cost_usd: 0.114,
+          input_tokens: 21_500,
+          output_tokens: 5_400,
+          cache_read_tokens: 9_200,
         },
         {
           race_id: 'race-01',
@@ -809,6 +899,9 @@ class KeelMockEngine {
           lines_added: 132,
           lines_deleted: 39,
           estimated_cost_usd: 0.067,
+          input_tokens: 16_800,
+          output_tokens: 4_100,
+          cache_read_tokens: 3_200,
         },
       ],
     },
@@ -1352,6 +1445,31 @@ class KeelMockEngine {
     };
   }
 
+  /** 计算全局 Token 与 USD 成本汇总账单 */
+  private computeCostSummary(): CostSummary {
+    const sessions = Object.values(this.sessionCosts).sort(
+      (a, b) => b.updated_at - a.updated_at,
+    );
+    let totalCostUsd = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCacheReadTokens = 0;
+    for (const s of sessions) {
+      totalCostUsd += s.estimated_cost_usd;
+      totalInputTokens += s.input_tokens;
+      totalOutputTokens += s.output_tokens;
+      totalCacheReadTokens += s.cache_read_tokens;
+    }
+    return {
+      total_cost_usd: Math.round(totalCostUsd * 1_000_000) / 1_000_000,
+      total_input_tokens: totalInputTokens,
+      total_output_tokens: totalOutputTokens,
+      total_cache_read_tokens: totalCacheReadTokens,
+      sessions: structuredClone(sessions),
+      sampled_at: Date.now(),
+    };
+  }
+
   /** 获取当前 Mock 待审批列表 */
   getPendingPermissions(): PermissionRequest[] {
     return [...this.pendingPermissions];
@@ -1408,6 +1526,9 @@ class KeelMockEngine {
                   (q) => q.status === 'pending',
                 ).length
               : 0;
+            clone.cost = item.session
+              ? structuredClone(this.sessionCosts[item.session.id] ?? null)
+              : null;
             return clone;
           });
         return { worktrees: list };
@@ -2006,6 +2127,9 @@ class KeelMockEngine {
             lines_added: 0,
             lines_deleted: 0,
             estimated_cost_usd: null,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
           };
         });
 
@@ -2035,6 +2159,30 @@ class KeelMockEngine {
               wt.session.state = 'done';
               wt.session.updated_at = Date.now();
             }
+            const costUsd = Math.round((0.032 + i * 0.029) * 1000) / 1000;
+            const inTok = 8_500 + i * 4_200;
+            const outTok = 2_100 + i * 1_100;
+            const cacheTok = 3_400 + i * 1_500;
+            const usage: SessionCostUsage = {
+              session_id: e.session_id,
+              worktree_id: e.worktree_id,
+              agent_kind: e.agent_kind,
+              input_tokens: inTok,
+              output_tokens: outTok,
+              cache_read_tokens: cacheTok,
+              cache_write_tokens: 400,
+              estimated_cost_usd: costUsd,
+              model_hint:
+                e.agent_kind === 'claude'
+                  ? 'claude-sonnet-4-5'
+                  : e.agent_kind === 'codex'
+                    ? 'gpt-5-codex'
+                    : null,
+              source: e.agent_kind === 'acp' ? 'acp' : 'output_parser',
+              updated_at: Date.now(),
+            };
+            this.sessionCosts[e.session_id] = usage;
+            this.emit('event.cost_updated', structuredClone(usage));
             return {
               ...e,
               state: 'done',
@@ -2049,7 +2197,10 @@ class KeelMockEngine {
               files_changed: 2 + i,
               lines_added: 94 + i * 31,
               lines_deleted: 12 + i * 7,
-              estimated_cost_usd: 0.032 + i * 0.029,
+              estimated_cost_usd: costUsd,
+              input_tokens: inTok,
+              output_tokens: outTok,
+              cache_read_tokens: cacheTok,
             };
           });
           this.emit('event.race_updated', { race: structuredClone(target) });
@@ -2127,6 +2278,9 @@ class KeelMockEngine {
 
       case 'memory.summary':
         return this.computeGlobalMemory();
+
+      case 'cost.summary':
+        return this.computeCostSummary();
 
       case 'worktree.conflict_radar': {
         const repoId = params.repo_id as string | undefined;

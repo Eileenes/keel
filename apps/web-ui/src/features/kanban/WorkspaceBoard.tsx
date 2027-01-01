@@ -29,12 +29,15 @@ import { keelBridge } from '../../lib/bridge';
 import {
   formatBytes,
   formatRelativeTime,
+  formatTokens,
+  formatUsd,
   getAgentKindMeta,
   getAgentStateMeta,
 } from '../../lib/format';
 import type {
   AgentState,
   ConflictRadarReport,
+  CostSummary,
   EnqueuePromptResult,
   GlobalMemorySummary,
   PermissionDecision,
@@ -51,6 +54,7 @@ interface WorkspaceBoardProps {
   repos: Repo[];
   worktrees: WorktreeListItem[];
   memorySummary: GlobalMemorySummary | null;
+  costSummary: CostSummary | null;
   conflictReports: ConflictRadarReport[];
   pendingPermissions: PermissionRequest[];
   loading: boolean;
@@ -110,6 +114,7 @@ export function WorkspaceBoard({
   repos,
   worktrees,
   memorySummary,
+  costSummary,
   conflictReports,
   pendingPermissions,
   loading,
@@ -384,8 +389,12 @@ export function WorkspaceBoard({
         </div>
       )}
 
-      {/* 全局内存与重复 MCP Server 账单横幅 */}
-      <McpMemoryLedger summary={memorySummary} worktrees={worktrees} />
+      {/* 全局真实内存 × Token 成本双维度账单横幅 */}
+      <McpMemoryLedger
+        summary={memorySummary}
+        costSummary={costSummary}
+        worktrees={worktrees}
+      />
 
       {/* 跨 Worktree 冲突雷达预警卡片 */}
       <section
@@ -694,6 +703,17 @@ export function WorkspaceBoard({
                               {queuedPromptsCount > 0 ? `⏳${queuedPromptsCount}` : '队列'}
                             </button>
                           )}
+                          {item.cost &&
+                            (item.cost.estimated_cost_usd > 0 ||
+                              item.cost.input_tokens > 0 ||
+                              item.cost.output_tokens > 0) && (
+                              <span
+                                title={`In ${formatTokens(item.cost.input_tokens)} · Out ${formatTokens(item.cost.output_tokens)} · Cache ${formatTokens(item.cost.cache_read_tokens)}`}
+                                className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-200"
+                              >
+                                {formatUsd(item.cost.estimated_cost_usd)}
+                              </span>
+                            )}
                         </div>
 
                         {/* 实时进程树 RSS 条 */}

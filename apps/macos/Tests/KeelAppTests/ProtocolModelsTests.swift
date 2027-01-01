@@ -211,6 +211,7 @@ struct ProtocolModelsTests {
             RpcConstants.Method.comparePickWinner,
             RpcConstants.Method.permissionRespond,
             RpcConstants.Method.memorySummary,
+            RpcConstants.Method.costSummary,
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
             RpcConstants.Method.checkpointCreate,
@@ -219,8 +220,8 @@ struct ProtocolModelsTests {
             RpcConstants.Method.checkpointRestore,
             RpcConstants.Method.checkpointDelete,
         ];
-        #expect(allMethods.count == 48)
-        #expect(Set(allMethods).count == 48)
+        #expect(allMethods.count == 49)
+        #expect(Set(allMethods).count == 49)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -232,8 +233,9 @@ struct ProtocolModelsTests {
             RpcConstants.Event.raceUpdated,
             RpcConstants.Event.queueUpdated,
             RpcConstants.Event.checkpointCreated,
+            RpcConstants.Event.costUpdated,
         ]
-        #expect(allEvents.count == 9)
+        #expect(allEvents.count == 10)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -654,5 +656,91 @@ struct ProtocolModelsTests {
         let reencoded = try JSONEncoder().encode(restoreRes)
         let reparsed = try JSONDecoder().decode(CheckpointRestoreResult.self, from: reencoded)
         #expect(reparsed == restoreRes)
+    }
+
+    @Test("SessionCostUsage、CostSummary、WorktreeBundle.cost 与 CostSource 编解码往返对齐")
+    func costUsageAndSummaryRoundtrip() throws {
+        for (src, raw) in [
+            (CostSource.outputParser, "\"output_parser\""),
+            (CostSource.hook, "\"hook\""),
+            (CostSource.acp, "\"acp\""),
+            (CostSource.estimated, "\"estimated\""),
+        ] {
+            let encoded = try JSONEncoder().encode(src)
+            #expect(String(decoding: encoded, as: UTF8.self) == raw)
+            let decoded = try JSONDecoder().decode(CostSource.self, from: Data(raw.utf8))
+            #expect(decoded == src)
+        }
+
+        let summaryJson = """
+        {
+          "total_cost_usd": 0.2618,
+          "total_input_tokens": 31600,
+          "total_output_tokens": 8000,
+          "total_cache_read_tokens": 8100,
+          "sessions": [
+            {
+              "session_id": "sess-claude-1",
+              "worktree_id": "wt-claude-1",
+              "agent_kind": "claude",
+              "input_tokens": 12400,
+              "output_tokens": 3200,
+              "cache_read_tokens": 8100,
+              "cache_write_tokens": 1500,
+              "estimated_cost_usd": 0.185,
+              "model_hint": "claude-sonnet-4-5",
+              "source": "output_parser",
+              "updated_at": 1767225630000
+            }
+          ],
+          "sampled_at": 1767225631000
+        }
+        """
+
+        let summary = try JSONDecoder().decode(CostSummary.self, from: Data(summaryJson.utf8))
+        #expect(summary.totalCostUsd == 0.2618)
+        #expect(summary.totalInputTokens == 31_600)
+        #expect(summary.totalOutputTokens == 8_000)
+        #expect(summary.totalCacheReadTokens == 8_100)
+        #expect(summary.sessions.count == 1)
+        #expect(summary.sessions[0].source == .outputParser)
+        #expect(summary.sessions[0].modelHint == "claude-sonnet-4-5")
+
+        let reencoded = try JSONEncoder().encode(summary)
+        let reparsed = try JSONDecoder().decode(CostSummary.self, from: reencoded)
+        #expect(reparsed == summary)
+
+        let bundleWithCostJson = """
+        {
+          "worktree": {
+            "id": "wt-cost-1",
+            "repo_id": "repo-1",
+            "name": "feat-cost",
+            "branch": "keel/feat-cost",
+            "base_ref": "main",
+            "worktree_path": "/tmp/keel/.keel/worktrees/feat-cost",
+            "allocated_port": 14040,
+            "status": "active",
+            "created_at": 1767225600000
+          },
+          "cost": {
+            "session_id": "sess-claude-1",
+            "worktree_id": "wt-cost-1",
+            "agent_kind": "claude",
+            "input_tokens": 12400,
+            "output_tokens": 3200,
+            "cache_read_tokens": 8100,
+            "cache_write_tokens": 1500,
+            "estimated_cost_usd": 0.185,
+            "model_hint": "claude-sonnet-4-5",
+            "source": "output_parser",
+            "updated_at": 1767225630000
+          }
+        }
+        """
+        let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(bundleWithCostJson.utf8))
+        #expect(bundle.cost?.estimatedCostUsd == 0.185)
+        #expect(bundle.cost?.inputTokens == 12_400)
+        #expect(bundle.cost?.source == .outputParser)
     }
 }

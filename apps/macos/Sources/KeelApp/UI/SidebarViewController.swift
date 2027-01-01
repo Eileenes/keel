@@ -63,9 +63,16 @@ private final class ProcessTreePopoverViewController: NSViewController {
             ? "分配端口 :\(bundle.worktree.allocatedPort)（未监听）"
             : "监听端口: " + ports.map { ":\($0)" }.joined(separator: ", ")
 
+        let costSuffix: String
+        if let cost = bundle.cost, cost.estimatedCostUsd > 0 || cost.inputTokens > 0 || cost.outputTokens > 0 {
+            costSuffix = "\n费用: \(formatCostUsd(cost.estimatedCostUsd))（In \(formatTokensCompact(cost.inputTokens)) · Out \(formatTokensCompact(cost.outputTokens)) · Cache \(formatTokensCompact(cost.cacheReadTokens))）"
+        } else {
+            costSuffix = ""
+        }
+
         let summaryText = """
         总常驻内存: \(formatBytesMB(totalBytes))   |   \(portsText)
-        Agent: \(formatBytesMB(agentBytes))   ·   MCP: \(formatBytesMB(mcpBytes))   ·   Dev Server: \(formatBytesMB(devBytes))
+        Agent: \(formatBytesMB(agentBytes))   ·   MCP: \(formatBytesMB(mcpBytes))   ·   Dev Server: \(formatBytesMB(devBytes))\(costSuffix)
         """
         let summaryLabel = NSTextField(wrappingLabelWithString: summaryText)
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -296,6 +303,8 @@ private final class WorktreeSidebarCellView: NSTableCellView {
     private let annotationBadge = NSTextField(labelWithString: "")
     /// Steering Queue 待发送指令数迷你角标（`⏳N`）
     private let queueBadge = NSTextField(labelWithString: "")
+    /// 实时 USD 成本徽章（有费用时显示）
+    private let costBadge = NSTextField(labelWithString: "")
     private let rssHoverContainer = NSView()
     private let rssBarBg = NSView()
     private let rssBarFill = NSView()
@@ -374,6 +383,16 @@ private final class WorktreeSidebarCellView: NSTableCellView {
         queueBadge.setContentHuggingPriority(.required, for: .horizontal)
         queueBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        costBadge.translatesAutoresizingMaskIntoConstraints = false
+        costBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        costBadge.textColor = .systemEmeraldColorCompat
+        costBadge.wantsLayer = true
+        costBadge.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.15).cgColor
+        costBadge.layer?.cornerRadius = 4
+        costBadge.isHidden = true
+        costBadge.setContentHuggingPriority(.required, for: .horizontal)
+        costBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         rssHoverContainer.translatesAutoresizingMaskIntoConstraints = false
         rssHoverContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -404,6 +423,7 @@ private final class WorktreeSidebarCellView: NSTableCellView {
         bottomRowStack.addArrangedSubview(dirtyBadge)
         bottomRowStack.addArrangedSubview(annotationBadge)
         bottomRowStack.addArrangedSubview(queueBadge)
+        bottomRowStack.addArrangedSubview(costBadge)
         bottomRowStack.addArrangedSubview(rssHoverContainer)
 
         addSubview(statusDot)
@@ -528,6 +548,14 @@ private final class WorktreeSidebarCellView: NSTableCellView {
             queueBadge.isHidden = true
         }
 
+        if let cost = bundle.cost, cost.estimatedCostUsd > 0 || cost.inputTokens > 0 || cost.outputTokens > 0 {
+            costBadge.stringValue = " \(formatCostUsd(cost.estimatedCostUsd)) "
+            costBadge.toolTip = "实测花费 \(String(format: "$%.4f", cost.estimatedCostUsd)) · In \(formatTokensCompact(cost.inputTokens)) / Out \(formatTokensCompact(cost.outputTokens)) / Cache \(formatTokensCompact(cost.cacheReadTokens))"
+            costBadge.isHidden = false
+        } else {
+            costBadge.isHidden = true
+        }
+
         let session = bundle.primarySession
         let state = session?.state
         stateLabel.stringValue = state?.displayName ?? "待启动"
@@ -613,6 +641,7 @@ private final class SpawnAgentMenuPayload: NSObject {
 public final class SidebarViewController: NSViewController {
     // 顶部状态栏视图
     private let zeroPortBadgeButton = NSButton(title: "0 端口", target: nil, action: nil)
+    private let totalCostPillButton = NSButton(title: "费用: $0.00", target: nil, action: nil)
     private let daemonRssLabel = NSTextField(labelWithString: "Daemon: -- MB")
     private let connectionStatusLabel = NSTextField(labelWithString: "本机 UDS")
     private let duplicateMcpButton = NSButton(title: "", target: nil, action: nil)
@@ -632,6 +661,7 @@ public final class SidebarViewController: NSViewController {
     private var repos: [Repo] = []
     private var bundles: [WorktreeBundle] = []
     private var memorySummary: GlobalMemorySummary?
+    private var costBySessionId: [String: SessionCostUsage] = [:]
     private var conflictReports: [ConflictRadarReport] = []
     private var availableAgents: [AvailableAgentInfo] = []
     private var activeSocketPath: String = KeelPaths.defaultSocketPath
@@ -682,6 +712,18 @@ public final class SidebarViewController: NSViewController {
         zeroPortBadgeButton.target = self
         zeroPortBadgeButton.action = #selector(handleZeroPortBadgeClick)
         zeroPortBadgeButton.toolTip = "点击核验 0 监听端口与 AF_UNIX UDS 安全状态"
+
+        totalCostPillButton.translatesAutoresizingMaskIntoConstraints = false
+        totalCostPillButton.bezelStyle = .recessed
+        totalCostPillButton.controlSize = .small
+        totalCostPillButton.wantsLayer = true
+        totalCostPillButton.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+        totalCostPillButton.layer?.cornerRadius = 9
+        totalCostPillButton.contentTintColor = .systemGreen
+        totalCostPillButton.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        totalCostPillButton.target = self
+        totalCostPillButton.action = #selector(handleTotalCostClick)
+        totalCostPillButton.toolTip = "实时累计 Token / USD 成本，点击打开双维度账单"
 
         daemonRssLabel.translatesAutoresizingMaskIntoConstraints = false
         daemonRssLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -764,6 +806,7 @@ public final class SidebarViewController: NSViewController {
         headerActionsStack.detachesHiddenViews = true
 
         headerContainer.addSubview(brandLabel)
+        headerContainer.addSubview(totalCostPillButton)
         headerContainer.addSubview(zeroPortBadgeButton)
         headerContainer.addSubview(daemonRssLabel)
         headerContainer.addSubview(connectionStatusLabel)
@@ -808,6 +851,10 @@ public final class SidebarViewController: NSViewController {
             zeroPortBadgeButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
             zeroPortBadgeButton.centerYAnchor.constraint(equalTo: brandLabel.centerYAnchor),
 
+            totalCostPillButton.trailingAnchor.constraint(equalTo: zeroPortBadgeButton.leadingAnchor, constant: -6),
+            totalCostPillButton.centerYAnchor.constraint(equalTo: brandLabel.centerYAnchor),
+            totalCostPillButton.leadingAnchor.constraint(greaterThanOrEqualTo: brandLabel.trailingAnchor, constant: 6),
+
             daemonRssLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
             daemonRssLabel.topAnchor.constraint(equalTo: brandLabel.bottomAnchor, constant: 8),
 
@@ -844,6 +891,12 @@ public final class SidebarViewController: NSViewController {
         let selectedWorktreeId = selectedBundle()?.worktree.id
         self.repos = repos
         self.bundles = bundles
+        for b in bundles {
+            if let cost = b.cost {
+                costBySessionId[cost.sessionId] = cost
+            }
+        }
+        refreshTotalCostPill()
         rebuildTree(preservingSelectionFor: selectedWorktreeId)
     }
 
@@ -855,6 +908,7 @@ public final class SidebarViewController: NSViewController {
                 session: old.session,
                 sessions: old.sessions,
                 metrics: metrics,
+                cost: old.cost,
                 dirtyFilesCount: old.dirtyFilesCount,
                 openAnnotationsCount: old.openAnnotationsCount,
                 queuedPromptsCount: old.queuedPromptsCount
@@ -887,6 +941,7 @@ public final class SidebarViewController: NSViewController {
                 session: updatedSession,
                 sessions: old.sessions,
                 metrics: old.metrics,
+                cost: old.cost,
                 dirtyFilesCount: old.dirtyFilesCount,
                 openAnnotationsCount: old.openAnnotationsCount,
                 queuedPromptsCount: old.queuedPromptsCount
@@ -904,12 +959,79 @@ public final class SidebarViewController: NSViewController {
                 session: old.session,
                 sessions: old.sessions,
                 metrics: old.metrics,
+                cost: old.cost,
                 dirtyFilesCount: old.dirtyFilesCount,
                 openAnnotationsCount: old.openAnnotationsCount,
                 queuedPromptsCount: count
             )
             updateWorktreeNodeInPlace(worktreeId: worktreeId, with: bundles[idx])
         }
+    }
+
+    /// 根据 `cost.summary` 整体刷新全局与各 Worktree 成本账单
+    public func updateCostSummary(_ summary: CostSummary) {
+        var nextMap: [String: SessionCostUsage] = [:]
+        for item in summary.sessions {
+            nextMap[item.sessionId] = item
+        }
+        self.costBySessionId = nextMap
+        totalCostPillButton.title = "费用: \(formatCostUsd(summary.totalCostUsd))"
+        totalCostPillButton.toolTip = """
+        累计费用: \(String(format: "$%.4f", summary.totalCostUsd))
+        总 Input: \(formatTokensCompact(summary.totalInputTokens)) · Output: \(formatTokensCompact(summary.totalOutputTokens)) · Cache: \(formatTokensCompact(summary.totalCacheReadTokens))
+        点击查看双维度账单
+        """
+
+        for idx in bundles.indices {
+            let old = bundles[idx]
+            if let sid = old.primarySession?.id, let cost = nextMap[sid], cost != old.cost {
+                bundles[idx] = WorktreeBundle(
+                    worktree: old.worktree,
+                    session: old.session,
+                    sessions: old.sessions,
+                    metrics: old.metrics,
+                    cost: cost,
+                    dirtyFilesCount: old.dirtyFilesCount,
+                    openAnnotationsCount: old.openAnnotationsCount,
+                    queuedPromptsCount: old.queuedPromptsCount
+                )
+                updateWorktreeNodeInPlace(worktreeId: old.worktree.id, with: bundles[idx])
+            }
+        }
+    }
+
+    /// 收到 `event.cost_updated` 时实时局部刷新对应 Worktree 徽章与顶部总花费胶囊
+    public func updateSessionCost(_ usage: SessionCostUsage) {
+        costBySessionId[usage.sessionId] = usage
+        refreshTotalCostPill()
+
+        if let idx = bundles.firstIndex(where: { $0.worktree.id == usage.worktreeId || $0.primarySession?.id == usage.sessionId }) {
+            let old = bundles[idx]
+            bundles[idx] = WorktreeBundle(
+                worktree: old.worktree,
+                session: old.session,
+                sessions: old.sessions,
+                metrics: old.metrics,
+                cost: usage,
+                dirtyFilesCount: old.dirtyFilesCount,
+                openAnnotationsCount: old.openAnnotationsCount,
+                queuedPromptsCount: old.queuedPromptsCount
+            )
+            updateWorktreeNodeInPlace(worktreeId: old.worktree.id, with: bundles[idx])
+        }
+    }
+
+    private func refreshTotalCostPill() {
+        let totalUsd = costBySessionId.values.reduce(0.0) { $0 + $1.estimatedCostUsd }
+        let totalIn = costBySessionId.values.reduce(UInt64(0)) { $0 + $1.inputTokens }
+        let totalOut = costBySessionId.values.reduce(UInt64(0)) { $0 + $1.outputTokens }
+        let totalCache = costBySessionId.values.reduce(UInt64(0)) { $0 + $1.cacheReadTokens }
+        totalCostPillButton.title = "费用: \(formatCostUsd(totalUsd))"
+        totalCostPillButton.toolTip = """
+        累计费用: \(String(format: "$%.4f", totalUsd))
+        总 Input: \(formatTokensCompact(totalIn)) · Output: \(formatTokensCompact(totalOut)) · Cache: \(formatTokensCompact(totalCache))
+        点击查看双维度账单
+        """
     }
 
     /// 更新当前探测到的可用生态 Agent 列表（供右键菜单动态渲染）
@@ -1099,6 +1221,10 @@ public final class SidebarViewController: NSViewController {
     }
 
     @objc private func handleDuplicateMcpClick() {
+        onOpenMcpBilling?()
+    }
+
+    @objc private func handleTotalCostClick() {
         onOpenMcpBilling?()
     }
 
@@ -1390,5 +1516,11 @@ extension SidebarViewController: NSMenuDelegate {
             archiveItem.representedObject = bundle
             menu.addItem(archiveItem)
         }
+    }
+}
+
+private extension NSColor {
+    static var systemEmeraldColorCompat: NSColor {
+        .systemGreen
     }
 }

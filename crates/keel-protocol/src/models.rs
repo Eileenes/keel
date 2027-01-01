@@ -504,6 +504,64 @@ pub enum RaceStatus {
     Cancelled,
 }
 
+/// 真实 Token 与 USD 费用数据来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// 从 Agent CLI PTY 终端文本流实时解析
+    OutputParser,
+    /// 从隔离临时 Hook `events.jsonl` 采集
+    Hook,
+    /// 从 ACP JSON-RPC 结构化消息提取
+    Acp,
+    /// 基于 Token 数量与内置模型单价表估算
+    Estimated,
+}
+
+/// 单个会话的实时 Token 用量与 USD 成本账单
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCostUsage {
+    /// 会话唯一标识
+    pub session_id: String,
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// Agent 类型
+    pub agent_kind: AgentKind,
+    /// 累计输入 Token 数
+    pub input_tokens: u64,
+    /// 累计输出 Token 数
+    pub output_tokens: u64,
+    /// 累计缓存读取 Token 数
+    pub cache_read_tokens: u64,
+    /// 累计缓存写入 Token 数
+    pub cache_write_tokens: u64,
+    /// 实测或按内置单价表估算的总费用（美元）
+    pub estimated_cost_usd: f64,
+    /// 识别到的模型名称提示（可选）
+    pub model_hint: Option<String>,
+    /// 成本数据来源
+    pub source: CostSource,
+    /// 最近一次更新时间戳（Unix 毫秒）
+    pub updated_at: i64,
+}
+
+/// 全局 Token 用量与 USD 成本汇总账单
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostSummary {
+    /// 全局累计总费用（美元）
+    pub total_cost_usd: f64,
+    /// 全局累计输入 Token 数
+    pub total_input_tokens: u64,
+    /// 全局累计输出 Token 数
+    pub total_output_tokens: u64,
+    /// 全局累计缓存读取 Token 数
+    pub total_cache_read_tokens: u64,
+    /// 各会话成本明细列表
+    pub sessions: Vec<SessionCostUsage>,
+    /// 汇总采样时间戳（Unix 毫秒）
+    pub sampled_at: i64,
+}
+
 /// 赛马对比中单个参赛 Agent 的实时状态与指标
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RaceEntry {
@@ -533,6 +591,15 @@ pub struct RaceEntry {
     pub lines_deleted: u32,
     /// 估算费用（美元，可选）
     pub estimated_cost_usd: Option<f64>,
+    /// 累计输入 Token 数（默认 0，兼容旧版本数据）
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// 累计输出 Token 数（默认 0，兼容旧版本数据）
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// 累计缓存读取 Token 数（默认 0，兼容旧版本数据）
+    #[serde(default)]
+    pub cache_read_tokens: u64,
 }
 
 /// 多模型并行赛马（Compare Race）任务组
@@ -953,6 +1020,9 @@ post_create = "pnpm install"
                 lines_added: 120,
                 lines_deleted: 10,
                 estimated_cost_usd: Some(0.042),
+                input_tokens: 12_400,
+                output_tokens: 3_200,
+                cache_read_tokens: 8_100,
             }],
             created_at: 1_767_225_600_000,
         };
@@ -1212,5 +1282,76 @@ resume_arg = "--restore"
         let restore_back: CheckpointRestoreResult =
             serde_json::from_str(&restore_json).expect("反序列化 CheckpointRestoreResult 失败");
         assert_eq!(restore_back, restore_res);
+    }
+
+    #[test]
+    fn test_cost_models_and_race_entry_backward_compat() {
+        for (src, expected_json) in [
+            (CostSource::OutputParser, "\"output_parser\""),
+            (CostSource::Hook, "\"hook\""),
+            (CostSource::Acp, "\"acp\""),
+            (CostSource::Estimated, "\"estimated\""),
+        ] {
+            let encoded = serde_json::to_string(&src).expect("序列化 CostSource 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: CostSource =
+                serde_json::from_str(&encoded).expect("反序列化 CostSource 失败");
+            assert_eq!(decoded, src);
+        }
+
+        let usage = SessionCostUsage {
+            session_id: "sess-cost-1".to_string(),
+            worktree_id: "wt-cost-1".to_string(),
+            agent_kind: AgentKind::Claude,
+            input_tokens: 12_400,
+            output_tokens: 3_200,
+            cache_read_tokens: 8_100,
+            cache_write_tokens: 1_500,
+            estimated_cost_usd: 0.142,
+            model_hint: Some("claude-sonnet-4-5".to_string()),
+            source: CostSource::OutputParser,
+            updated_at: 1_767_225_609_000,
+        };
+        let usage_json = serde_json::to_string(&usage).expect("序列化 SessionCostUsage 失败");
+        assert!(usage_json.contains("\"source\":\"output_parser\""));
+        let usage_back: SessionCostUsage =
+            serde_json::from_str(&usage_json).expect("反序列化 SessionCostUsage 失败");
+        assert_eq!(usage_back, usage);
+
+        let summary = CostSummary {
+            total_cost_usd: 0.142,
+            total_input_tokens: 12_400,
+            total_output_tokens: 3_200,
+            total_cache_read_tokens: 8_100,
+            sessions: vec![usage.clone()],
+            sampled_at: 1_767_225_609_500,
+        };
+        let summary_json = serde_json::to_string(&summary).expect("序列化 CostSummary 失败");
+        let summary_back: CostSummary =
+            serde_json::from_str(&summary_json).expect("反序列化 CostSummary 失败");
+        assert_eq!(summary_back, summary);
+
+        // 验证旧版本 RaceEntry JSON（不含 input_tokens / output_tokens / cache_read_tokens）仍可向后兼容反序列化
+        let legacy_entry_json = r#"{
+            "race_id": "race-legacy",
+            "worktree_id": "wt-legacy",
+            "session_id": "sess-legacy",
+            "agent_kind": "codex",
+            "state": "done",
+            "verify_status": "passed",
+            "verify_output": null,
+            "duration_ms": 2000,
+            "peak_rss_bytes": 1024,
+            "files_changed": 1,
+            "lines_added": 10,
+            "lines_deleted": 2,
+            "estimated_cost_usd": 0.05
+        }"#;
+        let legacy_entry: RaceEntry =
+            serde_json::from_str(legacy_entry_json).expect("旧格式 RaceEntry 应向后兼容反序列化");
+        assert_eq!(legacy_entry.input_tokens, 0);
+        assert_eq!(legacy_entry.output_tokens, 0);
+        assert_eq!(legacy_entry.cache_read_tokens, 0);
+        assert_eq!(legacy_entry.estimated_cost_usd, Some(0.05));
     }
 }

@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 48 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 49 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use keel_protocol::rpc::{
 };
 use keel_protocol::{
     AgentKind, AnnotationStatus, CheckpointTrigger, CiCheckItem, ConflictRadarReport, DiffSide,
-    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SyncStrategy,
-    Worktree, WorktreeStatus,
+    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session,
+    SessionCostUsage, SyncStrategy, Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -169,6 +169,8 @@ async fn handle_method(
                 worktree: Worktree,
                 session: Option<Session>,
                 metrics: Option<ProcessMetrics>,
+                /// 当前会话实时 Token 与 USD 成本（若尚未采样到则为 `None`）
+                cost: Option<SessionCostUsage>,
                 /// 当前工作区未提交变更文件数（仅活跃且目录存在时统计，失败回退为 0）
                 dirty_files_count: u32,
                 /// 当前处于 open 状态的红笔批注数
@@ -183,6 +185,13 @@ async fn handle_method(
                     .get_latest_session_for_worktree(&wt.id)
                     .map_err(|e| internal_err(e.to_string()))?;
                 let metrics = metrics_map.get(&wt.id).cloned();
+                let cost = if let Some(ref sess) = session {
+                    core.store
+                        .get_session_cost(&sess.id)
+                        .map_err(|e| internal_err(e.to_string()))?
+                } else {
+                    None
+                };
                 let dirty_files_count = if wt.status == WorktreeStatus::Active
                     && Path::new(&wt.worktree_path).exists()
                 {
@@ -207,6 +216,7 @@ async fn handle_method(
                     worktree: wt,
                     session,
                     metrics,
+                    cost,
                     dirty_files_count,
                     open_annotations_count,
                     queued_prompts_count,
@@ -1156,6 +1166,16 @@ async fn handle_method(
         }
         methods::MEMORY_SUMMARY => {
             let (_, summary) = core.sample_metrics_snapshot(false);
+            Ok((
+                serde_json::to_value(summary).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::COST_SUMMARY => {
+            let summary = core
+                .store
+                .get_cost_summary()
+                .map_err(|e| internal_err(e.to_string()))?;
             Ok((
                 serde_json::to_value(summary).map_err(|e| internal_err(e.to_string()))?,
                 None,

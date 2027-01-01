@@ -187,6 +187,19 @@ impl DaemonCore {
                             .push_external_history(&session_id, &data);
                         core_trk.registry.publish_pty_output(stream_id, &data);
                     }
+                    TrackerEvent::CostUpdated(usage) => {
+                        let sid = usage.session_id.clone();
+                        let _ = core_trk.store.upsert_session_cost(&usage);
+                        let canonical = core_trk
+                            .store
+                            .get_session_cost(&sid)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(usage);
+                        core_trk
+                            .registry
+                            .broadcast_event(events::COST_UPDATED, &canonical);
+                    }
                 }
             }
         });

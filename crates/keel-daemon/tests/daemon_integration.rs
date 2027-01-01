@@ -23,9 +23,9 @@ use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, CheckpointRestoreResult,
-    CheckpointTrigger, ConflictRadarReport, DiffSide, FeedCiResult, GitDiffResponse,
-    QueuedPromptItem, QueuedPromptStatus, RaceStatus, SyncStrategy, VerifyStatus,
-    WorktreeCheckpoint, WorktreeSyncResult,
+    CheckpointTrigger, ConflictRadarReport, CostSummary, DiffSide, FeedCiResult, GitDiffResponse,
+    QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus, SessionCostUsage, SyncStrategy,
+    VerifyStatus, WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -2594,6 +2594,196 @@ async fn test_14_zero_pollution_checkpoints_and_time_travel() {
         "归档 Worktree 后 refs/keel/checkpoints/{wt_id} 必须全部清除无残留，实际: {refs_after_archive}"
     );
 
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 15：真实 Token / USD 成本实时解析器、SQLite 持久化与赛马账单联动测试
+// =========================================================================
+#[tokio::test]
+async fn test_15_real_token_cost_parser_and_race_ledger() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("cost-ledger.sock");
+    let db_path = dir.path().join("cost-ledger.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 订阅事件流捕获 event.cost_updated 实时推送
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 准备外部脚本以避免 PTY 回显命令文本提前触发关键字匹配
+    let emit_script = dir.path().join("emit_cost_output.sh");
+    fs::write(
+        &emit_script,
+        r#"#!/usr/bin/env sh
+case "$(pwd)" in
+  *-1-shell)
+    printf '\033[32minput: 12.4k\033[0m, \033[33moutput: 3.2k\033[0m, cache read: 8.1k, \033[1mTotal cost: $0.185\033[0m\n'
+    ;;
+  *)
+    printf '\033[36mtokens used: 24,000\033[0m\n'
+    ;;
+esac
+sleep 0.2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&emit_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 创建双参赛者赛马：参赛者 1 输出带 ANSI 的 Claude Code 统计行，参赛者 2 输出 Codex 统计行
+    let race_res = rpc_call_once(
+        &sock_path,
+        methods::COMPARE_CREATE_RACE,
+        Some(json!({
+            "repo_id": repo_id,
+            "prompt_text": format!("sh {}", emit_script.to_string_lossy()),
+            "agents": [AgentKind::Shell, AgentKind::Shell],
+        })),
+    )
+    .await;
+    let race: RaceGroup =
+        serde_json::from_value(race_res["race"].clone()).expect("解析 RaceGroup 失败");
+    assert_eq!(race.entries.len(), 2);
+    let wt1_id = race.entries[0].worktree_id.clone();
+    let wt2_id = race.entries[1].worktree_id.clone();
+    let sess1_id = race.entries[0].session_id.clone();
+    let sess2_id = race.entries[1].session_id.clone();
+
+    // 等待两路会话都推送出 event.cost_updated 且包含最终成本
+    let mut cost_events: std::collections::HashMap<String, SessionCostUsage> =
+        std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        let s1_ready = cost_events
+            .get(&sess1_id)
+            .is_some_and(|u| u.input_tokens == 12_400 && (u.estimated_cost_usd - 0.185).abs() < 1e-6);
+        let s2_ready = cost_events
+            .get(&sess2_id)
+            .is_some_and(|u| u.input_tokens + u.output_tokens == 24_000 && u.estimated_cost_usd > 0.0);
+        if s1_ready && s2_ready {
+            break;
+        }
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.cost_updated" {
+                    if let Ok(usage) = serde_json::from_value::<SessionCostUsage>(v["params"].clone()) {
+                        cost_events.insert(usage.session_id.clone(), usage);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        cost_events.contains_key(&sess1_id),
+        "应当收到会话 1 的 event.cost_updated 实时推送"
+    );
+    assert!(
+        cost_events.contains_key(&sess2_id),
+        "应当收到会话 2 的 event.cost_updated 实时推送"
+    );
+
+    // 2) 断言 cost.summary 准确汇总两路 Token 与总 USD 成本
+    let summary_val = rpc_call_once(&sock_path, methods::COST_SUMMARY, None).await;
+    let summary: CostSummary =
+        serde_json::from_value(summary_val).expect("解析 CostSummary 失败");
+    assert_eq!(summary.sessions.len(), 2);
+    assert_eq!(summary.total_cache_read_tokens, 8_100);
+    assert_eq!(
+        summary.total_input_tokens + summary.total_output_tokens,
+        12_400 + 3_200 + 24_000,
+        "cost.summary 应精确汇总两路输入与输出 Token"
+    );
+    let s2_cost = cost_events[&sess2_id].estimated_cost_usd;
+    assert!(s2_cost > 0.0);
+    assert!(
+        (summary.total_cost_usd - (0.185 + s2_cost)).abs() < 1e-5,
+        "总 USD 成本应为两路之和，实际: {}",
+        summary.total_cost_usd
+    );
+
+    // 3) 断言 worktree.list 每项都携带对应 cost
+    let wt_list = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let wt_items = wt_list["worktrees"].as_array().unwrap();
+    let item1 = wt_items
+        .iter()
+        .find(|i| i["worktree"]["id"] == json!(wt1_id))
+        .unwrap();
+    let item2 = wt_items
+        .iter()
+        .find(|i| i["worktree"]["id"] == json!(wt2_id))
+        .unwrap();
+
+    let cost1: SessionCostUsage = serde_json::from_value(item1["cost"].clone())
+        .expect("worktree.list 第一项应携带 cost");
+    let cost2: SessionCostUsage = serde_json::from_value(item2["cost"].clone())
+        .expect("worktree.list 第二项应携带 cost");
+    assert_eq!(cost1.input_tokens, 12_400);
+    assert_eq!(cost1.output_tokens, 3_200);
+    assert_eq!(cost1.cache_read_tokens, 8_100);
+    assert!((cost1.estimated_cost_usd - 0.185).abs() < 1e-6);
+    assert_eq!(cost2.input_tokens + cost2.output_tokens, 24_000);
+    assert!(cost2.estimated_cost_usd > 0.0);
+
+    // 4) 断言 compare.status 里的 RaceEntry 自动融合真实解析出的 Token 与 USD 成本
+    let status_val = rpc_call_once(
+        &sock_path,
+        methods::COMPARE_STATUS,
+        Some(json!({ "race_id": race.id })),
+    )
+    .await;
+    let races: Vec<RaceGroup> =
+        serde_json::from_value(status_val["races"].clone()).expect("解析 compare.status 失败");
+    assert_eq!(races.len(), 1);
+    let e1 = races[0]
+        .entries
+        .iter()
+        .find(|e| e.worktree_id == wt1_id)
+        .unwrap();
+    let e2 = races[0]
+        .entries
+        .iter()
+        .find(|e| e.worktree_id == wt2_id)
+        .unwrap();
+
+    assert_eq!(e1.input_tokens, 12_400);
+    assert_eq!(e1.output_tokens, 3_200);
+    assert_eq!(e1.cache_read_tokens, 8_100);
+    assert!((e1.estimated_cost_usd.unwrap() - 0.185).abs() < 1e-6);
+
+    assert_eq!(e2.input_tokens + e2.output_tokens, 24_000);
+    assert!(e2.input_tokens > 0 && e2.output_tokens > 0);
+    assert!(e2.estimated_cost_usd.unwrap() > 0.0);
+
+    for wid in [wt1_id, wt2_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
     inst.shutdown().await;
 }
 
