@@ -289,6 +289,11 @@ private final class WorktreeSidebarCellView: NSTableCellView {
     private let portPill = NSTextField(labelWithString: "")
     private let stateLabel = NSTextField(labelWithString: "")
 
+    private let bottomRowStack = NSStackView()
+    /// 未提交脏文件数徽章（`±N`）
+    private let dirtyBadge = NSTextField(labelWithString: "")
+    /// 未解红笔批注数徽章（`💬N`）
+    private let annotationBadge = NSTextField(labelWithString: "")
     private let rssHoverContainer = NSView()
     private let rssBarBg = NSView()
     private let rssBarFill = NSView()
@@ -331,7 +336,34 @@ private final class WorktreeSidebarCellView: NSTableCellView {
         stateLabel.textColor = .secondaryLabelColor
         stateLabel.alignment = .right
 
+        bottomRowStack.translatesAutoresizingMaskIntoConstraints = false
+        bottomRowStack.orientation = .horizontal
+        bottomRowStack.alignment = .centerY
+        bottomRowStack.spacing = 5
+        bottomRowStack.detachesHiddenViews = true
+
+        dirtyBadge.translatesAutoresizingMaskIntoConstraints = false
+        dirtyBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        dirtyBadge.textColor = .systemOrange
+        dirtyBadge.wantsLayer = true
+        dirtyBadge.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.16).cgColor
+        dirtyBadge.layer?.cornerRadius = 4
+        dirtyBadge.isHidden = true
+        dirtyBadge.setContentHuggingPriority(.required, for: .horizontal)
+        dirtyBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        annotationBadge.translatesAutoresizingMaskIntoConstraints = false
+        annotationBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        annotationBadge.textColor = .systemPink
+        annotationBadge.wantsLayer = true
+        annotationBadge.layer?.backgroundColor = NSColor.systemPink.withAlphaComponent(0.16).cgColor
+        annotationBadge.layer?.cornerRadius = 4
+        annotationBadge.isHidden = true
+        annotationBadge.setContentHuggingPriority(.required, for: .horizontal)
+        annotationBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         rssHoverContainer.translatesAutoresizingMaskIntoConstraints = false
+        rssHoverContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         rssBarBg.translatesAutoresizingMaskIntoConstraints = false
         rssBarBg.wantsLayer = true
@@ -344,6 +376,7 @@ private final class WorktreeSidebarCellView: NSTableCellView {
 
         rssBarBg.addSubview(rssBarFill)
         rssFillWidthConstraint = rssBarFill.widthAnchor.constraint(equalToConstant: 0)
+        rssFillWidthConstraint.priority = .defaultHigh
 
         rssButton.translatesAutoresizingMaskIntoConstraints = false
         rssButton.isBordered = false
@@ -356,11 +389,15 @@ private final class WorktreeSidebarCellView: NSTableCellView {
         rssHoverContainer.addSubview(rssBarBg)
         rssHoverContainer.addSubview(rssButton)
 
+        bottomRowStack.addArrangedSubview(dirtyBadge)
+        bottomRowStack.addArrangedSubview(annotationBadge)
+        bottomRowStack.addArrangedSubview(rssHoverContainer)
+
         addSubview(statusDot)
         addSubview(branchLabel)
         addSubview(portPill)
         addSubview(stateLabel)
-        addSubview(rssHoverContainer)
+        addSubview(bottomRowStack)
 
         NSLayoutConstraint.activate([
             statusDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
@@ -379,24 +416,28 @@ private final class WorktreeSidebarCellView: NSTableCellView {
             stateLabel.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
             stateLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
 
-            rssHoverContainer.leadingAnchor.constraint(equalTo: branchLabel.leadingAnchor),
-            rssHoverContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            rssHoverContainer.topAnchor.constraint(equalTo: branchLabel.bottomAnchor, constant: 5),
-            rssHoverContainer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            bottomRowStack.leadingAnchor.constraint(equalTo: branchLabel.leadingAnchor),
+            bottomRowStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            bottomRowStack.topAnchor.constraint(equalTo: branchLabel.bottomAnchor, constant: 5),
+            bottomRowStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+
+            rssHoverContainer.heightAnchor.constraint(equalTo: bottomRowStack.heightAnchor),
 
             rssBarBg.leadingAnchor.constraint(equalTo: rssHoverContainer.leadingAnchor),
             rssBarBg.centerYAnchor.constraint(equalTo: rssHoverContainer.centerYAnchor),
             rssBarBg.heightAnchor.constraint(equalToConstant: 5),
-            rssBarBg.trailingAnchor.constraint(equalTo: rssButton.leadingAnchor, constant: -8),
+            rssBarBg.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            rssBarBg.trailingAnchor.constraint(equalTo: rssButton.leadingAnchor, constant: -6),
 
             rssBarFill.leadingAnchor.constraint(equalTo: rssBarBg.leadingAnchor),
             rssBarFill.topAnchor.constraint(equalTo: rssBarBg.topAnchor),
             rssBarFill.bottomAnchor.constraint(equalTo: rssBarBg.bottomAnchor),
+            rssBarFill.widthAnchor.constraint(lessThanOrEqualTo: rssBarBg.widthAnchor),
             rssFillWidthConstraint,
 
             rssButton.trailingAnchor.constraint(equalTo: rssHoverContainer.trailingAnchor),
             rssButton.centerYAnchor.constraint(equalTo: rssHoverContainer.centerYAnchor),
-            rssButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+            rssButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
         ])
 
         branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -446,6 +487,24 @@ private final class WorktreeSidebarCellView: NSTableCellView {
 
         branchLabel.stringValue = bundle.worktree.branch
         portPill.stringValue = " :\(bundle.worktree.allocatedPort) "
+
+        let dirtyCount = bundle.dirtyFilesCount ?? 0
+        if dirtyCount > 0 {
+            dirtyBadge.stringValue = " ±\(dirtyCount) "
+            dirtyBadge.toolTip = "\(dirtyCount) 个未提交变更文件"
+            dirtyBadge.isHidden = false
+        } else {
+            dirtyBadge.isHidden = true
+        }
+
+        let openAnnotationsCount = bundle.openAnnotationsCount ?? 0
+        if openAnnotationsCount > 0 {
+            annotationBadge.stringValue = " 💬\(openAnnotationsCount) "
+            annotationBadge.toolTip = "\(openAnnotationsCount) 条待处理红笔批注"
+            annotationBadge.isHidden = false
+        } else {
+            annotationBadge.isHidden = true
+        }
 
         let session = bundle.primarySession
         let state = session?.state

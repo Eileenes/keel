@@ -27,6 +27,8 @@ public final class MainSplitViewController: NSSplitViewController {
     private var bundles: [WorktreeBundle] = []
     private var selectedWorktreeId: String?
     private var surfacesByStreamId: [UInt32: any TerminalSurfaceView] = [:]
+    /// 记录每个流尚待消费的历史回放字节数，用于精确边界切片路由至 `feedReplayBytes`
+    private var remainingReplayBytesByStream: [UInt32: Int] = [:]
 
     // 权限审批弹窗排队队列（防并发叠加）
     private var permissionQueue: [PermissionRequest] = []
@@ -345,13 +347,13 @@ public final class MainSplitViewController: NSSplitViewController {
             guard let self else { return }
             do {
                 let attachResult = try await self.udsClient.attachSession(sessionId: session.id)
-                // 兼容同步返回历史缓冲 base64 或异步推送 event.pty_resync 两种方式
-                if let b64 = attachResult.objectValue?["replay_base64"]?.stringValue
-                    ?? attachResult.objectValue?["data_base64"]?.stringValue,
-                    let replayData = Data(base64Encoded: b64),
-                    !replayData.isEmpty
-                {
+                // 优先处理内嵌 Base64 历史快照；否则记录服务端即将随二进制流下发的精确回放字节数
+                if let replayData = attachResult.decodedReplayData, !replayData.isEmpty {
                     surface.feedReplayBytes(replayData)
+                } else if attachResult.replayBytes > 0 {
+                    self.remainingReplayBytesByStream[attachResult.streamId] = attachResult.replayBytes
+                } else {
+                    self.remainingReplayBytesByStream.removeValue(forKey: attachResult.streamId)
                 }
                 surface.layoutTerminal()
             } catch {
@@ -362,6 +364,25 @@ public final class MainSplitViewController: NSSplitViewController {
 
     private func handleIncomingPtyOutput(streamId: UInt32, data: Data) {
         let surface = surfaceForStream(streamId)
+        // 若当前流仍存在未消费完的 attach 历史回放字节，按精确字节边界切片分别投喂
+        if let remaining = remainingReplayBytesByStream[streamId], remaining > 0 {
+            let replayCount = min(remaining, data.count)
+            let replaySlice = data.prefix(replayCount)
+            if !replaySlice.isEmpty {
+                surface.feedReplayBytes(Data(replaySlice))
+            }
+            let newRemaining = remaining - replayCount
+            if newRemaining > 0 {
+                remainingReplayBytesByStream[streamId] = newRemaining
+            } else {
+                remainingReplayBytesByStream.removeValue(forKey: streamId)
+            }
+            if data.count > replayCount {
+                let liveSlice = data.dropFirst(replayCount)
+                surface.feedOutputBytes(Data(liveSlice))
+            }
+            return
+        }
         surface.feedOutputBytes(data)
     }
 
@@ -673,16 +694,54 @@ public final class MainSplitViewController: NSSplitViewController {
         }
     }
 
-    private func suspendWorktreeSession(_ bundle: WorktreeBundle) {
+    private func suspendWorktreeSession(_ bundle: WorktreeBundle, force: Bool = false) {
         guard let session = bundle.primarySession else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await self.udsClient.suspendSession(sessionId: session.id)
-                await self.refreshAllFromDaemon()
+                let result = try await self.udsClient.suspendSession(sessionId: session.id, force: force)
+                if result.suspended {
+                    await self.refreshAllFromDaemon()
+                    return
+                }
+                self.presentSuspendBlockedAlert(bundle: bundle, result: result)
             } catch {
                 self.presentErrorAlert(title: "安全软休眠失败", error: error)
             }
+        }
+    }
+
+    /// 当存在监听中的 Dev Server 等端口导致软休眠被拦截时，弹出原生强确认对话框
+    private func presentSuspendBlockedAlert(bundle: WorktreeBundle, result: SuspendSessionResult) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "安全软休眠已拦截（\(bundle.worktree.branch)）"
+
+        let portsDesc = result.activePorts.isEmpty
+            ? ""
+            : "监听中的端口：" + result.activePorts.map { ":\($0)" }.joined(separator: ", ")
+        let reason = result.blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason, !reason.isEmpty {
+            alert.informativeText = portsDesc.isEmpty ? reason : "\(reason)\n\n\(portsDesc)"
+        } else if !portsDesc.isEmpty {
+            alert.informativeText = "检测到会话进程树正在监听开发服务器端口（\(portsDesc)），直接休眠可能使本地调试请求挂死。确认要强制休眠吗？"
+        } else {
+            alert.informativeText = "检测到会话存在活跃后台服务，已安全拦截休眠。确认要强制休眠吗？"
+        }
+
+        alert.addButton(withTitle: "强制休眠（Force）")
+        alert.addButton(withTitle: "取消")
+
+        guard let window = view.window else {
+            if alert.runModal() == .alertFirstButtonReturn {
+                suspendWorktreeSession(bundle, force: true)
+            }
+            return
+        }
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.suspendWorktreeSession(bundle, force: true)
         }
     }
 
@@ -724,6 +783,7 @@ public final class MainSplitViewController: NSSplitViewController {
                 do {
                     if let sid = bundle.primarySession?.streamId {
                         self.surfacesByStreamId.removeValue(forKey: sid)
+                        self.remainingReplayBytesByStream.removeValue(forKey: sid)
                     }
                     try await self.udsClient.archiveWorktree(worktreeId: bundle.worktree.id)
                     if self.selectedWorktreeId == bundle.worktree.id {

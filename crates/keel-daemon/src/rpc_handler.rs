@@ -6,7 +6,7 @@ use std::sync::Arc;
 use keel_protocol::rpc::{error_codes, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AnnotationStatus, DiffSide, PermissionDecision, ProcessMetrics, ReviewAnnotation,
-    Session, Worktree,
+    Session, Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,6 +154,10 @@ async fn handle_method(
                 worktree: Worktree,
                 session: Option<Session>,
                 metrics: Option<ProcessMetrics>,
+                /// 当前工作区未提交变更文件数（仅活跃且目录存在时统计，失败回退为 0）
+                dirty_files_count: u32,
+                /// 当前处于 open 状态的红笔批注数
+                open_annotations_count: u32,
             }
             let mut items = Vec::with_capacity(worktrees.len());
             for wt in worktrees {
@@ -162,10 +166,25 @@ async fn handle_method(
                     .get_latest_session_for_worktree(&wt.id)
                     .map_err(|e| internal_err(e.to_string()))?;
                 let metrics = metrics_map.get(&wt.id).cloned();
+                let dirty_files_count = if wt.status == WorktreeStatus::Active
+                    && Path::new(&wt.worktree_path).exists()
+                {
+                    worktree_engine::git_status(&wt.id, Path::new(&wt.worktree_path))
+                        .map(|st| st.files.len() as u32)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let open_annotations_count = core
+                    .store
+                    .count_open_annotations(&wt.id)
+                    .map_err(|e| internal_err(e.to_string()))?;
                 items.push(WorktreeListItem {
                     worktree: wt,
                     session,
                     metrics,
+                    dirty_files_count,
+                    open_annotations_count,
                 });
             }
             Ok((serde_json::json!({ "worktrees": items }), None))

@@ -5,9 +5,11 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  FileCode2,
   FolderGit2,
   GitBranch,
   GitCompare,
+  MessageSquare,
   Pause,
   Play,
   RefreshCw,
@@ -337,6 +339,8 @@ export function WorkspaceBoard({
                     const isBusy = session ? busySessionId === session.id : false;
                     const showProcs = Boolean(expandedProcessWt[worktree.id]);
                     const procCount = metrics?.processes.length ?? 0;
+                    const dirtyFilesCount = item.dirty_files_count ?? 0;
+                    const openAnnotationsCount = item.open_annotations_count ?? 0;
 
                     return (
                       <article
@@ -400,6 +404,29 @@ export function WorkspaceBoard({
                           >
                             :{worktree.allocated_port}
                           </span>
+                          {/* 变更文件数与未解红笔批注数徽章，点击直接跳转对应分支 Diff 审阅视图 */}
+                          {dirtyFilesCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDiff(worktree.id)}
+                              title={`${dirtyFilesCount} 个未提交变更文件，点击进入 Diff 审阅`}
+                              className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-200 transition hover:border-amber-400/60 hover:bg-amber-500/20"
+                            >
+                              <FileCode2 className="h-2.5 w-2.5" />
+                              ±{dirtyFilesCount}
+                            </button>
+                          )}
+                          {openAnnotationsCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDiff(worktree.id)}
+                              title={`${openAnnotationsCount} 条待处理红笔批注，点击进入 Diff 审阅`}
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-200 transition hover:border-rose-400/60 hover:bg-rose-500/20"
+                            >
+                              <MessageSquare className="h-2.5 w-2.5" />
+                              {openAnnotationsCount}
+                            </button>
+                          )}
                         </div>
 
                         {/* 实时进程树 RSS 条 */}

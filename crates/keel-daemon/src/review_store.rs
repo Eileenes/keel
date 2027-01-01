@@ -610,6 +610,18 @@ impl ReviewStore {
         Ok(out)
     }
 
+    /// 统计指定 Worktree 下处于待处理（`status = 'open'`）状态的红笔批注数量
+    pub fn count_open_annotations(&self, worktree_id: &str) -> Result<u32, StoreError> {
+        let open_str = enum_to_db(&AnnotationStatus::Open)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM review_annotations WHERE worktree_id = ?1 AND status = ?2",
+            params![worktree_id, open_str],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
+
     /// 更新批注正文或状态
     pub fn update_annotation(
         &self,

@@ -852,12 +852,23 @@ class KeelMockEngine {
       case 'worktree.list': {
         const repoId = params.repo_id as string | undefined;
         const includeArchived = Boolean(params.include_archived);
-        const list = this.worktrees.filter((item) => {
-          if (repoId && item.worktree.repo_id !== repoId) return false;
-          if (!includeArchived && item.worktree.status === 'archived') return false;
-          return true;
-        });
-        return { worktrees: structuredClone(list) };
+        const list = this.worktrees
+          .filter((item) => {
+            if (repoId && item.worktree.repo_id !== repoId) return false;
+            if (!includeArchived && item.worktree.status === 'archived') return false;
+            return true;
+          })
+          .map((item) => {
+            // 动态计算该 Worktree 的未提交变更文件数与未解决红笔批注数
+            const clone = structuredClone(item);
+            clone.dirty_files_count =
+              this.diffsByWorktree[item.worktree.id]?.files.length ?? 0;
+            clone.open_annotations_count = (
+              this.annotationsByWorktree[item.worktree.id] ?? []
+            ).filter((ann) => ann.status === 'open').length;
+            return clone;
+          });
+        return { worktrees: list };
       }
 
       case 'session.suspend': {

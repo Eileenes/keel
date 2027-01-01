@@ -547,6 +547,95 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// 安全软休眠 RPC 响应结果（`session.suspend`）
+public struct SuspendSessionResult: Codable, Hashable, Sendable {
+    public let suspended: Bool
+    public let blockedReason: String?
+    public let activePorts: [UInt16]
+    public let resumeToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case suspended
+        case blockedReason = "blocked_reason"
+        case activePorts = "active_ports"
+        case resumeToken = "resume_token"
+    }
+
+    public init(
+        suspended: Bool,
+        blockedReason: String? = nil,
+        activePorts: [UInt16] = [],
+        resumeToken: String? = nil
+    ) {
+        self.suspended = suspended
+        self.blockedReason = blockedReason
+        self.activePorts = activePorts
+        self.resumeToken = resumeToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.suspended = try container.decode(Bool.self, forKey: .suspended)
+        self.blockedReason = try container.decodeIfPresent(String.self, forKey: .blockedReason)
+        self.activePorts = try container.decodeIfPresent([UInt16].self, forKey: .activePorts) ?? []
+        self.resumeToken = try container.decodeIfPresent(String.self, forKey: .resumeToken)
+    }
+}
+
+/// 挂载会话流响应结果（`session.attach`）
+public struct AttachSessionResult: Codable, Hashable, Sendable {
+    public let session: Session?
+    public let streamId: UInt32
+    public let replayBytes: Int
+    /// 可选的内嵌 Base64 历史回放字节（兼容扩展传输格式）
+    public let replayBase64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case streamId = "stream_id"
+        case replayBytes = "replay_bytes"
+        case replayBase64 = "replay_base64"
+        case dataBase64 = "data_base64"
+    }
+
+    public init(
+        session: Session? = nil,
+        streamId: UInt32,
+        replayBytes: Int = 0,
+        replayBase64: String? = nil
+    ) {
+        self.session = session
+        self.streamId = streamId
+        self.replayBytes = replayBytes
+        self.replayBase64 = replayBase64
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try container.decodeIfPresent(Session.self, forKey: .session)
+        self.streamId = try container.decode(UInt32.self, forKey: .streamId)
+        self.replayBytes = try container.decodeIfPresent(Int.self, forKey: .replayBytes) ?? 0
+        self.replayBase64 = try container.decodeIfPresent(String.self, forKey: .replayBase64)
+            ?? (try container.decodeIfPresent(String.self, forKey: .dataBase64))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(session, forKey: .session)
+        try container.encode(streamId, forKey: .streamId)
+        try container.encode(replayBytes, forKey: .replayBytes)
+        try container.encodeIfPresent(replayBase64, forKey: .replayBase64)
+    }
+
+    /// 将内嵌 Base64 回放快照解码为原始字节
+    public var decodedReplayData: Data? {
+        guard let replayBase64, let data = Data(base64Encoded: replayBase64) else {
+            return nil
+        }
+        return data
+    }
+}
+
 /// Daemon 元信息响应（`daemon.info`）
 public struct DaemonInfo: Codable, Hashable, Sendable {
     public let version: String

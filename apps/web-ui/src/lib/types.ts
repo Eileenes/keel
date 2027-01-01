@@ -235,6 +235,10 @@ export interface WorktreeListItem {
   worktree: Worktree;
   session: Session | null;
   metrics: ProcessMetrics | null;
+  /** 工作区未提交变更文件数 */
+  dirty_files_count?: number;
+  /** 待处理的红笔批注数量 */
+  open_annotations_count?: number;
 }
 
 /** review.list 返回体 */

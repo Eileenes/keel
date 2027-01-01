@@ -394,12 +394,18 @@ public final class UdsClient: @unchecked Sendable {
         return try value.decode(Worktree.self)
     }
 
-    public func archiveWorktree(worktreeId: String, force: Bool = false) async throws {
+    /// 归档并清理 Worktree，参数命名与 Rust `worktree.archive` 契约完全对齐
+    public func archiveWorktree(
+        worktreeId: String,
+        forceKillPgid: Bool = true,
+        deleteBranch: Bool = false
+    ) async throws {
         _ = try await call(
             method: RpcConstants.Method.worktreeArchive,
             params: .object([
                 "worktree_id": .string(worktreeId),
-                "force": .bool(force),
+                "force_kill_pgid": .bool(forceKillPgid),
+                "delete_branch": .bool(deleteBranch),
             ])
         )
     }
@@ -419,10 +425,12 @@ public final class UdsClient: @unchecked Sendable {
         return try value.decode(Session.self)
     }
 
-    public func attachSession(sessionId: String) async throws -> JSONValue {
-        try await call(
+    /// 挂载终端流，解析 `session`、`stream_id`、`replay_bytes` 及可选 `replay_base64`
+    public func attachSession(sessionId: String) async throws -> AttachSessionResult {
+        try await callDecodable(
             method: RpcConstants.Method.sessionAttach,
-            params: .object(["session_id": .string(sessionId)])
+            params: .object(["session_id": .string(sessionId)]),
+            as: AttachSessionResult.self
         )
     }
 
@@ -433,10 +441,15 @@ public final class UdsClient: @unchecked Sendable {
         )
     }
 
-    public func suspendSession(sessionId: String) async throws {
-        _ = try await call(
+    /// 安全软休眠会话，返回是否被活跃监听端口阻断及恢复令牌信息
+    public func suspendSession(sessionId: String, force: Bool = false) async throws -> SuspendSessionResult {
+        try await callDecodable(
             method: RpcConstants.Method.sessionSuspend,
-            params: .object(["session_id": .string(sessionId)])
+            params: .object([
+                "session_id": .string(sessionId),
+                "force": .bool(force),
+            ]),
+            as: SuspendSessionResult.self
         )
     }
 

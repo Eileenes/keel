@@ -1110,8 +1110,32 @@ async fn test_08_review_annotation_baseline_drift_and_dispatch() {
     assert_eq!(list1["current_head"], json!(head1));
     assert_eq!(list1["annotations"][0]["status"], json!("open"));
 
-    // 执行新提交导致 HEAD 漂移
+    // 修改 Worktree 内文件后，worktree.list 必须准确返回 dirty_files_count >= 1 与 open_annotations_count == 1
     fs::write(wt_path.join("README.md"), "# Updated\n").unwrap();
+    let wt_list_dirty = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let wt_item = wt_list_dirty["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["worktree"]["id"] == json!(wt_id))
+        .expect("worktree.list 应当包含目标 worktree");
+    assert!(
+        wt_item["dirty_files_count"].as_u64().unwrap() >= 1,
+        "修改文件后 dirty_files_count 应 >= 1，实际: {:?}",
+        wt_item["dirty_files_count"]
+    );
+    assert_eq!(
+        wt_item["open_annotations_count"],
+        json!(1),
+        "存在 1 条 open 红笔批注时 open_annotations_count 应为 1"
+    );
+
+    // 执行新提交导致 HEAD 漂移
     let commit_res = rpc_call_once(
         &sock_path,
         methods::GIT_COMMIT,
@@ -1130,6 +1154,22 @@ async fn test_08_review_annotation_baseline_drift_and_dispatch() {
     .await;
     assert_eq!(list2["current_head"], json!(head2));
     assert_eq!(list2["annotations"][0]["status"], json!("outdated"));
+
+    // 提交且批注过期后，worktree.list 返回 dirty_files_count == 0 与 open_annotations_count == 0
+    let wt_list_clean = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let wt_item_clean = wt_list_clean["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["worktree"]["id"] == json!(wt_id))
+        .unwrap();
+    assert_eq!(wt_item_clean["dirty_files_count"], json!(0));
+    assert_eq!(wt_item_clean["open_annotations_count"], json!(0));
 
     // 派发给 Agent 时必须返回 head_drifted=true 并写入会话 PTY stdin
     let disp_res = rpc_call_once(

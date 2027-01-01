@@ -262,4 +262,101 @@ struct ProtocolModelsTests {
         #expect(ev2.sessionId == "sess-1")
         #expect(ev2.decodedData == Data("hello replay".utf8))
     }
+
+    @Test("SuspendSessionResult 正常休眠与端口阻断场景解码")
+    func suspendSessionResultDecoding() throws {
+        // 正常休眠场景
+        let okJson = """
+        {
+          "suspended": true,
+          "active_ports": [],
+          "resume_token": "tok-resume-01"
+        }
+        """
+        let okRes = try JSONDecoder().decode(SuspendSessionResult.self, from: Data(okJson.utf8))
+        #expect(okRes.suspended == true)
+        #expect(okRes.blockedReason == nil)
+        #expect(okRes.activePorts.isEmpty)
+        #expect(okRes.resumeToken == "tok-resume-01")
+
+        // 端口阻断场景
+        let blockedJson = """
+        {
+          "suspended": false,
+          "blocked_reason": "检测到会话进程树存在活跃监听端口 [3000, 14010]",
+          "active_ports": [3000, 14010]
+        }
+        """
+        let blockedRes = try JSONDecoder().decode(SuspendSessionResult.self, from: Data(blockedJson.utf8))
+        #expect(blockedRes.suspended == false)
+        #expect(blockedRes.blockedReason?.contains("3000") == true)
+        #expect(blockedRes.activePorts == [3000, 14010])
+        #expect(blockedRes.resumeToken == nil)
+    }
+
+    @Test("AttachSessionResult 兼容 replay_bytes 与可选 replay_base64")
+    func attachSessionResultDecoding() throws {
+        let standardJson = """
+        {
+          "session": {
+            "id": "sess-9",
+            "stream_id": 12,
+            "worktree_id": "wt-9",
+            "agent_kind": "shell",
+            "transport_mode": "pty",
+            "state": "working",
+            "last_rss_bytes": 1024,
+            "peak_rss_bytes": 2048,
+            "updated_at": 1767225605000
+          },
+          "stream_id": 12,
+          "replay_bytes": 4096
+        }
+        """
+        let standard = try JSONDecoder().decode(AttachSessionResult.self, from: Data(standardJson.utf8))
+        #expect(standard.session?.id == "sess-9")
+        #expect(standard.streamId == 12)
+        #expect(standard.replayBytes == 4096)
+        #expect(standard.decodedReplayData == nil)
+
+        let b64 = Data("replay-frame-data".utf8).base64EncodedString()
+        let inlineJson = """
+        {
+          "stream_id": 15,
+          "replay_bytes": 17,
+          "replay_base64": "\(b64)"
+        }
+        """
+        let inline = try JSONDecoder().decode(AttachSessionResult.self, from: Data(inlineJson.utf8))
+        #expect(inline.session == nil)
+        #expect(inline.streamId == 15)
+        #expect(inline.replayBytes == 17)
+        #expect(inline.decodedReplayData == Data("replay-frame-data".utf8))
+    }
+
+    @Test("WorktreeBundle 准确解码 dirty_files_count 与 open_annotations_count")
+    func worktreeBundleCountsDecoding() throws {
+        let json = """
+        {
+          "worktree": {
+            "id": "wt-dirty",
+            "repo_id": "repo-1",
+            "name": "feat-counts",
+            "branch": "keel/feat-counts",
+            "base_ref": "main",
+            "worktree_path": "/tmp/keel/.keel/worktrees/feat-counts",
+            "allocated_port": 14020,
+            "status": "active",
+            "created_at": 1767225600000
+          },
+          "session": null,
+          "metrics": null,
+          "dirty_files_count": 5,
+          "open_annotations_count": 2
+        }
+        """
+        let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(json.utf8))
+        #expect(bundle.dirtyFilesCount == 5)
+        #expect(bundle.openAnnotationsCount == 2)
+    }
 }
