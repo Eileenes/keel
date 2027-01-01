@@ -21,6 +21,15 @@ private func runSmokeTestAndExit() -> Never {
     precondition(decoded == heartbeat, "Smoke test 帧编解码校验失败")
     precondition(FrameHeader.maxPayloadLength == 1_048_576, "Smoke test 最大帧长校验失败")
 
+    // 验证无头自检安全：GlobalHotKeyManager 与 VoiceInputController 不得弹窗阻塞或崩溃
+    let hotKeyManager = GlobalHotKeyManager()
+    let registeredInSmokeTest = hotKeyManager.register {}
+    precondition(!registeredInSmokeTest, "Smoke test 模式下 GlobalHotKeyManager 必须安全跳过热键注册")
+    hotKeyManager.unregister()
+
+    let voiceController = VoiceInputController()
+    voiceController.stopListening()
+
     print("KeelApp --smoke-test 自检通过")
     print("  终端后端: \(backend.rawValue)")
     print("  UDS Socket: \(socketPath)")

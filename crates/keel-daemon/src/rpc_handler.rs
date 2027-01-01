@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 66 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 73 个控制面与桌面代理方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,9 +9,9 @@ use keel_protocol::rpc::{
 use keel_protocol::{
     AgentKind, AnnotationStatus, BotBrainConfig, BotBrainProviderKind, BotPatrolJob, ChannelKind,
     CheckpointTrigger, CiCheckItem, ConflictRadarReport, DesignContextPayload,
-    DesignDispatchResult, DiffSide, FeedCiResult, PermissionDecision, ProcessMetrics,
-    RemoteChannelConfig, ReviewAnnotation, Session, SessionCostUsage, SyncStrategy, Worktree,
-    WorktreeStatus,
+    DesignDispatchResult, DiffSide, DiveExecutorStatus, FeedCiResult, PermissionDecision,
+    ProcessMetrics, RemoteChannelConfig, ReviewAnnotation, Session, SessionCostUsage,
+    SyncStrategy, Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1685,6 +1685,185 @@ async fn handle_method(
                 serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
                 None,
             ))
+        }
+
+        // ==================== KeelDive 桌面执行臂双向 UDS 代理 ====================
+        methods::DIVE_REGISTER_EXECUTOR => {
+            let cid = client_id.ok_or_else(|| {
+                invalid_params_err("仅允许本机 AF_UNIX UDS 客户端注册为 KeelDive 执行端".to_string())
+            })?;
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                accessibility_granted: bool,
+                screen_recording_granted: bool,
+                dry_run_default: bool,
+                is_aborted: bool,
+                privacy_blacklist_count: usize,
+                recent_actions_count: u64,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let registered = core.dive_bridge.register_executor(
+                cid,
+                DiveExecutorStatus {
+                    connected: true,
+                    client_id: Some(cid),
+                    accessibility_granted: p.accessibility_granted,
+                    screen_recording_granted: p.screen_recording_granted,
+                    dry_run_default: p.dry_run_default,
+                    is_aborted: p.is_aborted,
+                    privacy_blacklist_count: p.privacy_blacklist_count,
+                    recent_actions_count: p.recent_actions_count,
+                    updated_at: now_ms(),
+                },
+            );
+            core.registry
+                .broadcast_event(events::DIVE_STATUS_UPDATED, &registered);
+            Ok((
+                serde_json::to_value(registered).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::DIVE_STATUS => {
+            let st = core.dive_bridge.status();
+            Ok((
+                serde_json::to_value(st).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::DIVE_OBSERVE => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                include_screenshot: Option<bool>,
+                annotate_set_of_mark: Option<bool>,
+                max_elements: Option<u64>,
+                timeout_ms: Option<u64>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let res = core
+                .dive_observe(
+                    p.include_screenshot.unwrap_or(false),
+                    p.annotate_set_of_mark.unwrap_or(true),
+                    p.max_elements.unwrap_or(60),
+                    p.timeout_ms.unwrap_or(20_000),
+                )
+                .await
+                .map_err(invalid_params_err)?;
+            Ok((res, None))
+        }
+        methods::DIVE_EXECUTE => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                action: Option<Value>,
+                kind: Option<String>,
+                mark_id: Option<u64>,
+                x: Option<f64>,
+                y: Option<f64>,
+                text: Option<String>,
+                keys: Option<Value>,
+                delta_x: Option<f64>,
+                delta_y: Option<f64>,
+                app_name_or_bundle_id: Option<String>,
+                app: Option<String>,
+                url: Option<String>,
+                wait_ms: Option<u64>,
+                reason: Option<String>,
+                dry_run: Option<bool>,
+                allow_high_risk: Option<bool>,
+                timeout_ms: Option<u64>,
+            }
+            let p: Params = parse_params(params)?;
+            let action = if let Some(act) = p.action.filter(|v| v.is_object()) {
+                act
+            } else if let Some(kind) = p.kind {
+                serde_json::json!({
+                    "kind": kind,
+                    "mark_id": p.mark_id,
+                    "x": p.x,
+                    "y": p.y,
+                    "text": p.text,
+                    "keys": p.keys,
+                    "delta_x": p.delta_x,
+                    "delta_y": p.delta_y,
+                    "app_name_or_bundle_id": p.app_name_or_bundle_id.or(p.app),
+                    "url": p.url,
+                    "wait_ms": p.wait_ms,
+                    "reason": p.reason.unwrap_or_else(|| "RPC dive.execute 调用".to_string()),
+                })
+            } else {
+                return Err(invalid_params_err(
+                    "dive.execute 必须提供 action 对象或 kind 参数".to_string(),
+                ));
+            };
+
+            let dry_run = p.dry_run.unwrap_or(true);
+            let allow_high_risk = p.allow_high_risk.unwrap_or(false);
+            let res = core
+                .dive_execute(action, dry_run, allow_high_risk, p.timeout_ms.unwrap_or(25_000))
+                .await
+                .map_err(invalid_params_err)?;
+            Ok((res, None))
+        }
+        methods::DIVE_ABORT => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                reason: Option<String>,
+                timeout_ms: Option<u64>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let res = core
+                .dive_abort(p.reason.as_deref(), p.timeout_ms.unwrap_or(10_000))
+                .await
+                .map_err(invalid_params_err)?;
+            Ok((res, None))
+        }
+        methods::DIVE_REPORT_RESULT => {
+            #[derive(Deserialize)]
+            struct Params {
+                request_id: String,
+                ok: bool,
+                #[serde(default)]
+                result: Option<Value>,
+                #[serde(default)]
+                error: Option<String>,
+                #[serde(default)]
+                status: Option<DiveExecutorStatus>,
+            }
+            let p: Params = parse_params(params)?;
+            if let (Some(cid), Some(st)) = (client_id, p.status) {
+                if let Some(updated) = core.dive_bridge.update_status_if_client(cid, st) {
+                    core.registry
+                        .broadcast_event(events::DIVE_STATUS_UPDATED, &updated);
+                }
+            }
+            let payload = if p.ok {
+                p.result.unwrap_or(Value::Null)
+            } else {
+                match p.error {
+                    Some(err) => Value::String(err),
+                    None => p.result.unwrap_or(Value::Null),
+                }
+            };
+            let accepted = core
+                .dive_bridge
+                .complete_request(&p.request_id, p.ok, payload);
+            Ok((serde_json::json!({ "accepted": accepted }), None))
+        }
+        methods::DIVE_AUDIT_LOG => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                limit: Option<usize>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let records = core
+                .store
+                .list_dive_audits(p.limit.unwrap_or(20))
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "records": records }), None))
         }
 
         other => Err(RpcError::new(

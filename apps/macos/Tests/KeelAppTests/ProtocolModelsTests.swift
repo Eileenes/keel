@@ -236,9 +236,16 @@ struct ProtocolModelsTests {
             RpcConstants.Method.channelList,
             RpcConstants.Method.channelDelete,
             RpcConstants.Method.channelTest,
+            RpcConstants.Method.diveRegisterExecutor,
+            RpcConstants.Method.diveStatus,
+            RpcConstants.Method.diveObserve,
+            RpcConstants.Method.diveExecute,
+            RpcConstants.Method.diveAbort,
+            RpcConstants.Method.diveReportResult,
+            RpcConstants.Method.diveAuditLog,
         ];
-        #expect(allMethods.count == 66)
-        #expect(Set(allMethods).count == 66)
+        #expect(allMethods.count == 73)
+        #expect(Set(allMethods).count == 73)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -255,8 +262,10 @@ struct ProtocolModelsTests {
             RpcConstants.Event.botMessage,
             RpcConstants.Event.patrolCompleted,
             RpcConstants.Event.channelMessage,
+            RpcConstants.Event.diveCommand,
+            RpcConstants.Event.diveStatusUpdated,
         ]
-        #expect(allEvents.count == 14)
+        #expect(allEvents.count == 16)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -892,5 +901,127 @@ struct ProtocolModelsTests {
         #expect(testRes.kind == .genericWebhook)
         #expect(testRes.ok == true)
         #expect(testRes.statusCode == 200)
+    }
+
+    @Test("DiveCommandEnvelope、DiveExecutorStatus、DiveAuditRecord 与 BotChatResult 编解码往返")
+    func diveBridgeAndBotChatModelsRoundtrip() throws {
+        let statusJson = """
+        {
+          "connected": true,
+          "client_id": 12,
+          "accessibility_granted": true,
+          "screen_recording_granted": false,
+          "dry_run_default": true,
+          "is_aborted": false,
+          "privacy_blacklist_count": 8,
+          "recent_actions_count": 3,
+          "updated_at": 1767225900000
+        }
+        """
+        let status = try JSONDecoder().decode(DiveExecutorStatus.self, from: Data(statusJson.utf8))
+        #expect(status.connected == true)
+        #expect(status.clientId == 12)
+        #expect(status.accessibilityGranted == true)
+        #expect(status.screenRecordingGranted == false)
+        #expect(status.dryRunDefault == true)
+        #expect(status.privacyBlacklistCount == 8)
+        #expect(status.recentActionsCount == 3)
+        let statusBack = try JSONDecoder().decode(DiveExecutorStatus.self, from: JSONEncoder().encode(status))
+        #expect(statusBack == status)
+
+        let envJson = """
+        {
+          "request_id": "dive-req-88",
+          "command": "execute",
+          "payload": {
+            "action": { "kind": "click_element", "mark_id": 1 },
+            "dry_run": true
+          },
+          "timeout_ms": 20000
+        }
+        """
+        let env = try JSONDecoder().decode(DiveCommandEnvelope.self, from: Data(envJson.utf8))
+        #expect(env.requestId == "dive-req-88")
+        #expect(env.command == .execute)
+        #expect(env.payload.objectValue?["dry_run"] == .bool(true))
+        #expect(env.timeoutMs == 20_000)
+        let envBack = try JSONDecoder().decode(DiveCommandEnvelope.self, from: JSONEncoder().encode(env))
+        #expect(envBack == env)
+
+        let auditJson = """
+        {
+          "id": "dive-audit-1",
+          "request_id": "dive-req-88",
+          "command": "observe",
+          "summary": "已抓取 Xcode 前台窗口",
+          "dry_run": false,
+          "executed": true,
+          "aborted": false,
+          "risk_level": "low",
+          "created_at": 1767225901000
+        }
+        """
+        let audit = try JSONDecoder().decode(DiveAuditRecord.self, from: Data(auditJson.utf8))
+        #expect(audit.command == .observe)
+        #expect(audit.executed == true)
+        let auditBack = try JSONDecoder().decode(DiveAuditRecord.self, from: JSONEncoder().encode(audit))
+        #expect(auditBack == audit)
+
+        let chatJson = """
+        {
+          "user_message": {
+            "id": "msg-u-1",
+            "role": "user",
+            "content": "帮我看下当前屏幕状态并汇总当前内存和费用",
+            "source": "floating_bar",
+            "tool_calls": [],
+            "created_at": 1767225910000
+          },
+          "assistant_message": {
+            "id": "msg-a-1",
+            "role": "assistant",
+            "content": "已完成桌面与控制面双臂巡检。",
+            "source": "floating_bar",
+            "tool_calls": [
+              {
+                "id": "tc-1",
+                "tool_name": "dive_observe",
+                "arguments_json": "{}",
+                "output_summary": "已抓取 Xcode",
+                "success": true,
+                "duration_ms": 18
+              }
+            ],
+            "created_at": 1767225910100
+          },
+          "tool_calls": [
+            {
+              "id": "tc-1",
+              "tool_name": "dive_observe",
+              "arguments_json": "{}",
+              "output_summary": "已抓取 Xcode",
+              "success": true,
+              "duration_ms": 18
+            },
+            {
+              "id": "tc-2",
+              "tool_name": "memory_and_cost_report",
+              "arguments_json": "{}",
+              "output_summary": "Daemon RSS=18.2 MiB",
+              "success": true,
+              "duration_ms": 6
+            }
+          ],
+          "provider_used": "deterministic"
+        }
+        """
+        let chat = try JSONDecoder().decode(BotChatResult.self, from: Data(chatJson.utf8))
+        #expect(chat.userMessage.source == "floating_bar")
+        #expect(chat.toolCalls.count == 2)
+        #expect(chat.toolCalls[0].toolName == "dive_observe")
+        #expect(chat.toolCalls[1].toolName == "memory_and_cost_report")
+        #expect(chat.providerUsed == "deterministic")
+        let chatBack = try JSONDecoder().decode(BotChatResult.self, from: JSONEncoder().encode(chat))
+        #expect(chatBack == chat)
     }
 }

@@ -8,6 +8,7 @@ pub mod config;
 pub mod core;
 pub mod cost_tracker;
 pub mod design_bridge;
+pub mod dive_bridge;
 pub mod extension_gateway;
 pub mod patrol_scheduler;
 pub mod process_monitor;
@@ -28,7 +29,7 @@ use crate::core::{CoreError, DaemonCore};
 use crate::patrol_scheduler::PatrolScheduler;
 use crate::race_manager::RaceManager;
 use crate::rpc_handler::build_uds_dispatcher;
-use crate::uds_server::{bind_uds_listener, serve_uds};
+use crate::uds_server::{bind_uds_listener, serve_uds_with_disconnect, UdsDisconnectCallback};
 
 /// 获取 Keel 默认数据目录（`~/Library/Application Support/Keel`）
 pub fn default_keel_dir() -> PathBuf {
@@ -136,14 +137,19 @@ pub fn start_daemon_instance_with_bot_dir(
 
     let registry = core.registry.clone();
     let pty_mgr = core.pty_manager.clone();
+    let core_for_disconnect = Arc::clone(&core);
+    let on_disconnect: UdsDisconnectCallback = Arc::new(move |client_id| {
+        core_for_disconnect.on_uds_client_disconnected(client_id);
+    });
     let core_for_shutdown = Arc::clone(&core);
     let main_task = tokio::spawn(async move {
-        serve_uds(
+        serve_uds_with_disconnect(
             listener,
             socket_path,
             registry,
             pty_mgr,
             dispatcher,
+            Some(on_disconnect),
             shutdown_rx,
         )
         .await;

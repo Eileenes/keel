@@ -27,8 +27,9 @@ use keel_protocol::{
     AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, BotBrainConfig,
     BotBrainProviderKind, BotChatResult, BotMemoryDocs, BotMessage, BotMessageRole,
     BotPatrolJob, ChannelKind, ChannelTestResult, CheckpointRestoreResult, CheckpointTrigger,
-    ConflictRadarReport, CostSummary, DesignDispatchResult, DiffSide, FeedCiResult,
-    GitDiffResponse, PatrolRunResult, QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus,
+    ConflictRadarReport, CostSummary, DesignDispatchResult, DiffSide, DiveAuditRecord,
+    DiveCommandEnvelope, DiveCommandKind, DiveExecutorStatus, FeedCiResult, GitDiffResponse,
+    PatrolRunResult, QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus,
     RemoteChannelConfig, SessionCostUsage, SyncStrategy, VerifyStatus, WorktreeCheckpoint,
     WorktreeSyncResult,
 };
@@ -3997,6 +3998,334 @@ async fn test_18_bot_patrols_and_channel_bridge() {
     }
     let _ = mock_stop_tx.send(true);
     let _ = mock_srv_task.await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 19：Personal Bot ↔ KeelDive ↔ Coding Workers 双向 UDS 代理联动集成测试
+// =========================================================================
+#[tokio::test]
+async fn test_19_bot_dive_coding_bridge() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let bot_dir = dir.path().join("isolated-bot-19");
+    let sock_path = dir.path().join("dive-bridge.sock");
+    let db_path = dir.path().join("dive-bridge.db");
+    let inst = start_daemon_instance_with_bot_dir(
+        sock_path.clone(),
+        &db_path,
+        2000,
+        Some(bot_dir),
+    )
+    .expect("启动守护进程失败");
+
+    // 切换 Personal Bot 为离线确定性引擎以验证双臂稳定协同
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::BOT_SET_CONFIG,
+        Some(
+            serde_json::to_value(BotBrainConfig {
+                provider: BotBrainProviderKind::Deterministic,
+                cli_agent: Some(AgentKind::Claude),
+                api_base_url: None,
+                api_key_env: None,
+                model: None,
+                max_tool_steps: 6,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+
+    // 0) 未连接执行端时，dive.status 为 offline 且 dive.observe 给出清晰中文引导错误
+    let st_offline: DiveExecutorStatus = serde_json::from_value(
+        rpc_call_once(&sock_path, methods::DIVE_STATUS, None).await,
+    )
+    .unwrap();
+    assert!(!st_offline.connected);
+    assert_eq!(st_offline.client_id, None);
+
+    let offline_err = rpc_call_expect_err(&sock_path, methods::DIVE_OBSERVE, Some(json!({}))).await;
+    assert!(
+        offline_err.message.contains("Keel.app"),
+        "未连接执行端时应提示打开 Keel.app，实际: {}",
+        offline_err.message
+    );
+
+    // 1) 连接模拟 KeelApp 的 UDS 客户端并调用 dive.register_executor 注册
+    let mock_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut mock_reader, mut mock_writer) = split(mock_stream);
+
+    let reg_req = RpcRequest::new(
+        RpcId::Number(1),
+        methods::DIVE_REGISTER_EXECUTOR,
+        Some(json!({
+            "accessibility_granted": true,
+            "screen_recording_granted": true,
+            "dry_run_default": true,
+            "is_aborted": false,
+            "privacy_blacklist_count": 8,
+            "recent_actions_count": 0
+        })),
+    );
+    write_frame(&mut mock_writer, &Frame::rpc_json(0, &reg_req).unwrap())
+        .await
+        .unwrap();
+
+    let reg_resp: RpcResponse = loop {
+        let f = read_frame(&mut mock_reader).await.unwrap().unwrap();
+        if f.frame_type == FrameType::RpcJson {
+            if let Ok(r) = f.parse_rpc_json::<RpcResponse>() {
+                if r.id == Some(RpcId::Number(1)) {
+                    break r;
+                }
+            }
+        }
+    };
+    assert!(reg_resp.error.is_none());
+    let reg_status: DiveExecutorStatus = serde_json::from_value(reg_resp.result.unwrap()).unwrap();
+    assert!(reg_status.connected);
+    assert!(reg_status.client_id.is_some());
+    assert!(reg_status.accessibility_granted);
+    assert_eq!(reg_status.privacy_blacklist_count, 8);
+
+    // 启动模拟 KeelApp 监听 event.dive_command 并自动通过 dive.report_result 回传结果
+    let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
+    let handled_commands = Arc::new(TokioMutex::new(Vec::<DiveCommandKind>::new()));
+    let handled_commands_task = Arc::clone(&handled_commands);
+
+    let mock_exec_task = tokio::spawn(async move {
+        let mut next_report_id: i64 = 100;
+        loop {
+            tokio::select! {
+                _ = disconnect_rx.changed() => {
+                    if *disconnect_rx.borrow() {
+                        break;
+                    }
+                }
+                frame_res = read_frame(&mut mock_reader) => {
+                    let Ok(Some(frame)) = frame_res else {
+                        break;
+                    };
+                    if frame.frame_type != FrameType::RpcJson {
+                        continue;
+                    }
+                    let Ok(val) = frame.parse_rpc_json::<Value>() else {
+                        continue;
+                    };
+                    if val.get("method").and_then(|v| v.as_str()) != Some("event.dive_command") {
+                        continue;
+                    }
+                    let env: DiveCommandEnvelope =
+                        serde_json::from_value(val["params"].clone()).unwrap();
+                    handled_commands_task.lock().await.push(env.command);
+
+                    let report_result = match env.command {
+                        DiveCommandKind::Observe => json!({
+                            "observation_id": "obs-mock-19",
+                            "active_app_name": "Xcode",
+                            "active_bundle_id": "com.apple.dt.Xcode",
+                            "window_title": "Keel.swift",
+                            "screen_width": 1440.0,
+                            "screen_height": 900.0,
+                            "elements_count": 2,
+                            "frame_changed": true,
+                            "privacy_redacted": false,
+                            "summary": "[KeelDive Observation] App: Xcode (com.apple.dt.Xcode) | Window: \"Keel.swift\"\n#1 [Button] \"Build\" @(120, 44)\n#2 [Button] \"Run\" @(180, 44)"
+                        }),
+                        DiveCommandKind::Execute => {
+                            let dry = env.payload["dry_run"].as_bool().unwrap_or(true);
+                            json!({
+                                "dry_run": dry,
+                                "executed": !dry,
+                                "aborted": false,
+                                "risk_level": "low",
+                                "resolved_point": { "x": 120.0, "y": 44.0, "width": 0.0, "height": 0.0 },
+                                "message": "Dry-Run 预览完成（未触发真实键鼠）",
+                                "summary": "Dry-Run 预览点击 #1 @(120, 44)"
+                            })
+                        }
+                        DiveCommandKind::Abort => {
+                            let reason = env.payload["reason"]
+                                .as_str()
+                                .unwrap_or("模拟端急停")
+                                .to_string();
+                            json!({
+                                "aborted": true,
+                                "reason": reason,
+                                "summary": format!("已触发 KeelDive 急停：{reason}")
+                            })
+                        }
+                    };
+
+                    let report_req = RpcRequest::new(
+                        RpcId::Number(next_report_id),
+                        methods::DIVE_REPORT_RESULT,
+                        Some(json!({
+                            "request_id": env.request_id,
+                            "ok": true,
+                            "result": report_result,
+                        })),
+                    );
+                    next_report_id += 1;
+                    let _ = write_frame(&mut mock_writer, &Frame::rpc_json(0, &report_req).unwrap())
+                        .await;
+                }
+            }
+        }
+        drop(mock_writer);
+        drop(mock_reader);
+    });
+
+    // 2) 通过另一路客户端调用 dive.status / dive.observe / dive.execute(Dry-Run) / dive.abort / dive.audit_log
+    let st_online: DiveExecutorStatus = serde_json::from_value(
+        rpc_call_once(&sock_path, methods::DIVE_STATUS, None).await,
+    )
+    .unwrap();
+    assert!(st_online.connected);
+    assert_eq!(st_online.client_id, reg_status.client_id);
+
+    let obs_val = rpc_call_once(
+        &sock_path,
+        methods::DIVE_OBSERVE,
+        Some(json!({ "include_screenshot": false })),
+    )
+    .await;
+    assert_eq!(obs_val["active_app_name"], json!("Xcode"));
+    assert!(obs_val["summary"].as_str().unwrap().contains("#1 [Button]"));
+
+    let exec_val = rpc_call_once(
+        &sock_path,
+        methods::DIVE_EXECUTE,
+        Some(json!({
+            "action": {
+                "kind": "click_element",
+                "mark_id": 1,
+                "reason": "预览点击 Build"
+            },
+            "dry_run": true
+        })),
+    )
+    .await;
+    assert_eq!(exec_val["dry_run"], json!(true));
+    assert_eq!(exec_val["executed"], json!(false));
+    assert_eq!(exec_val["aborted"], json!(false));
+
+    let abort_val = rpc_call_once(
+        &sock_path,
+        methods::DIVE_ABORT,
+        Some(json!({ "reason": "集成测试急停校验" })),
+    )
+    .await;
+    assert_eq!(abort_val["aborted"], json!(true));
+
+    let audit_val = rpc_call_once(
+        &sock_path,
+        methods::DIVE_AUDIT_LOG,
+        Some(json!({ "limit": 20 })),
+    )
+    .await;
+    let audits: Vec<DiveAuditRecord> =
+        serde_json::from_value(audit_val["records"].clone()).unwrap();
+    assert_eq!(audits.len(), 3, "observe/execute/abort 三条审计记录必须全部落库");
+    assert_eq!(audits[0].command, DiveCommandKind::Abort);
+    assert!(audits[0].aborted);
+    assert_eq!(audits[1].command, DiveCommandKind::Execute);
+    assert!(audits[1].dry_run);
+    assert!(!audits[1].executed);
+    assert_eq!(audits[2].command, DiveCommandKind::Observe);
+
+    // 3) Personal Bot 单轮同时串联右臂桌面（dive_observe）+ 左臂控制面（memory_and_cost_report）
+    let chat_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_CHAT,
+        Some(json!({
+            "message": "帮我看下当前屏幕状态并汇总当前内存和费用",
+            "source": "floating_bar",
+        })),
+    )
+    .await;
+    let chat_res: BotChatResult =
+        serde_json::from_value(chat_val).expect("解析 BotChatResult 失败");
+    let called_tools: Vec<&str> = chat_res
+        .tool_calls
+        .iter()
+        .map(|t| t.tool_name.as_str())
+        .collect();
+    assert!(
+        called_tools.contains(&"dive_observe"),
+        "Personal Bot 应当调用 dive_observe，实际: {called_tools:?}"
+    );
+    assert!(
+        called_tools.contains(&"memory_and_cost_report"),
+        "Personal Bot 应当同时调用 memory_and_cost_report，实际: {called_tools:?}"
+    );
+    assert!(
+        chat_res.tool_calls.iter().all(|t| t.success),
+        "双臂工具均应执行成功: {:?}",
+        chat_res.tool_calls
+    );
+    assert!(
+        chat_res.assistant_message.content.contains("Xcode"),
+        "回复应汇总 KeelDive 观测到的 Xcode 前台状态，实际: {}",
+        chat_res.assistant_message.content
+    );
+    assert!(
+        chat_res.assistant_message.content.contains("Daemon RSS="),
+        "回复应汇总控制面真实 RSS 与费用，实际: {}",
+        chat_res.assistant_message.content
+    );
+
+    let audits_after_bot: Vec<DiveAuditRecord> = serde_json::from_value(
+        rpc_call_once(
+            &sock_path,
+            methods::DIVE_AUDIT_LOG,
+            Some(json!({ "limit": 20 })),
+        )
+        .await["records"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(audits_after_bot.len(), 4);
+    assert_eq!(
+        *handled_commands.lock().await,
+        vec![
+            DiveCommandKind::Observe,
+            DiveCommandKind::Execute,
+            DiveCommandKind::Abort,
+            DiveCommandKind::Observe,
+        ]
+    );
+
+    // 4) 断开模拟 KeelApp UDS 连接 -> dive.status 自动降级为 connected: false 且保持 0 监听端口
+    let _ = disconnect_tx.send(true);
+    let _ = mock_exec_task.await;
+
+    let mut downgraded = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let st: DiveExecutorStatus = serde_json::from_value(
+            rpc_call_once(&sock_path, methods::DIVE_STATUS, None).await,
+        )
+        .unwrap();
+        if !st.connected && st.client_id.is_none() {
+            downgraded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(downgraded, "断开模拟执行端后 dive.status 必须自动降级为 connected: false");
+
+    let info_final = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(
+        info_final["listening_tcp_ports"],
+        json!(0),
+        "KeelDive 双向代理全程必须严格保持 0 TCP 监听端口"
+    );
+
     inst.shutdown().await;
 }
 

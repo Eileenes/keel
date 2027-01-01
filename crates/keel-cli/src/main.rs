@@ -20,9 +20,9 @@ use keel_protocol::{
     AgentKind, AvailableAgentInfo, BotBrainConfig, BotBrainProviderKind, BotChatResult,
     BotMemoryDocs, BotMessage, BotMessageRole, BotPatrolJob, ChannelKind, ChannelTestResult,
     CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport, CostSource, CostSummary,
-    FeedCiResult, GitDiffLineKind, GitDiffResponse, PatrolRunResult, PrChecksResult,
-    PrCreateResult, QueuedPromptItem, RemoteChannelConfig, SyncStrategy, WorktreeCheckpoint,
-    WorktreeSyncResult,
+    DiveAuditRecord, DiveCommandKind, DiveExecutorStatus, FeedCiResult, GitDiffLineKind,
+    GitDiffResponse, PatrolRunResult, PrChecksResult, PrCreateResult, QueuedPromptItem,
+    RemoteChannelConfig, SyncStrategy, WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
@@ -132,6 +132,11 @@ enum Commands {
     Channel {
         #[command(subcommand)]
         action: ChannelAction,
+    },
+    /// 通过 UDS 代理操控 macOS KeelDive 桌面执行臂（status / observe / run / abort / audit）
+    Dive {
+        #[command(subcommand)]
+        action: DiveAction,
     },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
@@ -629,6 +634,107 @@ enum ChannelAction {
     Rm {
         /// 通道 ID
         id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDiveActionKind {
+    #[value(name = "click_element", alias = "click-element")]
+    ClickElement,
+    #[value(name = "click_point", alias = "click-point")]
+    ClickPoint,
+    #[value(name = "double_click", alias = "double-click")]
+    DoubleClick,
+    #[value(name = "right_click", alias = "right-click")]
+    RightClick,
+    #[value(name = "type_text", alias = "type-text")]
+    TypeText,
+    Hotkey,
+    Scroll,
+    #[value(name = "focus_app", alias = "focus-app")]
+    FocusApp,
+    #[value(name = "open_url", alias = "open-url")]
+    OpenUrl,
+    Wait,
+}
+
+impl CliDiveActionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            CliDiveActionKind::ClickElement => "click_element",
+            CliDiveActionKind::ClickPoint => "click_point",
+            CliDiveActionKind::DoubleClick => "double_click",
+            CliDiveActionKind::RightClick => "right_click",
+            CliDiveActionKind::TypeText => "type_text",
+            CliDiveActionKind::Hotkey => "hotkey",
+            CliDiveActionKind::Scroll => "scroll",
+            CliDiveActionKind::FocusApp => "focus_app",
+            CliDiveActionKind::OpenUrl => "open_url",
+            CliDiveActionKind::Wait => "wait",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DiveAction {
+    /// 查询 macOS KeelDive 执行端在线状态、权限就绪度与急停状态
+    Status,
+    /// 抓取当前 macOS 前台应用与 Set-of-Mark 无障碍 UI 树摘要（加 --screenshot 附带变化门控截图）
+    Observe {
+        /// 同时执行变化门控抓屏并落盘 0o600 Set-of-Mark 标注图
+        #[arg(long)]
+        screenshot: bool,
+        /// 返回元素的最大条数（默认 60）
+        #[arg(long, default_value_t = 60)]
+        max_elements: u64,
+    },
+    /// 在 macOS 桌面执行单步动作（默认 Dry-Run 安全预览，显式传入 --execute 才真执行）
+    Run {
+        /// 桌面动作类型
+        #[arg(long, value_enum)]
+        kind: CliDiveActionKind,
+        /// 目标 Set-of-Mark 元素编号（从 1 开始）
+        #[arg(long)]
+        mark: Option<u64>,
+        /// 目标屏幕 X 坐标（逻辑点 pt）
+        #[arg(long)]
+        x: Option<f64>,
+        /// 目标屏幕 Y 坐标（逻辑点 pt）
+        #[arg(long)]
+        y: Option<f64>,
+        /// 待输入文本（用于 type_text）
+        #[arg(long)]
+        text: Option<String>,
+        /// 快捷键组合（逗号分隔，例如 cmd,c）
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+        /// 目标应用名称或 Bundle ID（用于 focus_app）
+        #[arg(long)]
+        app: Option<String>,
+        /// 目标网页链接（用于 open_url，仅允许 http/https）
+        #[arg(long)]
+        url: Option<String>,
+        /// 操作意图说明
+        #[arg(long)]
+        reason: Option<String>,
+        /// 显式关闭 Dry-Run 预览并真实执行键鼠动作
+        #[arg(long)]
+        execute: bool,
+        /// 显式放行高危动作（仍受桌面端审批门禁保护）
+        #[arg(long)]
+        allow_high_risk: bool,
+    },
+    /// 立即触发 macOS KeelDive 物理夺权急停
+    Abort {
+        /// 急停原因说明
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 查看持久化落库的 KeelDive 桌面操作审计日志
+    Audit {
+        /// 返回最近审计记录条数上限（默认 20）
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -1397,6 +1503,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
         },
         Commands::Bot { action } => cmd_bot(socket_path, action).await,
         Commands::Channel { action } => cmd_channel(socket_path, action).await,
+        Commands::Dive { action } => cmd_dive(socket_path, action).await,
         Commands::Memory => cmd_memory(socket_path).await,
         Commands::Cost => cmd_cost(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
@@ -2203,6 +2310,190 @@ fn channel_kind_label(kind: ChannelKind) -> &'static str {
         ChannelKind::Telegram => "telegram",
         ChannelKind::Feishu => "feishu",
         ChannelKind::GenericWebhook => "generic_webhook",
+    }
+}
+
+async fn cmd_dive(socket_path: &Path, action: DiveAction) -> Result<(), String> {
+    match action {
+        DiveAction::Status => {
+            let res = rpc_call(socket_path, methods::DIVE_STATUS, None).await?;
+            let st: DiveExecutorStatus = serde_json::from_value(res)
+                .map_err(|e| format!("解析 DiveExecutorStatus 失败: {e}"))?;
+            println!("=== KeelDive 桌面执行臂状态 ===");
+            println!(
+                "  执行端连接状态   : {}",
+                if st.connected {
+                    format!("已连接 (client_id={})", st.client_id.unwrap_or(0))
+                } else {
+                    "未连接（请打开 Keel.app 桌面端）".to_string()
+                }
+            );
+            println!(
+                "  辅助功能权限     : {}",
+                if st.accessibility_granted { "已授权" } else { "未授权" }
+            );
+            println!(
+                "  屏幕录制权限     : {}",
+                if st.screen_recording_granted { "已授权" } else { "未授权" }
+            );
+            println!(
+                "  默认 Dry-Run     : {}",
+                if st.dry_run_default { "开启（安全预览）" } else { "关闭" }
+            );
+            println!(
+                "  急停护栏状态     : {}",
+                if st.is_aborted { "已触发急停" } else { "正常守卫中" }
+            );
+            println!("  隐私应用黑名单数 : {}", st.privacy_blacklist_count);
+            println!("  累计执行动作数   : {}", st.recent_actions_count);
+            Ok(())
+        }
+        DiveAction::Observe {
+            screenshot,
+            max_elements,
+        } => {
+            let res = rpc_call(
+                socket_path,
+                methods::DIVE_OBSERVE,
+                Some(json!({
+                    "include_screenshot": screenshot,
+                    "annotate_set_of_mark": true,
+                    "max_elements": max_elements,
+                })),
+            )
+            .await?;
+            if let Some(summary) = res["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                println!("{summary}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+            }
+            Ok(())
+        }
+        DiveAction::Run {
+            kind,
+            mark,
+            x,
+            y,
+            text,
+            keys,
+            app,
+            url,
+            reason,
+            execute,
+            allow_high_risk,
+        } => {
+            let dry_run = !execute;
+            let keys_val = if keys.is_empty() {
+                Value::Null
+            } else {
+                json!(keys)
+            };
+            let action_payload = json!({
+                "kind": kind.as_str(),
+                "mark_id": mark,
+                "x": x,
+                "y": y,
+                "text": text,
+                "keys": keys_val,
+                "app_name_or_bundle_id": app,
+                "url": url,
+                "reason": reason.unwrap_or_else(|| format!("keel dive run --kind {}", kind.as_str())),
+            });
+            let res = rpc_call(
+                socket_path,
+                methods::DIVE_EXECUTE,
+                Some(json!({
+                    "action": action_payload,
+                    "dry_run": dry_run,
+                    "allow_high_risk": allow_high_risk,
+                })),
+            )
+            .await?;
+            let res_dry_run = res["dry_run"]
+                .as_bool()
+                .or_else(|| res["dryRun"].as_bool())
+                .unwrap_or(dry_run);
+            let executed = res["executed"].as_bool().unwrap_or(false);
+            let aborted = res["aborted"].as_bool().unwrap_or(false);
+            let risk = res["risk_level"]
+                .as_str()
+                .or_else(|| res.pointer("/risk/level").and_then(|v| v.as_str()))
+                .unwrap_or("low");
+            let msg = res["message"]
+                .as_str()
+                .or_else(|| res["summary"].as_str())
+                .unwrap_or("已完成");
+            println!("=== KeelDive 动作执行回执 ===");
+            println!("  动作类型  : {}", kind.as_str());
+            println!("  Dry-Run   : {res_dry_run}");
+            println!("  已执行    : {executed}");
+            println!("  已急停    : {aborted}");
+            println!("  风险等级  : {risk}");
+            println!("  结果说明  : {msg}");
+            if let Some(pt) = res.get("resolved_point").filter(|v| !v.is_null()) {
+                println!(
+                    "  解析坐标  : ({}, {})",
+                    pt["x"].as_f64().unwrap_or(0.0),
+                    pt["y"].as_f64().unwrap_or(0.0)
+                );
+            }
+            Ok(())
+        }
+        DiveAction::Abort { reason } => {
+            let res = rpc_call(
+                socket_path,
+                methods::DIVE_ABORT,
+                Some(json!({ "reason": reason })),
+            )
+            .await?;
+            println!(
+                "KeelDive 急停已触发: {}",
+                res["summary"]
+                    .as_str()
+                    .or_else(|| res["reason"].as_str())
+                    .unwrap_or("aborted")
+            );
+            Ok(())
+        }
+        DiveAction::Audit { limit } => {
+            let res = rpc_call(
+                socket_path,
+                methods::DIVE_AUDIT_LOG,
+                Some(json!({ "limit": limit })),
+            )
+            .await?;
+            let records: Vec<DiveAuditRecord> = serde_json::from_value(res["records"].clone())
+                .map_err(|e| format!("解析 Dive 审计日志失败: {e}"))?;
+            if records.is_empty() {
+                println!("暂无 KeelDive 桌面操作审计记录。");
+                return Ok(());
+            }
+            println!(
+                "{:<38} {:<9} {:<8} {:<6} {:<6} {:<8} 摘要",
+                "AUDIT_ID", "指令", "DRY_RUN", "执行", "急停", "风险"
+            );
+            for rec in records {
+                let cmd_str = match rec.command {
+                    DiveCommandKind::Observe => "observe",
+                    DiveCommandKind::Execute => "execute",
+                    DiveCommandKind::Abort => "abort",
+                };
+                println!(
+                    "{:<38} {:<9} {:<8} {:<6} {:<6} {:<8} {}",
+                    rec.id,
+                    cmd_str,
+                    if rec.dry_run { "是" } else { "否" },
+                    if rec.executed { "是" } else { "否" },
+                    if rec.aborted { "是" } else { "否" },
+                    rec.risk_level,
+                    rec.summary
+                );
+            }
+            Ok(())
+        }
     }
 }
 

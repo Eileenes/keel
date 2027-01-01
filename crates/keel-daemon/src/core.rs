@@ -13,9 +13,11 @@ use std::time::Instant;
 use keel_protocol::rpc::events;
 use keel_protocol::{
     AgentKind, AgentState, AvailableAgentInfo, BotChatResult, CheckpointRestoreResult,
-    CheckpointTrigger, GlobalMemorySummary, KeelConfig, ProcessMetrics, QueuedPromptItem, Repo,
-    Session, TransportMode, Worktree, WorktreeCheckpoint, WorktreeStatus,
+    CheckpointTrigger, DiveAuditRecord, DiveCommandKind, GlobalMemorySummary, KeelConfig,
+    ProcessMetrics, QueuedPromptItem, Repo, Session, TransportMode, Worktree, WorktreeCheckpoint,
+    WorktreeStatus,
 };
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::{watch, Mutex as TokioMutex, Notify};
 use uuid::Uuid;
@@ -25,6 +27,7 @@ use crate::bot_engine::{BotEngineError, PersonalBotEngine};
 use crate::bot_memory::{self, BotMemoryStore};
 use crate::channel_bridge::ChannelBridge;
 use crate::config::{self, ConfigError};
+use crate::dive_bridge::DiveBridge;
 use crate::extension_gateway::ExtensionGateway;
 use crate::process_monitor::{self, now_ms};
 use crate::pty_manager::{kill_process_tree, PtyManager, PtyStreamEvent};
@@ -75,6 +78,7 @@ pub struct DaemonCore {
     pub bot_memory: BotMemoryStore,
     pub bot_engine: PersonalBotEngine,
     pub channel_bridge: ChannelBridge,
+    pub dive_bridge: DiveBridge,
     next_stream_id: Arc<AtomicU32>,
     queue_dispatch_lock: Arc<TokioMutex<()>>,
     checkpoint_lock: Arc<std::sync::Mutex<()>>,
@@ -126,6 +130,7 @@ impl DaemonCore {
         let bot_memory = BotMemoryStore::new(bot_dir);
         let bot_engine = PersonalBotEngine::new(bot_memory.clone());
         let channel_bridge = ChannelBridge::new();
+        let dive_bridge = DiveBridge::new();
         let (shutdown_tx, _) = watch::channel(false);
         let channel_sync_notify = Arc::new(Notify::new());
 
@@ -151,6 +156,7 @@ impl DaemonCore {
             bot_memory,
             bot_engine,
             channel_bridge,
+            dive_bridge,
             next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
             queue_dispatch_lock: Arc::new(TokioMutex::new(())),
             checkpoint_lock: Arc::new(std::sync::Mutex::new(())),
@@ -866,6 +872,237 @@ impl DaemonCore {
         let _ = self.pty_manager.kill_all();
         self.agent_tracker.cleanup_all_hook_dirs();
     }
+
+    /// 当 UDS 客户端断开连接时调用：自动注销在线的 KeelDive 执行端并广播状态更新
+    pub fn on_uds_client_disconnected(&self, client_id: u64) {
+        if let Some(offline_status) = self.dive_bridge.unregister_if_client(client_id) {
+            self.registry
+                .broadcast_event(events::DIVE_STATUS_UPDATED, &offline_status);
+        }
+    }
+
+    /// 通过 UDS 代理向已连接的 KeelDive 执行端发送 `observe` 指令并写入审计日志
+    pub async fn dive_observe(
+        &self,
+        include_screenshot: bool,
+        annotate_set_of_mark: bool,
+        max_elements: u64,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "include_screenshot": include_screenshot,
+            "annotate_set_of_mark": annotate_set_of_mark,
+            "max_elements": max_elements,
+        });
+        match self
+            .dive_bridge
+            .send_command_and_wait(&self.registry, DiveCommandKind::Observe, payload, timeout_ms)
+            .await
+        {
+            Ok((request_id, res)) => {
+                let summary = summarize_dive_observe_result(&res);
+                let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                    id: format!("dive-audit-{}", Uuid::new_v4()),
+                    request_id,
+                    command: DiveCommandKind::Observe,
+                    summary,
+                    dry_run: false,
+                    executed: true,
+                    aborted: false,
+                    risk_level: "low".to_string(),
+                    created_at: now_ms(),
+                });
+                Ok(res)
+            }
+            Err(err) => {
+                if err.dispatched {
+                    let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                        id: format!("dive-audit-{}", Uuid::new_v4()),
+                        request_id: err.request_id.unwrap_or_default(),
+                        command: DiveCommandKind::Observe,
+                        summary: err.message.clone(),
+                        dry_run: false,
+                        executed: false,
+                        aborted: false,
+                        risk_level: "low".to_string(),
+                        created_at: now_ms(),
+                    });
+                }
+                Err(err.message)
+            }
+        }
+    }
+
+    /// 通过 UDS 代理向已连接的 KeelDive 执行端发送 `execute` 指令并写入审计日志
+    pub async fn dive_execute(
+        &self,
+        action: Value,
+        dry_run: bool,
+        allow_high_risk: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "action": action,
+            "dry_run": dry_run,
+            "allow_high_risk": allow_high_risk,
+        });
+        match self
+            .dive_bridge
+            .send_command_and_wait(&self.registry, DiveCommandKind::Execute, payload, timeout_ms)
+            .await
+        {
+            Ok((request_id, res)) => {
+                let res_dry_run = res["dry_run"]
+                    .as_bool()
+                    .or_else(|| res["dryRun"].as_bool())
+                    .unwrap_or(dry_run);
+                let executed = res["executed"].as_bool().unwrap_or(false);
+                let aborted = res["aborted"].as_bool().unwrap_or(false);
+                let risk_level = res["risk_level"]
+                    .as_str()
+                    .or_else(|| res.pointer("/risk/level").and_then(|v| v.as_str()))
+                    .unwrap_or("low")
+                    .to_string();
+                let summary = res["summary"]
+                    .as_str()
+                    .or_else(|| res["message"].as_str())
+                    .map(|s| truncate_chars(s.trim(), 320))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if res_dry_run {
+                            "Dry-Run 桌面动作预览完成".to_string()
+                        } else if executed {
+                            "桌面动作真实执行完成".to_string()
+                        } else if aborted {
+                            "桌面动作因急停中止".to_string()
+                        } else {
+                            "桌面动作未执行".to_string()
+                        }
+                    });
+
+                let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                    id: format!("dive-audit-{}", Uuid::new_v4()),
+                    request_id,
+                    command: DiveCommandKind::Execute,
+                    summary,
+                    dry_run: res_dry_run,
+                    executed,
+                    aborted,
+                    risk_level,
+                    created_at: now_ms(),
+                });
+                Ok(res)
+            }
+            Err(err) => {
+                if err.dispatched {
+                    let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                        id: format!("dive-audit-{}", Uuid::new_v4()),
+                        request_id: err.request_id.unwrap_or_default(),
+                        command: DiveCommandKind::Execute,
+                        summary: err.message.clone(),
+                        dry_run,
+                        executed: false,
+                        aborted: false,
+                        risk_level: "unknown".to_string(),
+                        created_at: now_ms(),
+                    });
+                }
+                Err(err.message)
+            }
+        }
+    }
+
+    /// 通过 UDS 代理向已连接的 KeelDive 执行端发送 `abort` 急停指令并写入审计日志
+    pub async fn dive_abort(
+        &self,
+        reason: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let effective_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("用户或总控端主动触发 KeelDive 急停");
+        let payload = json!({ "reason": effective_reason });
+
+        match self
+            .dive_bridge
+            .send_command_and_wait(&self.registry, DiveCommandKind::Abort, payload, timeout_ms)
+            .await
+        {
+            Ok((request_id, res)) => {
+                if let Some(updated_status) = self.dive_bridge.mark_aborted() {
+                    self.registry
+                        .broadcast_event(events::DIVE_STATUS_UPDATED, &updated_status);
+                }
+                let summary = res["summary"]
+                    .as_str()
+                    .or_else(|| res["message"].as_str())
+                    .map(|s| truncate_chars(s.trim(), 320))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("已触发 KeelDive 急停：{effective_reason}"));
+                let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                    id: format!("dive-audit-{}", Uuid::new_v4()),
+                    request_id,
+                    command: DiveCommandKind::Abort,
+                    summary,
+                    dry_run: false,
+                    executed: false,
+                    aborted: true,
+                    risk_level: "low".to_string(),
+                    created_at: now_ms(),
+                });
+                Ok(res)
+            }
+            Err(err) => {
+                if err.dispatched {
+                    let _ = self.store.insert_dive_audit(&DiveAuditRecord {
+                        id: format!("dive-audit-{}", Uuid::new_v4()),
+                        request_id: err.request_id.unwrap_or_default(),
+                        command: DiveCommandKind::Abort,
+                        summary: err.message.clone(),
+                        dry_run: false,
+                        executed: false,
+                        aborted: false,
+                        risk_level: "low".to_string(),
+                        created_at: now_ms(),
+                    });
+                }
+                Err(err.message)
+            }
+        }
+    }
+}
+
+fn summarize_dive_observe_result(res: &Value) -> String {
+    if let Some(summary) = res["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return truncate_chars(summary.lines().next().unwrap_or(summary), 320);
+    }
+    let app = res["active_app_name"]
+        .as_str()
+        .or_else(|| res["activeAppName"].as_str())
+        .unwrap_or("Unknown");
+    let win = res["window_title"]
+        .as_str()
+        .or_else(|| res["windowTitle"].as_str())
+        .unwrap_or("");
+    let count = res["elements_count"]
+        .as_u64()
+        .or_else(|| res["elements"].as_array().map(|a| a.len() as u64))
+        .unwrap_or(0);
+    if win.is_empty() {
+        format!("已观测前台应用 {app}（{count} 个可交互元素）")
+    } else {
+        format!("已观测 {app}「{win}」（{count} 个可交互元素）")
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_string();
+    }
+    let prefix: String = input.chars().take(max_chars).collect();
+    format!("{prefix}...")
 }
 
 fn sanitize_branch_segment(raw: &str) -> String {

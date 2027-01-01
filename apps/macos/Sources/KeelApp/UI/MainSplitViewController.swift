@@ -5,6 +5,7 @@
 import AppKit
 import Foundation
 import KeelCore
+import KeelDive
 
 /// 右侧工作区展示模式
 public enum WorkspaceDisplayMode: Int, Sendable {
@@ -23,6 +24,12 @@ public final class MainSplitViewController: NSSplitViewController {
     private let webBridgeController: WebBridgeController
     private let commandPalette = CommandPalettePanel()
     private let notificationService = NotificationService()
+    private let diveOverlayWindow = DiveOverlayWindow()
+    private lazy var diveCoordinator = DiveCoordinator(
+        overlay: diveOverlayWindow,
+        dryRunEnabled: true
+    )
+    private let floatingBarPanel = GlobalFloatingBarPanel()
 
     // 业务状态缓存
     private var repos: [Repo] = []
@@ -76,11 +83,43 @@ public final class MainSplitViewController: NSSplitViewController {
 
         workspaceVC.attachWebBridgeController(webBridgeController)
         wireCallbacks()
+        wireFloatingBarCallbacks()
+        if !GlobalHotKeyManager.isHeadlessOrTestEnvironment() {
+            diveCoordinator.takeoverGuard.startMonitoring()
+        }
+        syncFloatingBarDiveStatus()
         notificationService.requestAuthorizationIfNeeded()
         startUdsAndBootstrap()
     }
 
     // MARK: - 对外菜单/快捷键操作
+
+    /// 切换全局 Spotlight 风格 Personal Agent 浮动栏（Option+Space / ⇧⌘L）
+    public func toggleGlobalFloatingBar() {
+        syncFloatingBarDiveStatus()
+        floatingBarPanel.toggleVisibility()
+    }
+
+    /// 打开全局 Personal Agent 浮动栏
+    public func openGlobalFloatingBar() {
+        syncFloatingBarDiveStatus()
+        floatingBarPanel.presentCentered()
+    }
+
+    /// 紧急中止 KeelDive 桌面接管并同步 Daemon 状态
+    public func abortDiveTakeover(reason: String = "用户主动触发 KeelDive 紧急中止") {
+        diveCoordinator.abort(reason: reason)
+        syncFloatingBarDiveStatus()
+        floatingBarPanel.showAbortFeedback("⛔ \(reason)")
+        Task { @MainActor [weak self] in
+            await self?.registerDiveExecutor()
+        }
+    }
+
+    /// 停止 KeelDive 物理夺权全局监听（退出前清理）
+    public func stopDiveMonitoring() {
+        diveCoordinator.takeoverGuard.stopMonitoring()
+    }
 
     public func switchDisplayMode(_ mode: WorkspaceDisplayMode) {
         workspaceVC.setDisplayMode(mode)
@@ -329,6 +368,7 @@ public final class MainSplitViewController: NSSplitViewController {
                 self.sidebarVC.updateConnectionStatus(state: state, socketPath: path, remoteHost: remoteHost)
                 self.workspaceVC.updateDaemonConnectionBanner(state: state)
                 if case .connected = state {
+                    await self.registerDiveExecutor()
                     await self.refreshAllFromDaemon()
                 }
             }
@@ -845,6 +885,18 @@ public final class MainSplitViewController: NSSplitViewController {
                         workspaceVC.updateSelectedBundle(bundles[idx])
                     }
                 }
+            }
+
+        case RpcConstants.Event.diveCommand:
+            if let envelope = try? notification.params?.decode(DiveCommandEnvelope.self) {
+                Task { @MainActor [weak self] in
+                    await self?.handleIncomingDiveCommand(envelope)
+                }
+            }
+
+        case RpcConstants.Event.diveStatusUpdated:
+            if let st = try? notification.params?.decode(DiveExecutorStatus.self) {
+                floatingBarPanel.updateDiveStatus(st)
             }
 
         default:
@@ -1621,6 +1673,21 @@ public final class MainSplitViewController: NSSplitViewController {
                 keywords: ["chrome", "design", "mode", "extension", "pairing", "token", "配对", "浏览器"]
             ),
             CommandPaletteEntry(
+                id: "action:toggle-floating-bar",
+                title: "唤起 Personal Agent 浮动栏",
+                subtitle: "打开居中毛玻璃 Spotlight 控制面板，联动 Coding Workers 与 KeelDive",
+                category: "Personal Bot",
+                shortcutHint: "⇧⌘L",
+                keywords: ["bot", "personal", "agent", "floating", "dive", "voice", "浮动栏", "语音"]
+            ),
+            CommandPaletteEntry(
+                id: "action:abort-dive",
+                title: "紧急中止桌面接管 (KeelDive)",
+                subtitle: "立即激活物理夺权急停标志并隐藏 Set-of-Mark 视觉叠加层",
+                category: "KeelDive",
+                keywords: ["dive", "abort", "stop", "esc", "急停", "中止", "桌面"]
+            ),
+            CommandPaletteEntry(
                 id: "action:refresh",
                 title: "刷新仓库与 Worktree 状态",
                 subtitle: "立即向 keel-daemon 同步最新状态与进程树内存",
@@ -1736,6 +1803,14 @@ public final class MainSplitViewController: NSSplitViewController {
         }
         if id == "action:extension-pairing" {
             openExtensionPairingSheet()
+            return
+        }
+        if id == "action:toggle-floating-bar" {
+            toggleGlobalFloatingBar()
+            return
+        }
+        if id == "action:abort-dive" {
+            abortDiveTakeover()
             return
         }
         if id == "action:refresh" {
@@ -1953,6 +2028,314 @@ public final class MainSplitViewController: NSSplitViewController {
             alert.beginSheetModal(for: window)
         } else {
             alert.runModal()
+        }
+    }
+
+    // MARK: - KeelDive 双向 UDS 执行端与 Personal Agent 浮动栏联动
+
+    private func wireFloatingBarCallbacks() {
+        floatingBarPanel.onSendPrompt = { [weak self] prompt in
+            guard let self else {
+                throw UdsClientError.notConnected
+            }
+            return try await self.udsClient.botChat(message: prompt, source: "floating_bar")
+        }
+
+        floatingBarPanel.onDryRunChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.diveCoordinator.setDryRunEnabled(enabled)
+            self.syncFloatingBarDiveStatus()
+            Task { @MainActor [weak self] in
+                await self?.registerDiveExecutor()
+            }
+        }
+
+        floatingBarPanel.onAbortDive = { [weak self] in
+            self?.abortDiveTakeover(reason: "用户在 Personal Agent 浮动栏点击急停")
+        }
+    }
+
+    private func syncFloatingBarDiveStatus() {
+        let st = diveCoordinator.status()
+        let executorStatus = DiveExecutorStatus(
+            connected: true,
+            clientId: nil,
+            accessibilityGranted: st.permissions.accessibilityGranted,
+            screenRecordingGranted: st.permissions.screenRecordingGranted,
+            dryRunDefault: st.dryRunEnabled,
+            isAborted: st.isAborted,
+            privacyBlacklistCount: st.privacyBundleCount,
+            recentActionsCount: UInt64(st.recentActionCount),
+            updatedAt: Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        )
+        floatingBarPanel.updateDiveStatus(executorStatus)
+    }
+
+    /// 向 Daemon 注册本机为在线 KeelDive 执行端并刷新权限快照
+    private func registerDiveExecutor() async {
+        let st = diveCoordinator.status()
+        syncFloatingBarDiveStatus()
+        if let serverStatus = try? await udsClient.diveRegisterExecutor(
+            accessibilityGranted: st.permissions.accessibilityGranted,
+            screenRecordingGranted: st.permissions.screenRecordingGranted,
+            dryRunDefault: st.dryRunEnabled,
+            isAborted: st.isAborted,
+            privacyBlacklistCount: st.privacyBundleCount,
+            recentActionsCount: UInt64(st.recentActionCount)
+        ) {
+            floatingBarPanel.updateDiveStatus(serverStatus)
+        }
+    }
+
+    /// 处理来自 Daemon 的 `event.dive_command` 并通过 `dive.report_result` 回传执行回执
+    private func handleIncomingDiveCommand(_ envelope: DiveCommandEnvelope) async {
+        switch envelope.command {
+        case .observe:
+            let obj = envelope.payload.objectValue ?? [:]
+            let includeScreenshot = obj["include_screenshot"]?.boolValue
+                ?? obj["includeScreenshot"]?.boolValue
+                ?? false
+            let annotate = obj["annotate_set_of_mark"]?.boolValue
+                ?? obj["annotateSetOfMark"]?.boolValue
+                ?? true
+            let maxElements = Int(
+                obj["max_elements"]?.int64Value
+                    ?? obj["maxElements"]?.int64Value
+                    ?? 60
+            )
+
+            let obs = await diveCoordinator.observe(
+                includeScreenshot: includeScreenshot,
+                annotateSetOfMark: annotate
+            )
+            let summaryText = obs.compactPromptSummary(maxElements: maxElements)
+            let elementValues: [JSONValue] = obs.elements.prefix(max(0, maxElements)).map { elem in
+                var dict: [String: JSONValue] = [
+                    "mark_id": .integer(Int64(elem.markId)),
+                    "role": .string(elem.role),
+                    "title": .string(elem.title),
+                    "frame": .object([
+                        "x": .double(elem.frame.x),
+                        "y": .double(elem.frame.y),
+                        "width": .double(elem.frame.width),
+                        "height": .double(elem.frame.height),
+                    ]),
+                    "enabled": .bool(elem.enabled),
+                    "actionable": .bool(elem.actionable),
+                    "bundle_id": .string(elem.bundleId),
+                ]
+                if let preview = elem.valuePreview {
+                    dict["value_preview"] = .string(preview)
+                }
+                return .object(dict)
+            }
+
+            var resObj: [String: JSONValue] = [
+                "observation_id": .string(obs.observationId),
+                "captured_at_ms": .integer(obs.capturedAtMs),
+                "active_app_name": .string(obs.activeAppName),
+                "active_bundle_id": .string(obs.activeBundleId),
+                "window_title": .string(obs.windowTitle),
+                "screen_width": .double(obs.screenWidth),
+                "screen_height": .double(obs.screenHeight),
+                "elements_count": .integer(Int64(obs.elements.count)),
+                "elements": .array(elementValues),
+                "frame_changed": .bool(obs.frameChanged),
+                "privacy_redacted": .bool(obs.privacyRedacted),
+                "summary": .string(summaryText),
+            ]
+            if let shotPath = obs.screenshotPath {
+                resObj["screenshot_path"] = .string(shotPath)
+            }
+            _ = try? await udsClient.diveReportResult(
+                requestId: envelope.requestId,
+                ok: true,
+                result: .object(resObj)
+            )
+
+        case .execute:
+            let obj = envelope.payload.objectValue ?? [:]
+            let actionMap = obj["action"]?.objectValue ?? obj
+            guard let action = parseDiveAction(from: actionMap) else {
+                _ = try? await udsClient.diveReportResult(
+                    requestId: envelope.requestId,
+                    ok: false,
+                    error: "无法解析 KeelDive 桌面动作指令（缺少合法 kind 或目标参数）"
+                )
+                return
+            }
+
+            let dryRun = obj["dry_run"]?.boolValue
+                ?? obj["dryRun"]?.boolValue
+                ?? diveCoordinator.status().dryRunEnabled
+            let allowHighRisk = obj["allow_high_risk"]?.boolValue
+                ?? obj["allowHighRisk"]?.boolValue
+                ?? false
+
+            var execResult = await diveCoordinator.execute(
+                action: action,
+                observation: nil,
+                dryRun: dryRun,
+                allowHighRisk: allowHighRisk
+            )
+
+            // 高危动作安全审批门禁：弹出原生确认框由用户授权后才允许真正执行
+            if !dryRun && !execResult.executed && !execResult.aborted && execResult.risk.requiresApproval && !allowHighRisk {
+                let approved = presentDiveHighRiskApprovalAlert(action: action, assessment: execResult.risk)
+                if approved {
+                    execResult = await diveCoordinator.execute(
+                        action: action,
+                        observation: nil,
+                        dryRun: false,
+                        allowHighRisk: true
+                    )
+                } else {
+                    execResult = DiveExecutionResult(
+                        action: execResult.action,
+                        dryRun: false,
+                        executed: false,
+                        aborted: false,
+                        risk: execResult.risk,
+                        resolvedPoint: execResult.resolvedPoint,
+                        message: "用户拒绝授权该高危桌面动作（已安全拦截）",
+                        elapsedMs: execResult.elapsedMs
+                    )
+                }
+            }
+
+            var resObj: [String: JSONValue] = [
+                "dry_run": .bool(execResult.dryRun),
+                "executed": .bool(execResult.executed),
+                "aborted": .bool(execResult.aborted),
+                "risk_level": .string(execResult.risk.level.rawValue),
+                "requires_approval": .bool(execResult.risk.requiresApproval),
+                "risk_reasons": .array(execResult.risk.reasons.map { .string($0) }),
+                "message": .string(execResult.message),
+                "summary": .string(execResult.message),
+                "elapsed_ms": .integer(execResult.elapsedMs),
+            ]
+            if let pt = execResult.resolvedPoint {
+                resObj["resolved_point"] = .object([
+                    "x": .double(pt.x),
+                    "y": .double(pt.y),
+                    "width": .double(pt.width),
+                    "height": .double(pt.height),
+                ])
+            }
+
+            _ = try? await udsClient.diveReportResult(
+                requestId: envelope.requestId,
+                ok: true,
+                result: .object(resObj)
+            )
+            await registerDiveExecutor()
+
+        case .abort:
+            let obj = envelope.payload.objectValue ?? [:]
+            let reason = obj["reason"]?.stringValue ?? "远程指令触发 KeelDive 急停"
+            diveCoordinator.abort(reason: reason)
+            syncFloatingBarDiveStatus()
+            floatingBarPanel.showAbortFeedback("⛔ \(reason)")
+            _ = try? await udsClient.diveReportResult(
+                requestId: envelope.requestId,
+                ok: true,
+                result: .object([
+                    "aborted": .bool(true),
+                    "reason": .string(reason),
+                    "summary": .string("已触发 KeelDive 急停：\(reason)"),
+                ])
+            )
+            await registerDiveExecutor()
+        }
+    }
+
+    private func presentDiveHighRiskApprovalAlert(
+        action: DiveAction,
+        assessment: DiveRiskAssessment
+    ) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "KeelDive 高危桌面动作审批"
+        let reasonsText = assessment.reasons.isEmpty
+            ? "命中高危安全规则"
+            : assessment.reasons.joined(separator: "；")
+        let detail = action.reason.isEmpty ? action.kind.rawValue : action.reason
+        alert.informativeText = """
+        待执行动作：\(action.kind.rawValue)（\(detail)）
+        风险等级：\(assessment.level.rawValue.uppercased())
+        拦截原因：\(reasonsText)
+
+        确认允许 KeelDive 执行此真实桌面操作吗？
+        """
+        alert.addButton(withTitle: "允许执行")
+        alert.addButton(withTitle: "拒绝")
+        NSApp?.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func parseDiveAction(from map: [String: JSONValue]) -> DiveAction? {
+        guard let rawKind = map["kind"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let kind = parseDiveActionKind(rawKind)
+        else {
+            return nil
+        }
+
+        let markId = (map["mark_id"]?.int64Value ?? map["markId"]?.int64Value).map { Int($0) }
+        let x = numericValue(map["x"])
+        let y = numericValue(map["y"])
+        let text = map["text"]?.stringValue
+        let keys = map["keys"]?.arrayValue?.compactMap(\.stringValue)
+        let deltaX = numericValue(map["delta_x"] ?? map["deltaX"])
+        let deltaY = numericValue(map["delta_y"] ?? map["deltaY"])
+        let app = map["app_name_or_bundle_id"]?.stringValue
+            ?? map["appNameOrBundleId"]?.stringValue
+            ?? map["app"]?.stringValue
+        let url = map["url"]?.stringValue
+        let waitMs = (map["wait_ms"]?.int64Value ?? map["waitMs"]?.int64Value).map { UInt64(max(0, $0)) }
+        let reason = map["reason"]?.stringValue ?? ""
+
+        return DiveAction(
+            kind: kind,
+            markId: markId,
+            x: x,
+            y: y,
+            text: text,
+            keys: keys,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            appNameOrBundleId: app,
+            url: url,
+            waitMs: waitMs,
+            reason: reason
+        )
+    }
+
+    private func parseDiveActionKind(_ raw: String) -> DiveActionKind? {
+        if let direct = DiveActionKind(rawValue: raw) {
+            return direct
+        }
+        switch raw.lowercased() {
+        case "click_element", "clickelement": return .clickElement
+        case "click_point", "clickpoint": return .clickPoint
+        case "double_click", "doubleclick": return .doubleClick
+        case "right_click", "rightclick": return .rightClick
+        case "type_text", "typetext": return .typeText
+        case "hotkey": return .hotkey
+        case "scroll": return .scroll
+        case "focus_app", "focusapp": return .focusApp
+        case "open_url", "openurl": return .openUrl
+        case "wait": return .wait
+        default: return nil
+        }
+    }
+
+    private func numericValue(_ value: JSONValue?) -> Double? {
+        guard let value else { return nil }
+        switch value {
+        case .double(let d): return d
+        case .integer(let i): return Double(i)
+        default: return nil
         }
     }
 }

@@ -1795,6 +1795,340 @@ public struct ChannelTestResult: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Personal Bot 总控协调大脑与记忆模型
+
+/// Personal Bot 大脑推理提供方类型（双轨制、完全模型中立，绝不绑定 OpenAI）
+public enum BotBrainProviderKind: String, Codable, Hashable, Sendable, CaseIterable {
+    case localCli = "local_cli"
+    case anthropic
+    case gemini
+    case ollama
+    case customHttp = "custom_http"
+    case deterministic
+
+    /// 中文展示名称
+    public var displayName: String {
+        switch self {
+        case .localCli: return "本地 CLI 免 Key"
+        case .anthropic: return "Anthropic"
+        case .gemini: return "Google Gemini"
+        case .ollama: return "本地 Ollama"
+        case .customHttp: return "自定义 HTTP"
+        case .deterministic: return "离线确定性路由"
+        }
+    }
+}
+
+/// Personal Bot 大脑配置（仅保留环境变量名，绝不存储明文密钥）
+public struct BotBrainConfig: Codable, Hashable, Sendable {
+    public var provider: BotBrainProviderKind
+    public var cliAgent: AgentKind?
+    public var apiBaseUrl: String?
+    public var apiKeyEnv: String?
+    public var model: String?
+    public var maxToolSteps: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case cliAgent = "cli_agent"
+        case apiBaseUrl = "api_base_url"
+        case apiKeyEnv = "api_key_env"
+        case model
+        case maxToolSteps = "max_tool_steps"
+    }
+
+    public init(
+        provider: BotBrainProviderKind = .localCli,
+        cliAgent: AgentKind? = .claude,
+        apiBaseUrl: String? = nil,
+        apiKeyEnv: String? = nil,
+        model: String? = nil,
+        maxToolSteps: UInt32 = 6
+    ) {
+        self.provider = provider
+        self.cliAgent = cliAgent
+        self.apiBaseUrl = apiBaseUrl
+        self.apiKeyEnv = apiKeyEnv
+        self.model = model
+        self.maxToolSteps = maxToolSteps
+    }
+}
+
+/// Personal Bot 持久身份与分层记忆文档（`SOUL.md` + `MEMORY.md`）
+public struct BotMemoryDocs: Codable, Hashable, Sendable {
+    public let soulMd: String
+    public let memoryMd: String
+    public let botDir: String
+    public let updatedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case soulMd = "soul_md"
+        case memoryMd = "memory_md"
+        case botDir = "bot_dir"
+        case updatedAt = "updated_at"
+    }
+
+    public init(soulMd: String, memoryMd: String, botDir: String, updatedAt: Int64) {
+        self.soulMd = soulMd
+        self.memoryMd = memoryMd
+        self.botDir = botDir
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Personal Bot 对话消息角色
+public enum BotMessageRole: String, Codable, Hashable, Sendable {
+    case user
+    case assistant
+    case tool
+    case system
+}
+
+/// Personal Bot 单次工具调用执行明细记录
+public struct BotToolCallRecord: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let toolName: String
+    public let argumentsJson: String
+    public let outputSummary: String
+    public let success: Bool
+    public let durationMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case toolName = "tool_name"
+        case argumentsJson = "arguments_json"
+        case outputSummary = "output_summary"
+        case success
+        case durationMs = "duration_ms"
+    }
+
+    public init(
+        id: String,
+        toolName: String,
+        argumentsJson: String,
+        outputSummary: String,
+        success: Bool,
+        durationMs: UInt64
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.argumentsJson = argumentsJson
+        self.outputSummary = outputSummary
+        self.success = success
+        self.durationMs = durationMs
+    }
+}
+
+/// Personal Bot 单条持久对话消息
+public struct BotMessage: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let role: BotMessageRole
+    public let content: String
+    public let source: String
+    public let toolCalls: [BotToolCallRecord]
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case content
+        case source
+        case toolCalls = "tool_calls"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        role: BotMessageRole,
+        content: String,
+        source: String,
+        toolCalls: [BotToolCallRecord] = [],
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.source = source
+        self.toolCalls = toolCalls
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.role = try container.decode(BotMessageRole.self, forKey: .role)
+        self.content = try container.decode(String.self, forKey: .content)
+        self.source = try container.decode(String.self, forKey: .source)
+        self.toolCalls = try container.decodeIfPresent([BotToolCallRecord].self, forKey: .toolCalls) ?? []
+        self.createdAt = try container.decode(Int64.self, forKey: .createdAt)
+    }
+}
+
+/// `bot.chat` RPC 返回结果
+public struct BotChatResult: Codable, Hashable, Sendable {
+    public let userMessage: BotMessage
+    public let assistantMessage: BotMessage
+    public let toolCalls: [BotToolCallRecord]
+    public let providerUsed: String
+
+    enum CodingKeys: String, CodingKey {
+        case userMessage = "user_message"
+        case assistantMessage = "assistant_message"
+        case toolCalls = "tool_calls"
+        case providerUsed = "provider_used"
+    }
+
+    public init(
+        userMessage: BotMessage,
+        assistantMessage: BotMessage,
+        toolCalls: [BotToolCallRecord],
+        providerUsed: String
+    ) {
+        self.userMessage = userMessage
+        self.assistantMessage = assistantMessage
+        self.toolCalls = toolCalls
+        self.providerUsed = providerUsed
+    }
+}
+
+// MARK: - KeelDive 桌面执行臂跨端桥接模型
+
+/// macOS `KeelDive` 执行端连接与权限状态（`dive.status` / `dive.register_executor`）
+public struct DiveExecutorStatus: Codable, Hashable, Sendable {
+    public let connected: Bool
+    public let clientId: UInt64?
+    public let accessibilityGranted: Bool
+    public let screenRecordingGranted: Bool
+    public let dryRunDefault: Bool
+    public let isAborted: Bool
+    public let privacyBlacklistCount: Int
+    public let recentActionsCount: UInt64
+    public let updatedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case connected
+        case clientId = "client_id"
+        case accessibilityGranted = "accessibility_granted"
+        case screenRecordingGranted = "screen_recording_granted"
+        case dryRunDefault = "dry_run_default"
+        case isAborted = "is_aborted"
+        case privacyBlacklistCount = "privacy_blacklist_count"
+        case recentActionsCount = "recent_actions_count"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        connected: Bool,
+        clientId: UInt64? = nil,
+        accessibilityGranted: Bool,
+        screenRecordingGranted: Bool,
+        dryRunDefault: Bool,
+        isAborted: Bool,
+        privacyBlacklistCount: Int,
+        recentActionsCount: UInt64,
+        updatedAt: Int64
+    ) {
+        self.connected = connected
+        self.clientId = clientId
+        self.accessibilityGranted = accessibilityGranted
+        self.screenRecordingGranted = screenRecordingGranted
+        self.dryRunDefault = dryRunDefault
+        self.isAborted = isAborted
+        self.privacyBlacklistCount = privacyBlacklistCount
+        self.recentActionsCount = recentActionsCount
+        self.updatedAt = updatedAt
+    }
+}
+
+/// 通过 UDS 下发给 macOS `KeelDive` 执行端的指令类型
+public enum DiveCommandKind: String, Codable, Hashable, Sendable {
+    case observe
+    case execute
+    case abort
+}
+
+/// 通过 `event.dive_command` 推送给已注册 `Keel.app` 的指令信封
+public struct DiveCommandEnvelope: Codable, Hashable, Sendable {
+    public let requestId: String
+    public let command: DiveCommandKind
+    public let payload: JSONValue
+    public let timeoutMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case command
+        case payload
+        case timeoutMs = "timeout_ms"
+    }
+
+    public init(
+        requestId: String,
+        command: DiveCommandKind,
+        payload: JSONValue = .object([:]),
+        timeoutMs: UInt64
+    ) {
+        self.requestId = requestId
+        self.command = command
+        self.payload = payload
+        self.timeoutMs = timeoutMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestId = try container.decode(String.self, forKey: .requestId)
+        self.command = try container.decode(DiveCommandKind.self, forKey: .command)
+        self.payload = try container.decodeIfPresent(JSONValue.self, forKey: .payload) ?? .object([:])
+        self.timeoutMs = try container.decode(UInt64.self, forKey: .timeoutMs)
+    }
+}
+
+/// 持久化落库至 SQLite `dive_audit_logs` 的桌面动作审计记录
+public struct DiveAuditRecord: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let requestId: String
+    public let command: DiveCommandKind
+    public let summary: String
+    public let dryRun: Bool
+    public let executed: Bool
+    public let aborted: Bool
+    public let riskLevel: String
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case requestId = "request_id"
+        case command
+        case summary
+        case dryRun = "dry_run"
+        case executed
+        case aborted
+        case riskLevel = "risk_level"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        requestId: String,
+        command: DiveCommandKind,
+        summary: String,
+        dryRun: Bool,
+        executed: Bool,
+        aborted: Bool,
+        riskLevel: String,
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.requestId = requestId
+        self.command = command
+        self.summary = summary
+        self.dryRun = dryRun
+        self.executed = executed
+        self.aborted = aborted
+        self.riskLevel = riskLevel
+        self.createdAt = createdAt
+    }
+}
+
 // MARK: - JSON-RPC 2.0 基础信令与方法常量
 
 /// JSON-RPC 2.0 协议版本与常量
@@ -1889,6 +2223,14 @@ public enum RpcConstants {
         public static let channelList = "channel.list"
         public static let channelDelete = "channel.delete"
         public static let channelTest = "channel.test"
+
+        public static let diveRegisterExecutor = "dive.register_executor"
+        public static let diveStatus = "dive.status"
+        public static let diveObserve = "dive.observe"
+        public static let diveExecute = "dive.execute"
+        public static let diveAbort = "dive.abort"
+        public static let diveReportResult = "dive.report_result"
+        public static let diveAuditLog = "dive.audit_log"
     }
 
     /// Keel 服务端主动推送事件常量（与 Rust `rpc::events` 一一对应）
@@ -1907,6 +2249,8 @@ public enum RpcConstants {
         public static let botMessage = "event.bot_message"
         public static let patrolCompleted = "event.patrol_completed"
         public static let channelMessage = "event.channel_message"
+        public static let diveCommand = "event.dive_command"
+        public static let diveStatusUpdated = "event.dive_status_updated"
     }
 }
 

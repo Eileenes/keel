@@ -310,7 +310,38 @@ impl ClientRegistry {
             h.enqueue_control(frame.clone());
         }
     }
+
+    /// 向指定 `client_id` 的单个 UDS 客户端定向推送 JSON-RPC 单向事件通知（`event.*`）
+    pub fn send_event_to_client<P: Serialize>(
+        &self,
+        client_id: u64,
+        event_name: &str,
+        params: &P,
+    ) -> bool {
+        let Ok(params_val) = serde_json::to_value(params) else {
+            return false;
+        };
+        let notif = RpcNotification::new(event_name, Some(params_val));
+        let Ok(frame) = Frame::rpc_json(0, &notif) else {
+            return false;
+        };
+        if frame.payload.len() > MAX_FRAME_PAYLOAD_LEN {
+            return false;
+        }
+        let target = {
+            let map = self.clients.lock().expect("客户端注册表锁已中毒");
+            map.get(&client_id).cloned()
+        };
+        let Some(h) = target else {
+            return false;
+        };
+        h.enqueue_control(frame);
+        true
+    }
 }
+
+/// 客户端连接断开时的异步/同步清理回调类型
+pub type UdsDisconnectCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// 绑定 UDS 监听套接字并严格将权限设置为 `0o600`
 pub fn bind_uds_listener(socket_path: &Path) -> Result<UnixListener, std::io::Error> {
@@ -339,6 +370,28 @@ pub async fn serve_uds(
     registry: ClientRegistry,
     pty_manager: PtyManager,
     dispatcher: UdsRpcDispatcher,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_uds_with_disconnect(
+        listener,
+        socket_path,
+        registry,
+        pty_manager,
+        dispatcher,
+        None,
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// 运行 UDS 多路复用服务主循环（支持注册客户端断线回调以自动注销桌面执行端）
+pub async fn serve_uds_with_disconnect(
+    listener: UnixListener,
+    socket_path: PathBuf,
+    registry: ClientRegistry,
+    pty_manager: PtyManager,
+    dispatcher: UdsRpcDispatcher,
+    on_disconnect: Option<UdsDisconnectCallback>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -354,9 +407,10 @@ pub async fn serve_uds(
                         let reg = registry.clone();
                         let pty = pty_manager.clone();
                         let disp = Arc::clone(&dispatcher);
+                        let disconnect_cb = on_disconnect.clone();
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            handle_uds_connection(stream, reg, pty, disp, conn_shutdown).await;
+                            handle_uds_connection(stream, reg, pty, disp, disconnect_cb, conn_shutdown).await;
                         });
                     }
                     Err(e) => {
@@ -379,6 +433,7 @@ async fn handle_uds_connection(
     registry: ClientRegistry,
     pty_manager: PtyManager,
     dispatcher: UdsRpcDispatcher,
+    on_disconnect: Option<UdsDisconnectCallback>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (client_id, client_handle) = registry.register_client();
@@ -493,6 +548,9 @@ async fn handle_uds_connection(
     }
 
     registry.unregister_client(client_id);
+    if let Some(cb) = on_disconnect {
+        cb(client_id);
+    }
     writer_task.abort();
     let _ = writer_task.await;
 }

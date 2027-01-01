@@ -736,6 +736,103 @@ public final class UdsClient: @unchecked Sendable {
         )
     }
 
+    // MARK: - Personal Bot 与 KeelDive 跨端 UDS 代理
+
+    /// 向 Personal Bot 总控大脑发起单轮对话（可联动 Coding Workers 与 KeelDive 桌面执行臂）
+    public func botChat(message: String, source: String = "floating_bar") async throws -> BotChatResult {
+        try await callDecodable(
+            method: RpcConstants.Method.botChat,
+            params: .object([
+                "message": .string(message),
+                "source": .string(source),
+            ]),
+            as: BotChatResult.self,
+            timeoutSeconds: 60.0
+        )
+    }
+
+    /// 将当前 macOS Keel.app 客户端注册为 KeelDive 桌面执行端并上报权限/状态快照
+    @discardableResult
+    public func diveRegisterExecutor(
+        accessibilityGranted: Bool,
+        screenRecordingGranted: Bool,
+        dryRunDefault: Bool,
+        isAborted: Bool,
+        privacyBlacklistCount: Int,
+        recentActionsCount: UInt64 = 0
+    ) async throws -> DiveExecutorStatus {
+        try await callDecodable(
+            method: RpcConstants.Method.diveRegisterExecutor,
+            params: .object([
+                "accessibility_granted": .bool(accessibilityGranted),
+                "screen_recording_granted": .bool(screenRecordingGranted),
+                "dry_run_default": .bool(dryRunDefault),
+                "is_aborted": .bool(isAborted),
+                "privacy_blacklist_count": .integer(Int64(privacyBlacklistCount)),
+                "recent_actions_count": .integer(Int64(recentActionsCount)),
+            ]),
+            as: DiveExecutorStatus.self
+        )
+    }
+
+    /// 向 Daemon 回传 `event.dive_command` 的本地执行或观测结果
+    @discardableResult
+    public func diveReportResult(
+        requestId: String,
+        ok: Bool,
+        result: JSONValue? = nil,
+        error: String? = nil
+    ) async throws -> Bool {
+        var obj: [String: JSONValue] = [
+            "request_id": .string(requestId),
+            "ok": .bool(ok),
+        ]
+        if let result {
+            obj["result"] = result
+        }
+        if let error, !error.isEmpty {
+            obj["error"] = .string(error)
+        }
+        let val = try await call(
+            method: RpcConstants.Method.diveReportResult,
+            params: .object(obj)
+        )
+        return val.objectValue?["accepted"]?.boolValue ?? false
+    }
+
+    /// 查询当前在线的 KeelDive 执行端状态（`dive.status`）
+    public func diveStatus() async throws -> DiveExecutorStatus {
+        try await callDecodable(
+            method: RpcConstants.Method.diveStatus,
+            as: DiveExecutorStatus.self
+        )
+    }
+
+    /// 通过 UDS 代理触发远程/本地 KeelDive 紧急刹停（`dive.abort`）
+    @discardableResult
+    public func diveAbort(reason: String? = nil) async throws -> JSONValue {
+        var obj: [String: JSONValue] = [:]
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            obj["reason"] = .string(reason)
+        }
+        return try await call(
+            method: RpcConstants.Method.diveAbort,
+            params: obj.isEmpty ? nil : .object(obj)
+        )
+    }
+
+    /// 查询持久化的 KeelDive 桌面动作审计日志（`dive.audit_log`）
+    public func diveAuditLog(limit: Int = 20) async throws -> [DiveAuditRecord] {
+        let val = try await call(
+            method: RpcConstants.Method.diveAuditLog,
+            params: .object(["limit": .integer(Int64(max(1, limit)))])
+        )
+        if let records = val.objectValue?["records"] {
+            return try records.decode([DiveAuditRecord].self)
+        }
+        return try val.decode([DiveAuditRecord].self)
+    }
+
     // MARK: - 内部 Socket I/O（仅在 ioQueue 上调用）
 
     private func openSocketAndStartSources() throws {

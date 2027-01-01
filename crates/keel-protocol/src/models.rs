@@ -1192,6 +1192,80 @@ pub struct ChannelTestResult {
     pub message: String,
 }
 
+// ==================== KeelDive 桌面执行臂跨端桥接模型 ====================
+
+/// macOS `KeelDive` 执行端连接与权限状态（`dive.status` / `dive.register_executor`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiveExecutorStatus {
+    /// macOS `Keel.app` 执行端当前是否通过 UDS 在线注册
+    pub connected: bool,
+    /// 当前已注册执行端在 UDS Server 内的连接 ID
+    pub client_id: Option<u64>,
+    /// macOS 辅助功能（Accessibility）权限是否已授予
+    pub accessibility_granted: bool,
+    /// macOS 屏幕录制（Screen Recording）权限是否已授予
+    pub screen_recording_granted: bool,
+    /// 默认是否以 Dry-Run 安全预览模式执行动作
+    pub dry_run_default: bool,
+    /// 物理夺权护栏或用户急停当前是否处于激活状态
+    pub is_aborted: bool,
+    /// 已生效的隐私保护应用黑名单条数
+    pub privacy_blacklist_count: usize,
+    /// 累计已执行的真实桌面动作次数
+    pub recent_actions_count: u64,
+    /// 状态最近更新时间戳（Unix 毫秒）
+    pub updated_at: i64,
+}
+
+/// 通过 UDS 下发给 macOS `KeelDive` 执行端的指令类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiveCommandKind {
+    /// 抓取当前前台应用无障碍树与 Set-of-Mark（可选变化门控截图）
+    Observe,
+    /// 执行或 Dry-Run 预览单步桌面 GUI 动作
+    Execute,
+    /// 立即触发物理夺权护栏急停
+    Abort,
+}
+
+/// 通过 `event.dive_command` 推送给已注册 `Keel.app` 的指令信封
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiveCommandEnvelope {
+    /// 本次跨端代理请求唯一关联 ID（回传 `dive.report_result` 时原样携带）
+    pub request_id: String,
+    /// 指令类型（`observe` / `execute` / `abort`）
+    pub command: DiveCommandKind,
+    /// 结构化指令载荷 JSON
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    /// 指令超时毫秒数
+    pub timeout_ms: u64,
+}
+
+/// 持久化落库至 SQLite `dive_audit_logs` 的桌面动作审计记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiveAuditRecord {
+    /// 审计记录唯一标识
+    pub id: String,
+    /// 对应的跨端指令请求 ID
+    pub request_id: String,
+    /// 指令类型
+    pub command: DiveCommandKind,
+    /// 操作摘要说明（不含敏感隐私窗口内容）
+    pub summary: String,
+    /// 是否为 Dry-Run 安全预览模式
+    pub dry_run: bool,
+    /// 是否真实执行了桌面动作
+    pub executed: bool,
+    /// 是否因物理夺权/急停中止
+    pub aborted: bool,
+    /// 风险评估等级（`low` / `medium` / `high`）
+    pub risk_level: String,
+    /// 审计记录创建时间戳（Unix 毫秒）
+    pub created_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1888,5 +1962,70 @@ resume_arg = "--restore"
         let test_back: ChannelTestResult =
             serde_json::from_str(&test_json).expect("反序列化 ChannelTestResult 失败");
         assert_eq!(test_back, test_res);
+    }
+
+    #[test]
+    fn test_dive_bridge_models_roundtrip() {
+        for (kind, expected_json) in [
+            (DiveCommandKind::Observe, "\"observe\""),
+            (DiveCommandKind::Execute, "\"execute\""),
+            (DiveCommandKind::Abort, "\"abort\""),
+        ] {
+            let encoded = serde_json::to_string(&kind).expect("序列化 DiveCommandKind 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: DiveCommandKind =
+                serde_json::from_str(&encoded).expect("反序列化 DiveCommandKind 失败");
+            assert_eq!(decoded, kind);
+        }
+
+        let status = DiveExecutorStatus {
+            connected: true,
+            client_id: Some(7),
+            accessibility_granted: true,
+            screen_recording_granted: false,
+            dry_run_default: true,
+            is_aborted: false,
+            privacy_blacklist_count: 8,
+            recent_actions_count: 3,
+            updated_at: 1_767_225_900_000,
+        };
+        let status_json =
+            serde_json::to_string(&status).expect("序列化 DiveExecutorStatus 失败");
+        let status_back: DiveExecutorStatus =
+            serde_json::from_str(&status_json).expect("反序列化 DiveExecutorStatus 失败");
+        assert_eq!(status_back, status);
+
+        let envelope = DiveCommandEnvelope {
+            request_id: "dive-req-1".to_string(),
+            command: DiveCommandKind::Execute,
+            payload: serde_json::json!({
+                "action": { "kind": "click_element", "mark_id": 1, "reason": "预览保存" },
+                "dry_run": true
+            }),
+            timeout_ms: 15_000,
+        };
+        let env_json =
+            serde_json::to_string(&envelope).expect("序列化 DiveCommandEnvelope 失败");
+        assert!(env_json.contains("\"command\":\"execute\""));
+        let env_back: DiveCommandEnvelope =
+            serde_json::from_str(&env_json).expect("反序列化 DiveCommandEnvelope 失败");
+        assert_eq!(env_back, envelope);
+
+        let audit = DiveAuditRecord {
+            id: "dive-audit-1".to_string(),
+            request_id: "dive-req-1".to_string(),
+            command: DiveCommandKind::Execute,
+            summary: "Dry-Run 预览点击 #1 @(420, 180)".to_string(),
+            dry_run: true,
+            executed: false,
+            aborted: false,
+            risk_level: "low".to_string(),
+            created_at: 1_767_225_901_000,
+        };
+        let audit_json =
+            serde_json::to_string(&audit).expect("序列化 DiveAuditRecord 失败");
+        let audit_back: DiveAuditRecord =
+            serde_json::from_str(&audit_json).expect("反序列化 DiveAuditRecord 失败");
+        assert_eq!(audit_back, audit);
     }
 }

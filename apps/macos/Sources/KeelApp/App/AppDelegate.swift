@@ -9,12 +9,16 @@ import KeelCore
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let udsClient = UdsClient()
     private let sshTunnelManager = SshTunnelManager()
+    private let globalHotKeyManager = GlobalHotKeyManager()
     private var mainWindow: NSWindow?
     private var splitViewController: MainSplitViewController?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
         createAndShowMainWindow()
+        globalHotKeyManager.register { [weak self] in
+            self?.menuToggleFloatingBar()
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -33,6 +37,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         // 注意：此处仅断开客户端自身的 UDS 连接与 SSH 隧道，绝不杀死本机后台 keel-daemon！
+        globalHotKeyManager.unregister()
+        splitViewController?.stopDiveMonitoring()
         sshTunnelManager.stopTunnel()
         Task {
             await udsClient.disconnect(disableAutoReconnect: true)
@@ -122,6 +128,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         termMenu.addItem(suspendAllItem)
         termMenuItem.submenu = termMenu
 
+        // Personal Agent 与 KeelDive 菜单
+        let agentMenuItem = NSMenuItem()
+        mainMenu.addItem(agentMenuItem)
+        let agentMenu = NSMenu(title: "助手")
+        let floatingBarItem = NSMenuItem(
+            title: "唤起 Personal Agent 浮动栏",
+            action: #selector(menuToggleFloatingBar),
+            keyEquivalent: "L"
+        )
+        floatingBarItem.keyEquivalentModifierMask = [.command, .shift]
+        agentMenu.addItem(floatingBarItem)
+        agentMenu.addItem(.separator())
+        agentMenu.addItem(
+            NSMenuItem(
+                title: "紧急中止桌面接管 (KeelDive)",
+                action: #selector(menuAbortDive),
+                keyEquivalent: ""
+            )
+        )
+        agentMenuItem.submenu = agentMenu
+
         // 远程主机菜单
         let remoteMenuItem = NSMenuItem()
         mainMenu.addItem(remoteMenuItem)
@@ -194,5 +221,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenRemoteHost() {
         splitViewController?.openRemoteHostSheet()
+    }
+
+    @objc private func menuToggleFloatingBar() {
+        if splitViewController == nil {
+            createAndShowMainWindow()
+        }
+        splitViewController?.toggleGlobalFloatingBar()
+    }
+
+    @objc private func menuAbortDive() {
+        splitViewController?.abortDiveTakeover()
     }
 }

@@ -117,6 +117,15 @@ pub mod methods {
     pub const CHANNEL_LIST: &str = "channel.list";
     pub const CHANNEL_DELETE: &str = "channel.delete";
     pub const CHANNEL_TEST: &str = "channel.test";
+
+    // KeelDive 桌面执行臂双向 UDS 代理
+    pub const DIVE_REGISTER_EXECUTOR: &str = "dive.register_executor";
+    pub const DIVE_STATUS: &str = "dive.status";
+    pub const DIVE_OBSERVE: &str = "dive.observe";
+    pub const DIVE_EXECUTE: &str = "dive.execute";
+    pub const DIVE_ABORT: &str = "dive.abort";
+    pub const DIVE_REPORT_RESULT: &str = "dive.report_result";
+    pub const DIVE_AUDIT_LOG: &str = "dive.audit_log";
 }
 
 /// Keel 服务端主动向客户端推送的事件通知常量
@@ -149,6 +158,10 @@ pub mod events {
     pub const PATROL_COMPLETED: &str = "event.patrol_completed";
     /// 零端口远程通道入站与回复交互推送
     pub const CHANNEL_MESSAGE: &str = "event.channel_message";
+    /// 守护进程向已注册 macOS KeelDive 执行端派发桌面指令推送
+    pub const DIVE_COMMAND: &str = "event.dive_command";
+    /// macOS KeelDive 执行端在线状态或权限变更广播推送
+    pub const DIVE_STATUS_UPDATED: &str = "event.dive_status_updated";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -387,8 +400,15 @@ mod tests {
             methods::CHANNEL_LIST,
             methods::CHANNEL_DELETE,
             methods::CHANNEL_TEST,
+            methods::DIVE_REGISTER_EXECUTOR,
+            methods::DIVE_STATUS,
+            methods::DIVE_OBSERVE,
+            methods::DIVE_EXECUTE,
+            methods::DIVE_ABORT,
+            methods::DIVE_REPORT_RESULT,
+            methods::DIVE_AUDIT_LOG,
         ];
-        assert_eq!(all_methods.len(), 66);
+        assert_eq!(all_methods.len(), 73);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -408,8 +428,10 @@ mod tests {
             events::BOT_MESSAGE,
             events::PATROL_COMPLETED,
             events::CHANNEL_MESSAGE,
+            events::DIVE_COMMAND,
+            events::DIVE_STATUS_UPDATED,
         ];
-        assert_eq!(all_events.len(), 14);
+        assert_eq!(all_events.len(), 16);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

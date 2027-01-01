@@ -64,6 +64,11 @@ let package = Package(
             path: "Sources/KeelApp",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("Speech"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("Carbon"),
             ]
         ),
         .testTarget(

@@ -132,7 +132,7 @@ fn default_empty_json_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-/// 返回 Personal Bot 暴露的完整 10 个控制面工具清单
+/// 返回 Personal Bot 暴露的完整 12 个控制面与桌面执行臂工具清单
 pub fn tool_definitions() -> Vec<BotToolDefinition> {
     vec![
         BotToolDefinition {
@@ -184,6 +184,16 @@ pub fn tool_definitions() -> Vec<BotToolDefinition> {
             name: "create_race",
             description: "针对同一任务发起多 Agent 并行赛马比稿（自动分配隔离 Worktree 与验收门禁）",
             parameters_hint: r#"{"repo_id": "可选(单仓库自动识别)", "prompt_text": "任务提示词", "agents": ["claude", "codex"], "verify_cmd": "可选验收命令"}"#,
+        },
+        BotToolDefinition {
+            name: "dive_observe",
+            description: "通过 KeelDive 抓取当前 macOS 前台应用、窗口标题与 Set-of-Mark 无障碍 UI 树摘要（可选变化门控抓屏）",
+            parameters_hint: r#"{"include_screenshot": false, "annotate_set_of_mark": true, "max_elements": 60}"#,
+        },
+        BotToolDefinition {
+            name: "dive_action",
+            description: "通过 KeelDive 在 macOS 桌面执行 GUI 动作（默认 dry_run: true 安全预览，高危动作受 KeelDive 审批门禁保护）",
+            parameters_hint: r#"{"kind": "click_element|click_point|type_text|hotkey|focus_app|open_url", "mark_id": 1, "x": 100, "y": 200, "text": "可选文本", "keys": ["cmd","c"], "app_name_or_bundle_id": "可选应用", "url": "可选https地址", "dry_run": true, "reason": "操作理由"}"#,
         },
     ]
 }
@@ -1002,7 +1012,53 @@ pub fn plan_deterministic_actions(user_message: &str) -> Vec<BotPlannedToolCall>
         });
     }
 
-    // 11. 若未命中任何特定工具且非纯问候帮助，默认巡检工作台状态
+    // 11. KeelDive 桌面环境观测意图（看下当前屏幕 / 抓屏 / 观察界面 / UI 树）
+    let wants_dive_observe = contains_any(
+        &lower,
+        &[
+            "看下当前屏幕",
+            "看看屏幕",
+            "当前屏幕",
+            "看屏幕",
+            "抓屏",
+            "截屏",
+            "截图",
+            "观察界面",
+            "观察屏幕",
+            "屏幕状态",
+            "当前界面",
+            "前台应用",
+            "ui 树",
+            "ui树",
+            "无障碍",
+            "dive_observe",
+            "observe screen",
+            "screenshot",
+        ],
+    );
+    if wants_dive_observe && !seen_tools.contains("dive_observe") {
+        seen_tools.insert("dive_observe".to_string());
+        let include_screenshot = contains_any(&lower, &["抓屏", "截屏", "截图", "screenshot"]);
+        planned.push(BotPlannedToolCall {
+            tool_name: "dive_observe".to_string(),
+            arguments: json!({
+                "include_screenshot": include_screenshot,
+                "annotate_set_of_mark": true,
+                "max_elements": 60,
+            }),
+        });
+    }
+
+    // 12. KeelDive 桌面动作预览或执行意图（预览点击 / 打开网页 / 聚焦应用 / 快捷键 / 桌面输入）
+    if let Some(dive_action_args) = detect_dive_action_intent(trimmed, &lower) {
+        seen_tools.insert("dive_action".to_string());
+        planned.push(BotPlannedToolCall {
+            tool_name: "dive_action".to_string(),
+            arguments: dive_action_args,
+        });
+    }
+
+    // 13. 若未命中任何特定工具且非纯问候帮助，默认巡检工作台状态
     if planned.is_empty()
         && !contains_any(
             &lower,
@@ -1155,6 +1211,210 @@ fn extract_quoted_or_tail(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn detect_dive_action_intent(text: &str, lower: &str) -> Option<Value> {
+    let explicit_execute = contains_any(
+        lower,
+        &["真实执行", "立即执行", "直接执行", "dry_run=false", "dry_run: false", "--execute"],
+    );
+    let dry_run = !explicit_execute;
+
+    // 1. 打开网页 URL
+    if let Some(url) = extract_http_url_in_text(text) {
+        if contains_any(lower, &["打开", "访问", "浏览", "open_url", "open url", "网页", "链接"])
+        {
+            return Some(json!({
+                "kind": "open_url",
+                "url": url,
+                "dry_run": dry_run,
+                "reason": "Personal Bot 路由打开网页链接",
+            }));
+        }
+    } else if contains_any(lower, &["打开网页", "打开链接", "open_url", "open url"]) {
+        return Some(json!({
+            "kind": "open_url",
+            "url": "https://example.com",
+            "dry_run": true,
+            "reason": "Personal Bot 路由打开网页预览",
+        }));
+    }
+
+    // 2. 聚焦/切换应用
+    if contains_any(
+        lower,
+        &["聚焦应用", "切换应用", "切换到应用", "激活应用", "打开应用", "focus_app", "focus app"],
+    ) {
+        let app = extract_focus_app_target(text).unwrap_or_else(|| "Finder".to_string());
+        return Some(json!({
+            "kind": "focus_app",
+            "app_name_or_bundle_id": app,
+            "dry_run": dry_run,
+            "reason": "Personal Bot 路由聚焦桌面应用",
+        }));
+    }
+
+    // 3. 预览点击 / 点击元素 / 点击坐标
+    let is_click_intent = contains_any(lower, &["预览点击", "模拟点击", "click_element", "click_point"])
+        || (contains_any(lower, &["点击", "click"])
+            && contains_any(lower, &["#", "mark", "按钮", "元素", "坐标", "预览", "桌面"]));
+    if is_click_intent {
+        if let Some(mark_id) = extract_mark_id_in_text(text) {
+            return Some(json!({
+                "kind": "click_element",
+                "mark_id": mark_id,
+                "dry_run": dry_run,
+                "reason": format!("Personal Bot 路由点击元素 #{mark_id}"),
+            }));
+        }
+        if let Some((x, y)) = extract_point_coords_in_text(text) {
+            return Some(json!({
+                "kind": "click_point",
+                "x": x,
+                "y": y,
+                "dry_run": dry_run,
+                "reason": format!("Personal Bot 路由点击坐标 ({x}, {y})"),
+            }));
+        }
+        return Some(json!({
+            "kind": "click_element",
+            "mark_id": 1,
+            "dry_run": dry_run,
+            "reason": "Personal Bot 路由预览点击首个元素 #1",
+        }));
+    }
+
+    // 4. 桌面文本输入
+    if contains_any(lower, &["桌面输入", "type_text", "输入文本"]) {
+        let content = extract_quoted_or_tail(text).unwrap_or_else(|| text.to_string());
+        return Some(json!({
+            "kind": "type_text",
+            "text": content,
+            "dry_run": dry_run,
+            "reason": "Personal Bot 路由桌面输入文本",
+        }));
+    }
+
+    // 5. 快捷键
+    if contains_any(lower, &["快捷键", "hotkey"]) {
+        let keys = extract_quoted_or_tail(text)
+            .map(|s| {
+                s.split(['+', ' ', ','])
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["cmd".to_string(), "k".to_string()]);
+        return Some(json!({
+            "kind": "hotkey",
+            "keys": keys,
+            "dry_run": dry_run,
+            "reason": "Personal Bot 路由触发桌面快捷键",
+        }));
+    }
+
+    None
+}
+
+fn extract_http_url_in_text(text: &str) -> Option<String> {
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '，' | ',' | '。' | '；' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+        });
+        if tok.starts_with("https://") || tok.starts_with("http://") {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn extract_focus_app_target(text: &str) -> Option<String> {
+    if let Some(quoted) = extract_quoted_or_tail(text) {
+        return Some(quoted);
+    }
+    for kw in [
+        "聚焦应用",
+        "切换应用",
+        "切换到应用",
+        "激活应用",
+        "打开应用",
+        "focus_app",
+        "focus app",
+    ] {
+        if let Some(pos) = text.to_ascii_lowercase().find(kw) {
+            let tail = text[pos + kw.len()..].trim_start_matches([':', '：', ' ']);
+            if let Some(tok) = tail
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '，' | ',' | '。' | '；' | ';')
+                })
+                .find(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_mark_id_in_text(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' {
+            let digits: String = text[idx + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("mark") {
+        let rest = lower[pos + 4..].trim_start_matches(['_', '-', ':', ' ']);
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn extract_point_coords_in_text(text: &str) -> Option<(f64, f64)> {
+    let mut nums: Vec<f64> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<f64>() {
+                nums.push(v);
+                if nums.len() == 2 {
+                    return Some((nums[0], nums[1]));
+                }
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if let Ok(v) = cur.parse::<f64>() {
+            nums.push(v);
+        }
+    }
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1]))
+    } else {
+        None
+    }
 }
 
 // ==================== PersonalBotEngine 核心编排器 ====================
@@ -2060,6 +2320,98 @@ async fn dispatch_tool(
             );
             Ok((summary, json!({ "race": race })))
         }
+        "dive_observe" => {
+            let include_screenshot = arguments
+                .get("include_screenshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let annotate_set_of_mark = arguments
+                .get("annotate_set_of_mark")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_elements = arguments
+                .get("max_elements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60);
+
+            let res = core
+                .dive_observe(include_screenshot, annotate_set_of_mark, max_elements, 20_000)
+                .await?;
+            let app = res["active_app_name"]
+                .as_str()
+                .or_else(|| res["activeAppName"].as_str())
+                .unwrap_or("Unknown");
+            let win = res["window_title"]
+                .as_str()
+                .or_else(|| res["windowTitle"].as_str())
+                .unwrap_or("");
+            let elem_count = res["elements_count"]
+                .as_u64()
+                .or_else(|| res["elements"].as_array().map(|a| a.len() as u64))
+                .unwrap_or(0);
+            let summary = if win.is_empty() {
+                format!("已抓取前台应用 {app}（{elem_count} 个 Set-of-Mark UI 元素）")
+            } else {
+                format!("已抓取 {app}「{win}」（{elem_count} 个 Set-of-Mark UI 元素）")
+            };
+            Ok((summary, res))
+        }
+        "dive_action" => {
+            let dry_run = arguments
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let allow_high_risk = arguments
+                .get("allow_high_risk")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let action = if let Some(inner) = arguments.get("action").filter(|v| v.is_object()) {
+                inner.clone()
+            } else {
+                let kind = arg_str(arguments, &["kind"])
+                    .ok_or_else(|| "dive_action 缺少必填参数 kind".to_string())?;
+                json!({
+                    "kind": kind,
+                    "mark_id": arguments.get("mark_id").and_then(|v| v.as_u64()),
+                    "x": arguments.get("x").and_then(|v| v.as_f64()),
+                    "y": arguments.get("y").and_then(|v| v.as_f64()),
+                    "text": arg_str(arguments, &["text"]),
+                    "keys": arguments.get("keys").cloned(),
+                    "delta_x": arguments.get("delta_x").and_then(|v| v.as_f64()),
+                    "delta_y": arguments.get("delta_y").and_then(|v| v.as_f64()),
+                    "app_name_or_bundle_id": arg_str(arguments, &["app_name_or_bundle_id", "app"]),
+                    "url": arg_str(arguments, &["url"]),
+                    "wait_ms": arguments.get("wait_ms").and_then(|v| v.as_u64()),
+                    "reason": arg_str(arguments, &["reason"]).unwrap_or_else(|| "Personal Bot 桌面动作调度".to_string()),
+                })
+            };
+
+            let res = core
+                .dive_execute(action, dry_run, allow_high_risk, 25_000)
+                .await?;
+            let res_dry_run = res["dry_run"]
+                .as_bool()
+                .or_else(|| res["dryRun"].as_bool())
+                .unwrap_or(dry_run);
+            let executed = res["executed"].as_bool().unwrap_or(false);
+            let aborted = res["aborted"].as_bool().unwrap_or(false);
+            let msg = res["message"]
+                .as_str()
+                .or_else(|| res["summary"].as_str())
+                .unwrap_or("操作已处理");
+            let prefix = if aborted {
+                "已急停中止"
+            } else if res_dry_run {
+                "Dry-Run 安全预览"
+            } else if executed {
+                "已执行桌面动作"
+            } else {
+                "动作被安全策略拦截"
+            };
+            let summary = format!("{prefix}: {msg}");
+            Ok((summary, res))
+        }
         other => Err(format!("未注册的 Personal Bot 工具: {other}")),
     }
 }
@@ -2180,6 +2532,28 @@ fn format_tool_detail(tool_name: &str, raw: &Value) -> String {
                 }
             }
             return conflict_lines.join("\n");
+        }
+    } else if tool_name == "dive_observe" {
+        if let Some(summary) = raw.get("summary").and_then(|v| v.as_str()).map(str::trim) {
+            if !summary.is_empty() {
+                let preview: Vec<String> = summary
+                    .lines()
+                    .take(8)
+                    .map(|l| format!("  {l}"))
+                    .collect();
+                return preview.join("\n");
+            }
+        }
+    } else if tool_name == "dive_action" {
+        if let Some(msg) = raw
+            .get("summary")
+            .or_else(|| raw.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        {
+            if !msg.is_empty() {
+                return format!("  - KeelDive 回执：{msg}");
+            }
         }
     }
     String::new()
@@ -2375,12 +2749,16 @@ mod tests {
             bot_dir: "/tmp/bot".to_string(),
             updated_at: 1000,
         };
-        let prompt = build_bot_system_prompt(&docs, &tool_definitions());
+        let tools = tool_definitions();
+        assert_eq!(tools.len(), 12);
+        let prompt = build_bot_system_prompt(&docs, &tools);
         assert!(prompt.contains("SOUL.md"));
         assert!(prompt.contains("MEMORY.md"));
         assert!(prompt.contains("memory_and_cost_report"));
         assert!(prompt.contains("save_memory"));
         assert!(prompt.contains("create_race"));
+        assert!(prompt.contains("dive_observe"));
+        assert!(prompt.contains("dive_action"));
     }
 
     #[test]
@@ -2429,6 +2807,38 @@ mod tests {
             .unwrap();
         assert_eq!(wt.arguments["name"], json!("feat-bot"));
         assert_eq!(wt.arguments["agent_kind"], json!("claude"));
+
+        // 5. 桌面 + 控制面双臂联动意图
+        let hybrid_actions =
+            plan_deterministic_actions("帮我看下当前屏幕状态并汇总当前内存和费用");
+        let hybrid_names: Vec<&str> = hybrid_actions.iter().map(|a| a.tool_name.as_str()).collect();
+        assert!(
+            hybrid_names.contains(&"dive_observe"),
+            "应调度 dive_observe: {hybrid_names:?}"
+        );
+        assert!(
+            hybrid_names.contains(&"memory_and_cost_report"),
+            "应调度 memory_and_cost_report: {hybrid_names:?}"
+        );
+
+        // 6. 桌面动作预览意图（默认 dry_run: true）
+        let click_actions = plan_deterministic_actions("帮我预览点击按钮 #3");
+        let click = click_actions
+            .iter()
+            .find(|a| a.tool_name == "dive_action")
+            .unwrap();
+        assert_eq!(click.arguments["kind"], json!("click_element"));
+        assert_eq!(click.arguments["mark_id"], json!(3));
+        assert_eq!(click.arguments["dry_run"], json!(true));
+
+        let url_actions = plan_deterministic_actions("帮我打开网页 https://keel.dev");
+        let open_url = url_actions
+            .iter()
+            .find(|a| a.tool_name == "dive_action")
+            .unwrap();
+        assert_eq!(open_url.arguments["kind"], json!("open_url"));
+        assert_eq!(open_url.arguments["url"], json!("https://keel.dev"));
+        assert_eq!(open_url.arguments["dry_run"], json!(true));
     }
 
     #[tokio::test]

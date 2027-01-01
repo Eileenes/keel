@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use keel_protocol::{
     AgentKind, AgentState, AnnotationStatus, BotMessage, BotMessageRole, BotPatrolJob,
     BotToolCallRecord, ChannelKind, CheckpointTrigger, CostSource, CostSummary, DiffSide,
-    QueuedPromptItem, QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, RemoteChannelConfig,
-    Repo, ReviewAnnotation, Session, SessionCostUsage, TransportMode, VerifyStatus, Worktree,
-    WorktreeCheckpoint, WorktreeStatus,
+    DiveAuditRecord, DiveCommandKind, QueuedPromptItem, QueuedPromptStatus, RaceEntry, RaceGroup,
+    RaceStatus, RemoteChannelConfig, Repo, ReviewAnnotation, Session, SessionCostUsage,
+    TransportMode, VerifyStatus, Worktree, WorktreeCheckpoint, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -237,6 +237,18 @@ impl ReviewStore {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS dive_audit_logs (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                command TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                dry_run INTEGER NOT NULL DEFAULT 0,
+                executed INTEGER NOT NULL DEFAULT 0,
+                aborted INTEGER NOT NULL DEFAULT 0,
+                risk_level TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_session_costs_worktree ON session_costs(worktree_id);
@@ -247,6 +259,7 @@ impl ReviewStore {
             CREATE INDEX IF NOT EXISTS idx_bot_messages_created ON bot_messages(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_bot_patrols_created ON bot_patrols(created_at ASC);
             CREATE INDEX IF NOT EXISTS idx_remote_channels_created ON remote_channels(created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_dive_audit_logs_created ON dive_audit_logs(created_at DESC);
             "#,
         )?;
 
@@ -1677,6 +1690,52 @@ impl ReviewStore {
         )?;
         Ok(affected > 0)
     }
+
+    // ==================== KeelDive 桌面执行审计日志 CRUD ====================
+
+    /// 写入一条 KeelDive 跨端操作审计日志
+    pub fn insert_dive_audit(&self, record: &DiveAuditRecord) -> Result<(), StoreError> {
+        let cmd_str = enum_to_db(&record.command)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO dive_audit_logs (
+                id, request_id, command, summary, dry_run, executed, aborted, risk_level, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                record.id,
+                record.request_id,
+                cmd_str,
+                record.summary,
+                i64::from(record.dry_run),
+                i64::from(record.executed),
+                i64::from(record.aborted),
+                record.risk_level,
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按时间倒序列出最近 `limit` 条 KeelDive 桌面操作审计日志
+    pub fn list_dive_audits(&self, limit: usize) -> Result<Vec<DiveAuditRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped_limit = limit.min(1000) as i64;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT id, request_id, command, summary, dry_run, executed, aborted, risk_level, created_at
+             FROM dive_audit_logs
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![capped_limit], extract_dive_audit_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_dive_audit(item?)?);
+        }
+        Ok(out)
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -2235,6 +2294,46 @@ fn row_to_channel(t: ChannelTuple) -> Result<RemoteChannelConfig, StoreError> {
     })
 }
 
+type DiveAuditTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    String,
+    i64,
+);
+
+fn extract_dive_audit_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiveAuditTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn row_to_dive_audit(t: DiveAuditTuple) -> Result<DiveAuditRecord, StoreError> {
+    Ok(DiveAuditRecord {
+        id: t.0,
+        request_id: t.1,
+        command: db_to_enum::<DiveCommandKind>(&t.2)?,
+        summary: t.3,
+        dry_run: t.4 != 0,
+        executed: t.5 != 0,
+        aborted: t.6 != 0,
+        risk_level: t.7,
+        created_at: t.8,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2575,5 +2674,56 @@ mod tests {
         assert!(store.delete_channel("chan-fs").unwrap());
         assert!(!store.delete_channel("chan-fs").unwrap());
         assert_eq!(store.list_channels().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_dive_audit_logs_crud() {
+        let store = ReviewStore::open_in_memory().expect("初始化内存库失败");
+        assert!(store.list_dive_audits(10).unwrap().is_empty());
+
+        let r1 = DiveAuditRecord {
+            id: "audit-1".to_string(),
+            request_id: "req-1".to_string(),
+            command: DiveCommandKind::Observe,
+            summary: "观测 Xcode 前台窗口".to_string(),
+            dry_run: false,
+            executed: true,
+            aborted: false,
+            risk_level: "low".to_string(),
+            created_at: 1000,
+        };
+        let r2 = DiveAuditRecord {
+            id: "audit-2".to_string(),
+            request_id: "req-2".to_string(),
+            command: DiveCommandKind::Execute,
+            summary: "Dry-Run 预览点击 #1".to_string(),
+            dry_run: true,
+            executed: false,
+            aborted: false,
+            risk_level: "low".to_string(),
+            created_at: 2000,
+        };
+        let r3 = DiveAuditRecord {
+            id: "audit-3".to_string(),
+            request_id: "req-3".to_string(),
+            command: DiveCommandKind::Abort,
+            summary: "用户触发急停".to_string(),
+            dry_run: false,
+            executed: false,
+            aborted: true,
+            risk_level: "low".to_string(),
+            created_at: 2000,
+        };
+
+        store.insert_dive_audit(&r1).unwrap();
+        store.insert_dive_audit(&r2).unwrap();
+        store.insert_dive_audit(&r3).unwrap();
+
+        let all = store.list_dive_audits(10).unwrap();
+        assert_eq!(all, vec![r3.clone(), r2.clone(), r1]);
+
+        let top2 = store.list_dive_audits(2).unwrap();
+        assert_eq!(top2, vec![r3, r2]);
+        assert!(store.list_dive_audits(0).unwrap().is_empty());
     }
 }
