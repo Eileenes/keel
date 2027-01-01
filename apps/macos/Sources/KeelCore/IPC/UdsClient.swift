@@ -344,6 +344,19 @@ public final class UdsClient: @unchecked Sendable {
         try await callDecodable(method: RpcConstants.Method.daemonInfo, as: DaemonInfo.self)
     }
 
+    /// 探测本机已安装及 `.keel.toml` 自定义配置的可用 Agent 列表
+    public func availableAgents(repoId: String? = nil) async throws -> [AvailableAgentInfo] {
+        var params: JSONValue? = nil
+        if let repoId, !repoId.isEmpty {
+            params = .object(["repo_id": .string(repoId)])
+        }
+        let value = try await call(method: RpcConstants.Method.daemonAvailableAgents, params: params)
+        if let agents = value.objectValue?["agents"] {
+            return try agents.decode([AvailableAgentInfo].self)
+        }
+        return try value.decode([AvailableAgentInfo].self)
+    }
+
     public func listRepos() async throws -> [Repo] {
         let value = try await call(method: RpcConstants.Method.repoList)
         if let reposValue = value.objectValue?["repos"] {
@@ -499,7 +512,13 @@ public final class UdsClient: @unchecked Sendable {
         )
     }
 
-    public func spawnSession(worktreeId: String, agentKind: AgentKind, prompt: String? = nil) async throws -> Session {
+    public func spawnSession(
+        worktreeId: String,
+        agentKind: AgentKind,
+        prompt: String? = nil,
+        presetId: String? = nil,
+        command: [String]? = nil
+    ) async throws -> Session {
         var obj: [String: JSONValue] = [
             "worktree_id": .string(worktreeId),
             "agent_kind": .string(agentKind.rawValue),
@@ -507,11 +526,79 @@ public final class UdsClient: @unchecked Sendable {
         if let prompt, !prompt.isEmpty {
             obj["prompt"] = .string(prompt)
         }
+        if let presetId, !presetId.isEmpty {
+            obj["preset_id"] = .string(presetId)
+        }
+        if let command, !command.isEmpty {
+            obj["command"] = .array(command.map { .string($0) })
+        }
         let value = try await call(method: RpcConstants.Method.sessionSpawn, params: .object(obj))
         if let sess = value.objectValue?["session"] {
             return try sess.decode(Session.self)
         }
         return try value.decode(Session.self)
+    }
+
+    /// 将指令加入会话 Steering Queue（`dispatchIfIdle` 为 true 且会话空闲时立即派发）
+    public func queuePrompt(
+        sessionId: String,
+        promptText: String,
+        dispatchIfIdle: Bool = true
+    ) async throws -> EnqueuePromptResult {
+        try await callDecodable(
+            method: RpcConstants.Method.sessionQueuePrompt,
+            params: .object([
+                "session_id": .string(sessionId),
+                "prompt_text": .string(promptText),
+                "dispatch_if_idle": .bool(dispatchIfIdle),
+            ]),
+            as: EnqueuePromptResult.self
+        )
+    }
+
+    /// 获取会话当前的 Steering Queue 排队指令列表
+    public func listQueue(sessionId: String, includeHistory: Bool = false) async throws -> [QueuedPromptItem] {
+        let value = try await call(
+            method: RpcConstants.Method.sessionListQueue,
+            params: .object([
+                "session_id": .string(sessionId),
+                "include_history": .bool(includeHistory),
+            ])
+        )
+        if let items = value.objectValue?["items"] {
+            return try items.decode([QueuedPromptItem].self)
+        }
+        return try value.decode([QueuedPromptItem].self)
+    }
+
+    /// 从队列中移除指定待发送指令
+    public func removeQueuedPrompt(id: String) async throws -> Bool {
+        let value = try await call(
+            method: RpcConstants.Method.sessionRemoveQueuedPrompt,
+            params: .object(["id": .string(id)])
+        )
+        return value.objectValue?["removed"]?.boolValue ?? false
+    }
+
+    /// 将指定排队指令置顶为第一顺位
+    public func promoteQueuedPrompt(id: String) async throws -> QueuedPromptItem {
+        let value = try await call(
+            method: RpcConstants.Method.sessionPromoteQueuedPrompt,
+            params: .object(["id": .string(id)])
+        )
+        if let item = value.objectValue?["item"] {
+            return try item.decode(QueuedPromptItem.self)
+        }
+        return try value.decode(QueuedPromptItem.self)
+    }
+
+    /// 清空指定会话全部待发送排队指令，返回清理条数
+    public func clearQueue(sessionId: String) async throws -> Int {
+        let value = try await call(
+            method: RpcConstants.Method.sessionClearQueue,
+            params: .object(["session_id": .string(sessionId)])
+        )
+        return Int(value.objectValue?["cleared_count"]?.int64Value ?? 0)
     }
 
     /// 挂载终端流，解析 `session`、`stream_id`、`replay_bytes` 及可选 `replay_base64`

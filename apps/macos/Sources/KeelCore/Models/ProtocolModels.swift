@@ -110,18 +110,30 @@ public enum AgentKind: String, Codable, Hashable, Sendable, CaseIterable {
     case claude
     /// OpenAI Codex CLI
     case codex
+    /// Google Gemini CLI
+    case gemini
+    /// OpenCode CLI
+    case opencode
+    /// Aider CLI
+    case aider
     /// 遵循 Agent Client Protocol 的通用结构化 Agent
     case acp
     /// 原生交互式 Shell 终端
     case shell
+    /// `.keel.toml` 自定义预设 Agent
+    case custom
 
     /// 中文展示名称
     public var displayName: String {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
+        case .gemini: return "Gemini CLI"
+        case .opencode: return "OpenCode"
+        case .aider: return "Aider"
         case .acp: return "ACP Agent"
         case .shell: return "Shell"
+        case .custom: return "自定义 Agent"
         }
     }
 }
@@ -608,6 +620,7 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
     public let metrics: ProcessMetrics?
     public let dirtyFilesCount: Int?
     public let openAnnotationsCount: Int?
+    public let queuedPromptsCount: Int?
 
     public var id: String { worktree.id }
 
@@ -623,6 +636,7 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         case metrics
         case dirtyFilesCount = "dirty_files_count"
         case openAnnotationsCount = "open_annotations_count"
+        case queuedPromptsCount = "queued_prompts_count"
     }
 
     public init(
@@ -631,7 +645,8 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         sessions: [Session]? = nil,
         metrics: ProcessMetrics? = nil,
         dirtyFilesCount: Int? = nil,
-        openAnnotationsCount: Int? = nil
+        openAnnotationsCount: Int? = nil,
+        queuedPromptsCount: Int? = nil
     ) {
         self.worktree = worktree
         self.session = session
@@ -639,6 +654,128 @@ public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
         self.metrics = metrics
         self.dirtyFilesCount = dirtyFilesCount
         self.openAnnotationsCount = openAnnotationsCount
+        self.queuedPromptsCount = queuedPromptsCount
+    }
+}
+
+/// 本机已探测到的生态 CLI Agent 与 `.keel.toml` 自定义预设信息
+public struct AvailableAgentInfo: Codable, Hashable, Sendable, Identifiable {
+    public let kind: AgentKind
+    public let id: String
+    public let displayName: String
+    public let binary: String
+    public let installed: Bool
+    public let resolvedPath: String?
+    public let isCustom: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case id
+        case displayName = "display_name"
+        case binary
+        case installed
+        case resolvedPath = "resolved_path"
+        case isCustom = "is_custom"
+    }
+
+    public init(
+        kind: AgentKind,
+        id: String,
+        displayName: String,
+        binary: String,
+        installed: Bool,
+        resolvedPath: String? = nil,
+        isCustom: Bool = false
+    ) {
+        self.kind = kind
+        self.id = id
+        self.displayName = displayName
+        self.binary = binary
+        self.installed = installed
+        self.resolvedPath = resolvedPath
+        self.isCustom = isCustom
+    }
+}
+
+/// Steering Queue 排队指令状态
+public enum QueuedPromptStatus: String, Codable, Hashable, Sendable {
+    case pending
+    case dispatched
+    case cancelled
+}
+
+/// Steering Queue 单条排队指令条目
+public struct QueuedPromptItem: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let sessionId: String
+    public let worktreeId: String
+    public let promptText: String
+    public let position: Int64
+    public let status: QueuedPromptStatus
+    public let createdAt: Int64
+    public let dispatchedAt: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case promptText = "prompt_text"
+        case position
+        case status
+        case createdAt = "created_at"
+        case dispatchedAt = "dispatched_at"
+    }
+
+    public init(
+        id: String,
+        sessionId: String,
+        worktreeId: String,
+        promptText: String,
+        position: Int64,
+        status: QueuedPromptStatus,
+        createdAt: Int64,
+        dispatchedAt: Int64? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.worktreeId = worktreeId
+        self.promptText = promptText
+        self.position = position
+        self.status = status
+        self.createdAt = createdAt
+        self.dispatchedAt = dispatchedAt
+    }
+}
+
+/// `session.queue_prompt` 入队响应结果
+public struct EnqueuePromptResult: Codable, Hashable, Sendable {
+    public let item: QueuedPromptItem
+    public let dispatchedImmediately: Bool
+    public let pendingCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case item
+        case dispatchedImmediately = "dispatched_immediately"
+        case pendingCount = "pending_count"
+    }
+
+    public init(item: QueuedPromptItem, dispatchedImmediately: Bool, pendingCount: Int) {
+        self.item = item
+        self.dispatchedImmediately = dispatchedImmediately
+        self.pendingCount = pendingCount
+    }
+}
+
+/// 队列状态更新推送事件载荷（`event.queue_updated`）
+public struct QueueUpdatedEvent: Codable, Hashable, Sendable {
+    public let sessionId: String
+    public let worktreeId: String
+    public let pendingCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case pendingCount = "pending_count"
     }
 }
 
@@ -1193,6 +1330,7 @@ public enum RpcConstants {
     public enum Method {
         public static let daemonPing = "daemon.ping"
         public static let daemonInfo = "daemon.info"
+        public static let daemonAvailableAgents = "daemon.available_agents"
 
         public static let repoAdd = "repo.add"
         public static let repoList = "repo.list"
@@ -1209,6 +1347,11 @@ public enum RpcConstants {
         public static let sessionDetach = "session.detach"
         public static let sessionSuspend = "session.suspend"
         public static let sessionResume = "session.resume"
+        public static let sessionQueuePrompt = "session.queue_prompt"
+        public static let sessionListQueue = "session.list_queue"
+        public static let sessionRemoveQueuedPrompt = "session.remove_queued_prompt"
+        public static let sessionPromoteQueuedPrompt = "session.promote_queued_prompt"
+        public static let sessionClearQueue = "session.clear_queue"
 
         public static let gitStatus = "git.status"
         public static let gitDiff = "git.diff"
@@ -1246,6 +1389,7 @@ public enum RpcConstants {
         public static let permissionRequested = "event.permission_requested"
         public static let ptyResync = "event.pty_resync"
         public static let raceUpdated = "event.race_updated"
+        public static let queueUpdated = "event.queue_updated"
     }
 }
 

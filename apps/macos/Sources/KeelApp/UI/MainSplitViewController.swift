@@ -28,6 +28,8 @@ public final class MainSplitViewController: NSSplitViewController {
     private var repos: [Repo] = []
     private var bundles: [WorktreeBundle] = []
     private var conflictReports: [ConflictRadarReport] = []
+    private var availableAgents: [AvailableAgentInfo] = []
+    private var availableAgentsByRepo: [String: [AvailableAgentInfo]] = [:]
     private var selectedWorktreeId: String?
     private var surfacesByStreamId: [UInt32: any TerminalSurfaceView] = [:]
     /// 记录每个流尚待消费的历史回放字节数，用于精确边界切片路由至 `feedReplayBytes`
@@ -301,6 +303,9 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarVC.onSpawnAgent = { [weak self] bundle, kind in
             self?.promptOrSpawnAgent(bundle: bundle, kind: kind)
         }
+        sidebarVC.onSpawnAvailableAgent = { [weak self] bundle, agent in
+            self?.promptOrSpawnAvailableAgent(bundle: bundle, agent: agent)
+        }
         sidebarVC.onStartRace = { [weak self] repo, bundle in
             self?.promptStartRace(repo: repo, initialBundle: bundle)
         }
@@ -353,6 +358,63 @@ public final class MainSplitViewController: NSSplitViewController {
                   let bundle = self.bundles.first(where: { $0.worktree.id == wtId })
             else { return }
             self.spawnAgent(worktreeId: bundle.worktree.id, kind: agentKind, prompt: prompt)
+        }
+        workspaceVC.onSpawnAvailableRequested = { [weak self] agent, prompt in
+            guard let self, let wtId = self.selectedWorktreeId,
+                  let bundle = self.bundles.first(where: { $0.worktree.id == wtId })
+            else { return }
+            self.spawnAvailableAgent(worktreeId: bundle.worktree.id, agent: agent, prompt: prompt)
+        }
+        workspaceVC.onQueuePromptRequested = { [weak self] sessionId, promptText in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let res = try await self.udsClient.queuePrompt(
+                        sessionId: sessionId,
+                        promptText: promptText,
+                        dispatchIfIdle: true
+                    )
+                    self.applyLocalQueueCountUpdate(sessionId: sessionId, pendingCount: res.pendingCount)
+                    await self.workspaceVC.reloadPopoverQueueIfOpen(for: sessionId)
+                } catch {
+                    self.presentErrorAlert(title: "排队指令提交失败", error: error)
+                }
+            }
+        }
+        workspaceVC.onFetchQueueRequested = { [weak self] sessionId in
+            guard let self else { return [] }
+            return try await self.udsClient.listQueue(sessionId: sessionId, includeHistory: false)
+        }
+        workspaceVC.onPromoteQueuedPrompt = { [weak self] itemId, sessionId in
+            guard let self else { return }
+            do {
+                _ = try await self.udsClient.promoteQueuedPrompt(id: itemId)
+                await self.workspaceVC.reloadPopoverQueueIfOpen(for: sessionId)
+            } catch {
+                self.presentErrorAlert(title: "置顶排队指令失败", error: error)
+            }
+        }
+        workspaceVC.onRemoveQueuedPrompt = { [weak self] itemId, sessionId in
+            guard let self else { return }
+            do {
+                _ = try await self.udsClient.removeQueuedPrompt(id: itemId)
+                let items = try await self.udsClient.listQueue(sessionId: sessionId, includeHistory: false)
+                self.applyLocalQueueCountUpdate(sessionId: sessionId, pendingCount: items.count)
+                await self.workspaceVC.reloadPopoverQueueIfOpen(for: sessionId, preloaded: items)
+            } catch {
+                self.presentErrorAlert(title: "移除排队指令失败", error: error)
+            }
+        }
+        workspaceVC.onClearQueueRequested = { [weak self] sessionId in
+            guard let self else { return }
+            do {
+                _ = try await self.udsClient.clearQueue(sessionId: sessionId)
+                self.applyLocalQueueCountUpdate(sessionId: sessionId, pendingCount: 0)
+                await self.workspaceVC.reloadPopoverQueueIfOpen(for: sessionId, preloaded: [])
+            } catch {
+                self.presentErrorAlert(title: "清空排队指令失败", error: error)
+            }
         }
         workspaceVC.onToggleSuspendRequested = { [weak self] in
             guard let self, let wtId = self.selectedWorktreeId,
@@ -415,6 +477,24 @@ public final class MainSplitViewController: NSSplitViewController {
             self.bundles = fetchedBundles
             sidebarVC.updateData(repos: fetchedRepos, bundles: fetchedBundles)
             updateAttentionIndicators()
+
+            let activeRepoId: String?
+            if let currentId = selectedWorktreeId,
+               let matchedWt = fetchedBundles.first(where: { $0.worktree.id == currentId })
+            {
+                activeRepoId = matchedWt.worktree.repoId
+            } else {
+                activeRepoId = fetchedRepos.first?.id
+            }
+
+            if let detectedAgents = try? await udsClient.availableAgents(repoId: activeRepoId) {
+                self.availableAgents = detectedAgents
+                if let activeRepoId {
+                    self.availableAgentsByRepo[activeRepoId] = detectedAgents
+                }
+                sidebarVC.updateAvailableAgents(detectedAgents)
+                workspaceVC.updateAvailableAgents(detectedAgents)
+            }
 
             if !hasSeededNotificationStates {
                 hasSeededNotificationStates = true
@@ -548,7 +628,8 @@ public final class MainSplitViewController: NSSplitViewController {
                             sessions: old.sessions,
                             metrics: old.metrics,
                             dirtyFilesCount: old.dirtyFilesCount,
-                            openAnnotationsCount: old.openAnnotationsCount
+                            openAnnotationsCount: old.openAnnotationsCount,
+                            queuedPromptsCount: old.queuedPromptsCount
                         )
                         if selectedWorktreeId == event.worktreeId {
                             workspaceVC.updateSelectedBundle(bundles[idx])
@@ -575,7 +656,8 @@ public final class MainSplitViewController: NSSplitViewController {
                         sessions: old.sessions,
                         metrics: metrics,
                         dirtyFilesCount: old.dirtyFilesCount,
-                        openAnnotationsCount: old.openAnnotationsCount
+                        openAnnotationsCount: old.openAnnotationsCount,
+                        queuedPromptsCount: old.queuedPromptsCount
                     )
                     if selectedWorktreeId == metrics.worktreeId {
                         workspaceVC.updateSelectedBundle(bundles[idx])
@@ -634,16 +716,45 @@ public final class MainSplitViewController: NSSplitViewController {
                         sessions: old.sessions,
                         metrics: old.metrics,
                         dirtyFilesCount: old.dirtyFilesCount,
-                        openAnnotationsCount: old.openAnnotationsCount
+                        openAnnotationsCount: old.openAnnotationsCount,
+                        queuedPromptsCount: old.queuedPromptsCount
                     )
                     sidebarVC.updateData(repos: repos, bundles: bundles)
                 }
                 updateAttentionIndicators()
             }
 
+        case RpcConstants.Event.queueUpdated:
+            if let event = try? notification.params?.decode(QueueUpdatedEvent.self) {
+                applyLocalQueueCountUpdate(sessionId: event.sessionId, pendingCount: event.pendingCount)
+                Task { @MainActor [weak self] in
+                    await self?.workspaceVC.reloadPopoverQueueIfOpen(for: event.sessionId)
+                }
+            }
+
         default:
             break
         }
+    }
+
+    private func applyLocalQueueCountUpdate(sessionId: String, pendingCount: Int) {
+        if let idx = bundles.firstIndex(where: { $0.primarySession?.id == sessionId }) {
+            let old = bundles[idx]
+            bundles[idx] = WorktreeBundle(
+                worktree: old.worktree,
+                session: old.session,
+                sessions: old.sessions,
+                metrics: old.metrics,
+                dirtyFilesCount: old.dirtyFilesCount,
+                openAnnotationsCount: old.openAnnotationsCount,
+                queuedPromptsCount: pendingCount
+            )
+            sidebarVC.updateQueuedPromptsCount(worktreeId: old.worktree.id, count: pendingCount)
+            if selectedWorktreeId == old.worktree.id {
+                workspaceVC.updateSelectedBundle(bundles[idx])
+            }
+        }
+        workspaceVC.updateQueueCount(pendingCount, sessionId: sessionId)
     }
 
     private func enqueuePermissionRequest(_ request: PermissionRequest) {
@@ -752,6 +863,41 @@ public final class MainSplitViewController: NSSplitViewController {
         }
     }
 
+    private func promptOrSpawnAvailableAgent(bundle: WorktreeBundle, agent: AvailableAgentInfo) {
+        if agent.kind == .shell {
+            spawnAvailableAgent(worktreeId: bundle.worktree.id, agent: agent, prompt: nil)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "在 \(bundle.worktree.branch) 启动 \(agent.displayName)"
+        alert.informativeText = agent.installed
+            ? "可执行文件：\(agent.resolvedPath ?? agent.binary)\n输入初始任务提示词（可留空直接进入交互终端）："
+            : "提示：当前未在 $PATH 探测到 `\(agent.binary)`，仍可尝试输入初始提示词或直接启动。"
+        alert.addButton(withTitle: "启动会话")
+        alert.addButton(withTitle: "取消")
+
+        let promptField = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        promptField.placeholderString = "例如：排查并发死锁并补齐单元测试"
+        alert.accessoryView = promptField
+
+        guard let window = view.window else { return }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let prompt = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            self?.spawnAvailableAgent(
+                worktreeId: bundle.worktree.id,
+                agent: agent,
+                prompt: prompt.isEmpty ? nil : prompt
+            )
+        }
+    }
+
+    private func spawnAvailableAgent(worktreeId: String, agent: AvailableAgentInfo, prompt: String?) {
+        let presetId = agent.isCustom ? agent.id : nil
+        spawnAgent(worktreeId: worktreeId, kind: agent.kind, prompt: prompt, presetId: presetId, displayNameOverride: agent.displayName)
+    }
+
     private func promptOrSpawnAgent(bundle: WorktreeBundle, kind: AgentKind) {
         if kind == .shell {
             spawnAgent(worktreeId: bundle.worktree.id, kind: .shell, prompt: nil)
@@ -780,56 +926,120 @@ public final class MainSplitViewController: NSSplitViewController {
         }
     }
 
-    private func spawnAgent(worktreeId: String, kind: AgentKind, prompt: String?) {
+    private func spawnAgent(
+        worktreeId: String,
+        kind: AgentKind,
+        prompt: String?,
+        presetId: String? = nil,
+        displayNameOverride: String? = nil
+    ) {
+        let label = displayNameOverride ?? kind.displayName
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.udsClient.spawnSession(worktreeId: worktreeId, agentKind: kind, prompt: prompt)
+                _ = try await self.udsClient.spawnSession(
+                    worktreeId: worktreeId,
+                    agentKind: kind,
+                    prompt: prompt,
+                    presetId: presetId
+                )
                 await self.refreshAllFromDaemon()
                 self.sidebarVC.selectWorktree(id: worktreeId)
                 if let bundle = self.bundles.first(where: { $0.worktree.id == worktreeId }) {
                     self.selectAndAttachWorktree(bundle)
                 }
             } catch {
-                self.presentErrorAlert(title: "启动 \(kind.displayName) 失败", error: error)
+                self.presentErrorAlert(title: "启动 \(label) 失败", error: error)
             }
         }
     }
 
     private func promptStartRace(repo: Repo, initialBundle: WorktreeBundle?) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let detectedAgents: [AvailableAgentInfo]
+            if let fetched = try? await self.udsClient.availableAgents(repoId: repo.id) {
+                self.availableAgentsByRepo[repo.id] = fetched
+                detectedAgents = fetched
+            } else if let cached = self.availableAgentsByRepo[repo.id] {
+                detectedAgents = cached
+            } else if !self.availableAgents.isEmpty {
+                detectedAgents = self.availableAgents
+            } else {
+                detectedAgents = AgentKind.allCases
+                    .filter { $0 != .custom }
+                    .map {
+                        AvailableAgentInfo(
+                            kind: $0,
+                            id: $0.rawValue,
+                            displayName: $0.displayName,
+                            binary: $0.rawValue,
+                            installed: $0 == .shell
+                        )
+                    }
+            }
+            self.presentStartRaceSheet(repo: repo, initialBundle: initialBundle, availableAgents: detectedAgents)
+        }
+    }
+
+    private func presentStartRaceSheet(
+        repo: Repo,
+        initialBundle: WorktreeBundle?,
+        availableAgents: [AvailableAgentInfo]
+    ) {
         let alert = NSAlert()
         alert.messageText = "发起多模型赛马对比（\(repo.name)）"
         alert.informativeText = "Keel 将并行创建隔离 Worktree 分支并下发同一 Prompt，完成后自动运行验收门禁。"
         alert.addButton(withTitle: "开始赛马")
         alert.addButton(withTitle: "取消")
 
+        let candidateAgents = availableAgents.filter { $0.kind != .shell }
+        let displayAgents = candidateAgents.isEmpty ? availableAgents : candidateAgents
+
+        let rowCount = max(1, (displayAgents.count + 1) / 2)
+        let gridHeight = CGFloat(rowCount * 24)
+
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 8
-        stack.frame = NSRect(x: 0, y: 0, width: 380, height: 112)
+        stack.frame = NSRect(x: 0, y: 0, width: 420, height: 96 + gridHeight)
 
-        let promptField = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        let promptField = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
         promptField.placeholderString = "统一任务 Prompt（必填）"
-        let baseField = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        let baseField = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
         baseField.stringValue = initialBundle?.worktree.branch ?? repo.defaultBranch
         baseField.placeholderString = "基准引用（如 main）"
-        let verifyField = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        let verifyField = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
         verifyField.placeholderString = "自动验收命令（可选，例如 cargo test）"
 
-        let claudeCheck = NSButton(checkboxWithTitle: "Claude Code", target: nil, action: nil)
-        claudeCheck.state = .on
-        let codexCheck = NSButton(checkboxWithTitle: "Codex", target: nil, action: nil)
-        codexCheck.state = .on
-        let acpCheck = NSButton(checkboxWithTitle: "ACP Agent", target: nil, action: nil)
+        var checkEntries: [(button: NSButton, agent: AvailableAgentInfo)] = []
+        let checksContainer = NSStackView()
+        checksContainer.orientation = .vertical
+        checksContainer.alignment = .leading
+        checksContainer.spacing = 4
 
-        let checkRow = NSStackView(views: [claudeCheck, codexCheck, acpCheck])
-        checkRow.orientation = .horizontal
-        checkRow.spacing = 12
+        for pairStart in stride(from: 0, to: displayAgents.count, by: 2) {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 14
+            for idx in pairStart..<min(pairStart + 2, displayAgents.count) {
+                let agent = displayAgents[idx]
+                let statusHint = agent.installed ? "已安装" : "未探测"
+                let btn = NSButton(checkboxWithTitle: "\(agent.displayName) (\(statusHint))", target: nil, action: nil)
+                if agent.kind == .claude || agent.kind == .codex {
+                    btn.state = .on
+                }
+                btn.toolTip = agent.resolvedPath ?? "可执行命令: \(agent.binary)"
+                checkEntries.append((btn, agent))
+                row.addArrangedSubview(btn)
+            }
+            checksContainer.addArrangedSubview(row)
+        }
 
         stack.addArrangedSubview(promptField)
         stack.addArrangedSubview(baseField)
         stack.addArrangedSubview(verifyField)
-        stack.addArrangedSubview(checkRow)
+        stack.addArrangedSubview(checksContainer)
         alert.accessoryView = stack
 
         guard let window = view.window else { return }
@@ -841,9 +1051,9 @@ public final class MainSplitViewController: NSSplitViewController {
             let verifyCmd = verifyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
             var agents: [JSONValue] = []
-            if claudeCheck.state == .on { agents.append(.string(AgentKind.claude.rawValue)) }
-            if codexCheck.state == .on { agents.append(.string(AgentKind.codex.rawValue)) }
-            if acpCheck.state == .on { agents.append(.string(AgentKind.acp.rawValue)) }
+            for entry in checkEntries where entry.button.state == .on {
+                agents.append(.string(entry.agent.kind.rawValue))
+            }
             guard !agents.isEmpty else { return }
 
             var params: [String: JSONValue] = [
@@ -1548,6 +1758,207 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 }
 
+// MARK: - Steering Queue 队列详情 Popover
+
+@MainActor
+private final class SteeringQueuePopoverViewController: NSViewController {
+    private let sessionId: String
+    private var items: [QueuedPromptItem]
+    private let stackView = NSStackView()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let clearButton = NSButton(title: "清空队列", target: nil, action: nil)
+
+    var onPromote: ((String) -> Void)?
+    var onRemove: ((String) -> Void)?
+    var onClear: (() -> Void)?
+
+    init(sessionId: String, items: [QueuedPromptItem]) {
+        self.sessionId = sessionId
+        self.items = items
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 280))
+
+        let titleLabel = NSTextField(labelWithString: "Steering Queue · 运行中排队指令")
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countLabel.textColor = .secondaryLabelColor
+
+        clearButton.translatesAutoresizingMaskIntoConstraints = false
+        clearButton.bezelStyle = .rounded
+        clearButton.controlSize = .small
+        clearButton.target = self
+        clearButton.action = #selector(handleClearClick)
+
+        let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        stackView.orientation = .vertical
+        stackView.alignment = .leading
+        stackView.spacing = 6
+        stackView.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 180))
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(stackView)
+        NSLayoutConstraint.activate([
+            stackView.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            stackView.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            stackView.topAnchor.constraint(equalTo: docView.topAnchor),
+            stackView.bottomAnchor.constraint(lessThanOrEqualTo: docView.bottomAnchor),
+            docView.widthAnchor.constraint(equalToConstant: 384),
+        ])
+        scrollView.documentView = docView
+
+        root.addSubview(titleLabel)
+        root.addSubview(countLabel)
+        root.addSubview(clearButton)
+        root.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            titleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+
+            clearButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            clearButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            countLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            countLabel.trailingAnchor.constraint(equalTo: clearButton.trailingAnchor),
+            countLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+
+            scrollView.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: clearButton.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: countLabel.bottomAnchor, constant: 10),
+            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+        ])
+
+        self.view = root
+        rebuildRows()
+    }
+
+    func reload(items: [QueuedPromptItem]) {
+        self.items = items
+        rebuildRows()
+    }
+
+    private func rebuildRows() {
+        stackView.arrangedSubviews.forEach {
+            stackView.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+
+        countLabel.stringValue = "会话 \(sessionId) · 待发送 \(items.count) 条（Agent 空闲或完成后自动依次注入）"
+        clearButton.isEnabled = !items.isEmpty
+
+        if items.isEmpty {
+            let emptyLabel = NSTextField(labelWithString: "当前队列为空，可在终端底部输入指令按回车排队。")
+            emptyLabel.font = NSFont.systemFont(ofSize: 11.5)
+            emptyLabel.textColor = .tertiaryLabelColor
+            stackView.addArrangedSubview(emptyLabel)
+            return
+        }
+
+        for (index, item) in items.enumerated() {
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.wantsLayer = true
+            row.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.45).cgColor
+            row.layer?.cornerRadius = 6
+
+            let indexLabel = NSTextField(labelWithString: "#\(index + 1)")
+            indexLabel.translatesAutoresizingMaskIntoConstraints = false
+            indexLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            indexLabel.textColor = index == 0 ? .systemTeal : .secondaryLabelColor
+
+            let promptLabel = NSTextField(wrappingLabelWithString: item.promptText)
+            promptLabel.translatesAutoresizingMaskIntoConstraints = false
+            promptLabel.font = NSFont.systemFont(ofSize: 11.5)
+            promptLabel.maximumNumberOfLines = 3
+            promptLabel.lineBreakMode = .byTruncatingTail
+            promptLabel.toolTip = item.promptText
+
+            let promoteBtn = QueueItemActionButton(title: "置顶", itemId: item.id, target: self, action: #selector(handlePromoteClick(_:)))
+            promoteBtn.bezelStyle = .rounded
+            promoteBtn.controlSize = .mini
+            promoteBtn.isEnabled = index > 0
+
+            let removeBtn = QueueItemActionButton(title: "删除", itemId: item.id, target: self, action: #selector(handleRemoveClick(_:)))
+            removeBtn.bezelStyle = .rounded
+            removeBtn.controlSize = .mini
+            removeBtn.contentTintColor = .systemRed
+
+            row.addSubview(indexLabel)
+            row.addSubview(promptLabel)
+            row.addSubview(promoteBtn)
+            row.addSubview(removeBtn)
+
+            NSLayoutConstraint.activate([
+                indexLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
+                indexLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 8),
+                indexLabel.widthAnchor.constraint(equalToConstant: 26),
+
+                promptLabel.leadingAnchor.constraint(equalTo: indexLabel.trailingAnchor, constant: 6),
+                promptLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 7),
+                promptLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -7),
+                promptLabel.trailingAnchor.constraint(lessThanOrEqualTo: promoteBtn.leadingAnchor, constant: -8),
+
+                removeBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -8),
+                removeBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+                promoteBtn.trailingAnchor.constraint(equalTo: removeBtn.leadingAnchor, constant: -4),
+                promoteBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            ])
+
+            stackView.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -16).isActive = true
+        }
+    }
+
+    @objc private func handlePromoteClick(_ sender: QueueItemActionButton) {
+        onPromote?(sender.itemId)
+    }
+
+    @objc private func handleRemoveClick(_ sender: QueueItemActionButton) {
+        onRemove?(sender.itemId)
+    }
+
+    @objc private func handleClearClick() {
+        onClear?()
+    }
+}
+
+@MainActor
+private final class QueueItemActionButton: NSButton {
+    let itemId: String
+
+    init(title: String, itemId: String, target: AnyObject?, action: Selector?) {
+        self.itemId = itemId
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        self.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 // MARK: - 右侧多模式工作区容器控制器
 
 @MainActor
@@ -1571,10 +1982,21 @@ private final class WorkspaceContainerViewController: NSViewController {
     // 主内容切换区
     private let contentHost = NSView()
     private let terminalContainer = NSView()
+    private let terminalPaneWrapper = NSView()
+    private let terminalSurfaceSlot = NSView()
     private let webContainer = NSView()
     private let splitView = NSSplitView()
     private let splitLeftPane = NSView()
     private let splitRightPane = NSView()
+
+    // 底部 Steering Queue 极简紧凑输入条
+    private let steeringBar = NSView()
+    private let steeringInputField = NSTextField()
+    private let steeringSendButton = NSButton(title: "排队/发送", target: nil, action: nil)
+    private let steeringQueueButton = NSButton(title: "队列 (0)", target: nil, action: nil)
+    private weak var activeQueuePopover: NSPopover?
+    private weak var activeQueuePopoverVC: SteeringQueuePopoverViewController?
+    private var activeQueuePopoverSessionId: String?
 
     // 未启动会话时的快捷引导面板
     private let emptyTerminalPlaceholder = NSView()
@@ -1582,13 +2004,22 @@ private final class WorkspaceContainerViewController: NSViewController {
     private let quickPromptField = NSTextField()
     private let launchAgentButton = NSButton(title: "启动 Agent 会话", target: nil, action: nil)
 
+    private var availableAgents: [AvailableAgentInfo] = []
+    private var currentSessionId: String?
+    private var currentQueueCount: Int = 0
     private var activeSurface: (any TerminalSurfaceView)?
     private weak var webBridgeController: WebBridgeController?
     private(set) var currentMode: WorkspaceDisplayMode = .terminal
 
     var onRetryConnect: (() -> Void)?
     var onSpawnRequested: ((AgentKind, String?) -> Void)?
+    var onSpawnAvailableRequested: ((AvailableAgentInfo, String?) -> Void)?
     var onToggleSuspendRequested: (() -> Void)?
+    var onQueuePromptRequested: ((String, String) -> Void)?
+    var onFetchQueueRequested: ((String) async throws -> [QueuedPromptItem])?
+    var onPromoteQueuedPrompt: ((String, String) async -> Void)?
+    var onRemoveQueuedPrompt: ((String, String) async -> Void)?
+    var onClearQueueRequested: ((String) async -> Void)?
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 680))
@@ -1644,6 +2075,8 @@ private final class WorkspaceContainerViewController: NSViewController {
 
         contentHost.translatesAutoresizingMaskIntoConstraints = false
         terminalContainer.translatesAutoresizingMaskIntoConstraints = false
+        terminalPaneWrapper.translatesAutoresizingMaskIntoConstraints = false
+        terminalSurfaceSlot.translatesAutoresizingMaskIntoConstraints = false
         webContainer.translatesAutoresizingMaskIntoConstraints = false
         splitView.translatesAutoresizingMaskIntoConstraints = false
         splitView.isVertical = true
@@ -1653,6 +2086,7 @@ private final class WorkspaceContainerViewController: NSViewController {
         splitView.addArrangedSubview(splitLeftPane)
         splitView.addArrangedSubview(splitRightPane)
 
+        setupSteeringQueueBar()
         setupEmptyTerminalPlaceholder()
 
         root.addSubview(topBar)
@@ -1728,10 +2162,7 @@ private final class WorkspaceContainerViewController: NSViewController {
         hintSub.textColor = .secondaryLabelColor
 
         agentPopup.translatesAutoresizingMaskIntoConstraints = false
-        for kind in AgentKind.allCases {
-            agentPopup.addItem(withTitle: kind.displayName)
-            agentPopup.lastItem?.representedObject = kind.rawValue
-        }
+        rebuildAgentPopupItems()
 
         quickPromptField.translatesAutoresizingMaskIntoConstraints = false
         quickPromptField.placeholderString = "可选：输入下发给 Agent 的初始任务 Prompt..."
@@ -1764,7 +2195,7 @@ private final class WorkspaceContainerViewController: NSViewController {
 
             agentPopup.leadingAnchor.constraint(equalTo: hintTitle.leadingAnchor),
             agentPopup.topAnchor.constraint(equalTo: hintSub.bottomAnchor, constant: 16),
-            agentPopup.widthAnchor.constraint(equalToConstant: 140),
+            agentPopup.widthAnchor.constraint(equalToConstant: 185),
 
             quickPromptField.leadingAnchor.constraint(equalTo: agentPopup.trailingAnchor, constant: 10),
             quickPromptField.trailingAnchor.constraint(equalTo: hintTitle.trailingAnchor),
@@ -1774,6 +2205,139 @@ private final class WorkspaceContainerViewController: NSViewController {
             launchAgentButton.topAnchor.constraint(equalTo: quickPromptField.bottomAnchor, constant: 16),
             launchAgentButton.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
         ])
+    }
+
+    private func setupSteeringQueueBar() {
+        steeringBar.translatesAutoresizingMaskIntoConstraints = false
+        steeringBar.wantsLayer = true
+        steeringBar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95).cgColor
+
+        let divider = NSBox()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.boxType = .separator
+
+        steeringInputField.translatesAutoresizingMaskIntoConstraints = false
+        steeringInputField.placeholderString = "输入下一条指令并回车（运行中自动排队，空闲时直接发送）..."
+        steeringInputField.font = NSFont.systemFont(ofSize: 12)
+        steeringInputField.target = self
+        steeringInputField.action = #selector(handleSteeringSubmit)
+        steeringInputField.isEnabled = false
+
+        steeringSendButton.translatesAutoresizingMaskIntoConstraints = false
+        steeringSendButton.bezelStyle = .rounded
+        steeringSendButton.controlSize = .small
+        steeringSendButton.target = self
+        steeringSendButton.action = #selector(handleSteeringSubmit)
+        steeringSendButton.isEnabled = false
+
+        steeringQueueButton.translatesAutoresizingMaskIntoConstraints = false
+        steeringQueueButton.bezelStyle = .rounded
+        steeringQueueButton.controlSize = .small
+        steeringQueueButton.target = self
+        steeringQueueButton.action = #selector(handleShowQueuePopover)
+        steeringQueueButton.isEnabled = false
+        steeringQueueButton.toolTip = "查看、置顶、删除或清空当前会话的 Steering Queue 排队指令"
+
+        steeringBar.addSubview(divider)
+        steeringBar.addSubview(steeringInputField)
+        steeringBar.addSubview(steeringSendButton)
+        steeringBar.addSubview(steeringQueueButton)
+
+        terminalPaneWrapper.addSubview(terminalSurfaceSlot)
+        terminalPaneWrapper.addSubview(steeringBar)
+
+        NSLayoutConstraint.activate([
+            terminalSurfaceSlot.leadingAnchor.constraint(equalTo: terminalPaneWrapper.leadingAnchor),
+            terminalSurfaceSlot.trailingAnchor.constraint(equalTo: terminalPaneWrapper.trailingAnchor),
+            terminalSurfaceSlot.topAnchor.constraint(equalTo: terminalPaneWrapper.topAnchor),
+            terminalSurfaceSlot.bottomAnchor.constraint(equalTo: steeringBar.topAnchor),
+
+            steeringBar.leadingAnchor.constraint(equalTo: terminalPaneWrapper.leadingAnchor),
+            steeringBar.trailingAnchor.constraint(equalTo: terminalPaneWrapper.trailingAnchor),
+            steeringBar.bottomAnchor.constraint(equalTo: terminalPaneWrapper.bottomAnchor),
+            steeringBar.heightAnchor.constraint(equalToConstant: 38),
+
+            divider.leadingAnchor.constraint(equalTo: steeringBar.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: steeringBar.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: steeringBar.topAnchor),
+
+            steeringInputField.leadingAnchor.constraint(equalTo: steeringBar.leadingAnchor, constant: 10),
+            steeringInputField.centerYAnchor.constraint(equalTo: steeringBar.centerYAnchor, constant: 1),
+
+            steeringSendButton.leadingAnchor.constraint(equalTo: steeringInputField.trailingAnchor, constant: 8),
+            steeringSendButton.centerYAnchor.constraint(equalTo: steeringInputField.centerYAnchor),
+
+            steeringQueueButton.leadingAnchor.constraint(equalTo: steeringSendButton.trailingAnchor, constant: 6),
+            steeringQueueButton.trailingAnchor.constraint(equalTo: steeringBar.trailingAnchor, constant: -10),
+            steeringQueueButton.centerYAnchor.constraint(equalTo: steeringInputField.centerYAnchor),
+        ])
+    }
+
+    func updateAvailableAgents(_ agents: [AvailableAgentInfo]) {
+        self.availableAgents = agents
+        rebuildAgentPopupItems()
+    }
+
+    private func rebuildAgentPopupItems() {
+        let prevSelectedId = (agentPopup.selectedItem?.representedObject as? AvailableAgentInfo)?.id
+            ?? (agentPopup.selectedItem?.representedObject as? String)
+        agentPopup.removeAllItems()
+
+        let source: [AvailableAgentInfo] = availableAgents.isEmpty
+            ? AgentKind.allCases.filter { $0 != .custom }.map {
+                AvailableAgentInfo(
+                    kind: $0,
+                    id: $0.rawValue,
+                    displayName: $0.displayName,
+                    binary: $0.rawValue,
+                    installed: $0 == .shell
+                )
+            }
+            : availableAgents
+
+        for agent in source {
+            let tag = agent.installed ? "已安装" : "未探测"
+            agentPopup.addItem(withTitle: "\(agent.displayName) (\(tag))")
+            agentPopup.lastItem?.representedObject = agent
+            agentPopup.lastItem?.toolTip = agent.resolvedPath ?? agent.binary
+        }
+
+        if let prevSelectedId,
+           let matched = agentPopup.itemArray.first(where: {
+               ($0.representedObject as? AvailableAgentInfo)?.id == prevSelectedId
+           })
+        {
+            agentPopup.select(matched)
+        }
+    }
+
+    func updateQueueCount(_ count: Int, sessionId: String) {
+        guard currentSessionId == sessionId else { return }
+        currentQueueCount = max(0, count)
+        refreshSteeringBarAppearance()
+    }
+
+    func reloadPopoverQueueIfOpen(for sessionId: String, preloaded: [QueuedPromptItem]? = nil) async {
+        guard let popover = activeQueuePopover, popover.isShown,
+              activeQueuePopoverSessionId == sessionId,
+              let popoverVC = activeQueuePopoverVC
+        else { return }
+        if let preloaded {
+            popoverVC.reload(items: preloaded)
+            return
+        }
+        if let items = try? await onFetchQueueRequested?(sessionId) {
+            popoverVC.reload(items: items)
+        }
+    }
+
+    private func refreshSteeringBarAppearance() {
+        let hasSession = currentSessionId != nil
+        steeringInputField.isEnabled = hasSession
+        steeringSendButton.isEnabled = hasSession
+        steeringQueueButton.isEnabled = hasSession
+        steeringQueueButton.title = "队列 (\(currentQueueCount))"
+        steeringQueueButton.contentTintColor = currentQueueCount > 0 ? .systemTeal : .labelColor
     }
 
     func attachWebBridgeController(_ controller: WebBridgeController) {
@@ -1807,6 +2371,10 @@ private final class WorkspaceContainerViewController: NSViewController {
         let stateText = session?.state.displayName ?? "无活动会话"
         let agentText = session?.agentKind.displayName ?? "未分配"
         metaLabel.stringValue = "WORKTREE_PORT :\(bundle.worktree.allocatedPort)  |  \(agentText) (\(stateText))  |  RSS \(formatBytesMB(rssBytes))"
+
+        currentSessionId = session?.id
+        currentQueueCount = bundle.queuedPromptsCount ?? 0
+        refreshSteeringBarAppearance()
 
         if let session {
             suspendToggleButton.isHidden = false
@@ -1878,12 +2446,14 @@ private final class WorkspaceContainerViewController: NSViewController {
             }
         }
         host.subviews.forEach { $0.removeFromSuperview() }
+        pin(terminalPaneWrapper, inside: host)
 
+        terminalSurfaceSlot.subviews.forEach { $0.removeFromSuperview() }
         if let surface = activeSurface {
-            pin(surface.view, inside: host)
+            pin(surface.view, inside: terminalSurfaceSlot)
             surface.layoutTerminal()
         } else {
-            pin(emptyTerminalPlaceholder, inside: host)
+            pin(emptyTerminalPlaceholder, inside: terminalSurfaceSlot)
         }
     }
 
@@ -1913,9 +2483,64 @@ private final class WorkspaceContainerViewController: NSViewController {
     }
 
     @objc private func handleLaunchAgentClick() {
+        let prompt = quickPromptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptOpt = prompt.isEmpty ? nil : prompt
+        if let agent = agentPopup.selectedItem?.representedObject as? AvailableAgentInfo {
+            if let onSpawnAvailableRequested {
+                onSpawnAvailableRequested(agent, promptOpt)
+            } else {
+                onSpawnRequested?(agent.kind, promptOpt)
+            }
+            return
+        }
         let raw = (agentPopup.selectedItem?.representedObject as? String) ?? AgentKind.claude.rawValue
         let kind = AgentKind(rawValue: raw) ?? .claude
-        let prompt = quickPromptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSpawnRequested?(kind, prompt.isEmpty ? nil : prompt)
+        onSpawnRequested?(kind, promptOpt)
+    }
+
+    @objc private func handleSteeringSubmit() {
+        guard let sessionId = currentSessionId else { return }
+        let text = steeringInputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        steeringInputField.stringValue = ""
+        onQueuePromptRequested?(sessionId, text)
+    }
+
+    @objc private func handleShowQueuePopover() {
+        guard let sessionId = currentSessionId else { return }
+        activeQueuePopover?.close()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let items = (try? await self.onFetchQueueRequested?(sessionId)) ?? []
+            self.updateQueueCount(items.count, sessionId: sessionId)
+
+            let vc = SteeringQueuePopoverViewController(sessionId: sessionId, items: items)
+            vc.onPromote = { [weak self] itemId in
+                Task { @MainActor [weak self] in
+                    await self?.onPromoteQueuedPrompt?(itemId, sessionId)
+                }
+            }
+            vc.onRemove = { [weak self] itemId in
+                Task { @MainActor [weak self] in
+                    await self?.onRemoveQueuedPrompt?(itemId, sessionId)
+                }
+            }
+            vc.onClear = { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.onClearQueueRequested?(sessionId)
+                }
+            }
+
+            let popover = NSPopover()
+            popover.behavior = .transient
+            popover.animates = true
+            popover.contentViewController = vc
+            popover.show(relativeTo: self.steeringQueueButton.bounds, of: self.steeringQueueButton, preferredEdge: .maxY)
+
+            self.activeQueuePopover = popover
+            self.activeQueuePopoverVC = vc
+            self.activeQueuePopoverSessionId = sessionId
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 37 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 43 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -99,6 +99,18 @@ async fn handle_method(
             });
             Ok((res, None))
         }
+        methods::DAEMON_AVAILABLE_AGENTS => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                repo_id: Option<String>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let agents = core
+                .available_agents(p.repo_id.as_deref())
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "agents": agents }), None))
+        }
 
         // ==================== 仓库管理 ====================
         methods::REPO_ADD => {
@@ -161,6 +173,8 @@ async fn handle_method(
                 dirty_files_count: u32,
                 /// 当前处于 open 状态的红笔批注数
                 open_annotations_count: u32,
+                /// 当前会话处于待发送状态的 Steering Queue 排队指令数
+                queued_prompts_count: u32,
             }
             let mut items = Vec::with_capacity(worktrees.len());
             for wt in worktrees {
@@ -182,12 +196,20 @@ async fn handle_method(
                     .store
                     .count_open_annotations(&wt.id)
                     .map_err(|e| internal_err(e.to_string()))?;
+                let queued_prompts_count = if let Some(ref sess) = session {
+                    core.store
+                        .count_pending_queue(&sess.id)
+                        .map_err(|e| internal_err(e.to_string()))? as u32
+                } else {
+                    0
+                };
                 items.push(WorktreeListItem {
                     worktree: wt,
                     session,
                     metrics,
                     dirty_files_count,
                     open_annotations_count,
+                    queued_prompts_count,
                 });
             }
             Ok((serde_json::json!({ "worktrees": items }), None))
@@ -205,11 +227,13 @@ async fn handle_method(
                 command: Option<Vec<String>>,
                 #[serde(default)]
                 prompt: Option<String>,
+                #[serde(default)]
+                preset_id: Option<String>,
             }
             let p: Params = parse_params(params)?;
             let kind = p.agent_kind.unwrap_or(AgentKind::Shell);
             let (worktree, session) = core
-                .create_worktree_with_session(
+                .create_worktree_with_preset_session(
                     &p.repo_id,
                     &p.name,
                     p.base_ref.as_deref(),
@@ -217,6 +241,7 @@ async fn handle_method(
                     p.command.as_deref(),
                     p.prompt.as_deref(),
                     None,
+                    p.preset_id.as_deref(),
                 )
                 .await
                 .map_err(core_err_to_rpc)?;
@@ -327,6 +352,8 @@ async fn handle_method(
                 command: Option<Vec<String>>,
                 #[serde(default)]
                 prompt: Option<String>,
+                #[serde(default)]
+                preset_id: Option<String>,
             }
             let p: Params = parse_params(params)?;
             let wt = core
@@ -343,12 +370,13 @@ async fn handle_method(
                 .map_err(|e| invalid_params_err(e.to_string()))?;
 
             let session = core
-                .spawn_session_for_worktree(
+                .spawn_session_for_worktree_with_preset(
                     &wt,
                     &cfg,
                     p.agent_kind,
                     p.command.as_deref(),
                     p.prompt.as_deref(),
+                    p.preset_id.as_deref(),
                 )
                 .await
                 .map_err(core_err_to_rpc)?;
@@ -443,6 +471,128 @@ async fn handle_method(
                 .map_err(|e| internal_err(e.to_string()))?
                 .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
             Ok((serde_json::json!({ "session": session }), None))
+        }
+
+        // ==================== Steering Queue 运行中指令排队 ====================
+        methods::SESSION_QUEUE_PROMPT => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+                prompt_text: String,
+                #[serde(default)]
+                dispatch_if_idle: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let (item, dispatched_immediately) = core
+                .enqueue_session_prompt(&p.session_id, &p.prompt_text, p.dispatch_if_idle)
+                .await
+                .map_err(core_err_to_rpc)?;
+            let pending_count = core
+                .store
+                .count_pending_queue(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((
+                serde_json::json!({
+                    "item": item,
+                    "dispatched_immediately": dispatched_immediately,
+                    "pending_count": pending_count,
+                }),
+                None,
+            ))
+        }
+        methods::SESSION_LIST_QUEUE => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+                #[serde(default)]
+                include_history: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let _session = core
+                .store
+                .get_session(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
+            let items = core
+                .store
+                .list_queued_prompts(&p.session_id, p.include_history)
+                .map_err(|e| internal_err(e.to_string()))?;
+            let pending_count = core
+                .store
+                .count_pending_queue(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((
+                serde_json::json!({
+                    "items": items,
+                    "pending_count": pending_count,
+                }),
+                None,
+            ))
+        }
+        methods::SESSION_REMOVE_QUEUED_PROMPT => {
+            #[derive(Deserialize)]
+            struct Params {
+                id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let existing = core
+                .store
+                .get_queued_prompt(&p.id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            let removed = core
+                .store
+                .remove_queued_prompt(&p.id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            if removed {
+                if let Some(item) = existing {
+                    let pending_count = core
+                        .store
+                        .count_pending_queue(&item.session_id)
+                        .unwrap_or(0);
+                    core.broadcast_queue_updated(&item.session_id, &item.worktree_id, pending_count);
+                }
+            }
+            Ok((serde_json::json!({ "removed": removed }), None))
+        }
+        methods::SESSION_PROMOTE_QUEUED_PROMPT => {
+            #[derive(Deserialize)]
+            struct Params {
+                id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let item = core
+                .store
+                .promote_queued_prompt(&p.id)
+                .map_err(|e| match e {
+                    crate::review_store::StoreError::NotFound(m) => not_found_err(m),
+                    other => internal_err(other.to_string()),
+                })?;
+            let pending_count = core
+                .store
+                .count_pending_queue(&item.session_id)
+                .unwrap_or(0);
+            core.broadcast_queue_updated(&item.session_id, &item.worktree_id, pending_count);
+            Ok((serde_json::json!({ "item": item }), None))
+        }
+        methods::SESSION_CLEAR_QUEUE => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let session = core
+                .store
+                .get_session(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
+            let cleared_count = core
+                .store
+                .clear_pending_queue(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            if cleared_count > 0 {
+                core.broadcast_queue_updated(&session.id, &session.worktree_id, 0);
+            }
+            Ok((serde_json::json!({ "cleared_count": cleared_count }), None))
         }
 
         // ==================== Git 操作 ====================

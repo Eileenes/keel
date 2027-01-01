@@ -1,19 +1,23 @@
 //! SQLite 持久化存储层（`rusqlite` bundled + WAL 模式）
 //!
-//! 管理全部 6 张核心表：`repos`、`worktrees`、`sessions`、
-//! `review_annotations`、`race_groups`、`race_entries`，
-//! 并提供代码审阅批注的基线漂移检测与结构化修复指令拼接能力。
+//! 管理全部 7 张核心表：`repos`、`worktrees`、`sessions`、
+//! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`，
+//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化及修复指令拼接能力。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, DiffSide, RaceEntry, RaceGroup, RaceStatus, Repo,
-    ReviewAnnotation, Session, TransportMode, VerifyStatus, Worktree, WorktreeStatus,
+    AgentKind, AgentState, AnnotationStatus, DiffSide, QueuedPromptItem, QueuedPromptStatus,
+    RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session, TransportMode, VerifyStatus,
+    Worktree, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
+
+use crate::process_monitor::now_ms;
 
 /// 存储层错误定义
 #[derive(Debug, Error)]
@@ -67,7 +71,7 @@ impl ReviewStore {
         Ok(store)
     }
 
-    /// 初始化 WAL 模式、外键约束及 6 张核心数据表
+    /// 初始化 WAL 模式、外键约束及 7 张核心数据表（向后兼容已有数据库）
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -152,10 +156,22 @@ impl ReviewStore {
                 PRIMARY KEY (race_id, worktree_id)
             );
 
+            CREATE TABLE IF NOT EXISTS prompt_queue (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                prompt_text TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                dispatched_at INTEGER
+            );
+
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_annotations_worktree ON review_annotations(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_race_groups_repo ON race_groups(repo_id);
+            CREATE INDEX IF NOT EXISTS idx_prompt_queue_session_status_pos ON prompt_queue(session_id, status, position);
             "#,
         )?;
         Ok(())
@@ -859,6 +875,261 @@ impl ReviewStore {
         )?;
         Ok(())
     }
+
+    // ==================== Steering Queue 排队指令 CRUD ====================
+
+    /// 将一条指令追加到目标会话的排队队列末尾（自动分配递增 `position`）
+    pub fn enqueue_prompt(
+        &self,
+        session_id: &str,
+        worktree_id: &str,
+        prompt_text: &str,
+    ) -> Result<QueuedPromptItem, StoreError> {
+        self.insert_prompt_with_status(
+            session_id,
+            worktree_id,
+            prompt_text,
+            QueuedPromptStatus::Pending,
+            None,
+        )
+    }
+
+    /// 记录一条立即派发执行的指令为 `dispatched` 状态（用于空闲会话直发审计）
+    pub fn insert_dispatched_prompt(
+        &self,
+        session_id: &str,
+        worktree_id: &str,
+        prompt_text: &str,
+    ) -> Result<QueuedPromptItem, StoreError> {
+        let ts = now_ms();
+        self.insert_prompt_with_status(
+            session_id,
+            worktree_id,
+            prompt_text,
+            QueuedPromptStatus::Dispatched,
+            Some(ts),
+        )
+    }
+
+    fn insert_prompt_with_status(
+        &self,
+        session_id: &str,
+        worktree_id: &str,
+        prompt_text: &str,
+        status: QueuedPromptStatus,
+        dispatched_at: Option<i64>,
+    ) -> Result<QueuedPromptItem, StoreError> {
+        let status_str = enum_to_db(&status)?;
+        let mut conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let tx = conn.transaction()?;
+        let max_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM prompt_queue WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let position = max_pos.max(0) + 1;
+        let created_at = dispatched_at.unwrap_or_else(now_ms);
+        let item = QueuedPromptItem {
+            id: format!("q-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            worktree_id: worktree_id.to_string(),
+            prompt_text: prompt_text.to_string(),
+            position,
+            status,
+            created_at,
+            dispatched_at,
+        };
+        tx.execute(
+            "INSERT INTO prompt_queue (id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                item.id,
+                item.session_id,
+                item.worktree_id,
+                item.prompt_text,
+                item.position,
+                status_str,
+                item.created_at,
+                item.dispatched_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// 按 ID 查询单条排队指令
+    pub fn get_queued_prompt(&self, id: &str) -> Result<Option<QueuedPromptItem>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let row_opt = conn
+            .query_row(
+                "SELECT id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at
+                 FROM prompt_queue WHERE id = ?1",
+                params![id],
+                extract_queued_prompt_tuple,
+            )
+            .optional()?;
+        row_opt.map(row_to_queued_prompt).transpose()
+    }
+
+    /// 列出会话的排队指令（按 `position` 升序；`include_history=true` 时包含已派发与已取消记录）
+    pub fn list_queued_prompts(
+        &self,
+        session_id: &str,
+        include_history: bool,
+    ) -> Result<Vec<QueuedPromptItem>, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut raw_rows = Vec::new();
+        if include_history {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at
+                 FROM prompt_queue
+                 WHERE session_id = ?1
+                 ORDER BY CASE WHEN status = ?2 THEN 0 ELSE 1 END ASC, position ASC, created_at ASC",
+            )?;
+            let mapped = stmt.query_map(params![session_id, pending_str], extract_queued_prompt_tuple)?;
+            for item in mapped {
+                raw_rows.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at
+                 FROM prompt_queue
+                 WHERE session_id = ?1 AND status = ?2
+                 ORDER BY position ASC, created_at ASC",
+            )?;
+            let mapped = stmt.query_map(params![session_id, pending_str], extract_queued_prompt_tuple)?;
+            for item in mapped {
+                raw_rows.push(item?);
+            }
+        }
+        raw_rows.into_iter().map(row_to_queued_prompt).collect()
+    }
+
+    /// 原子弹出会话队列中下一条 `pending` 指令，并标记为 `dispatched` 与记录 `dispatched_at`
+    pub fn pop_next_pending_prompt(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<QueuedPromptItem>, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let dispatched_str = enum_to_db(&QueuedPromptStatus::Dispatched)?;
+        let mut conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let tx = conn.transaction()?;
+
+        let next_opt = tx
+            .query_row(
+                "SELECT id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at
+                 FROM prompt_queue
+                 WHERE session_id = ?1 AND status = ?2
+                 ORDER BY position ASC, created_at ASC
+                 LIMIT 1",
+                params![session_id, pending_str],
+                extract_queued_prompt_tuple,
+            )
+            .optional()?;
+
+        let Some(row) = next_opt else {
+            return Ok(None);
+        };
+        let mut item = row_to_queued_prompt(row)?;
+        let ts = now_ms();
+        let updated = tx.execute(
+            "UPDATE prompt_queue SET status = ?1, dispatched_at = ?2 WHERE id = ?3 AND status = ?4",
+            params![dispatched_str, ts, item.id, pending_str],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        tx.commit()?;
+        item.status = QueuedPromptStatus::Dispatched;
+        item.dispatched_at = Some(ts);
+        Ok(Some(item))
+    }
+
+    /// 若自动派发写入底层会话失败，将已弹出的指令安全回滚为 `pending` 避免丢失
+    pub fn restore_pending_prompt(&self, id: &str) -> Result<(), StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "UPDATE prompt_queue SET status = ?1, dispatched_at = NULL WHERE id = ?2",
+            params![pending_str, id],
+        )?;
+        Ok(())
+    }
+
+    /// 从队列中取消移除指定 `pending` 指令（标记为 `cancelled`）
+    pub fn remove_queued_prompt(&self, id: &str) -> Result<bool, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let cancelled_str = enum_to_db(&QueuedPromptStatus::Cancelled)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute(
+            "UPDATE prompt_queue SET status = ?1 WHERE id = ?2 AND status = ?3",
+            params![cancelled_str, id, pending_str],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 将指定 `pending` 指令置顶为队列第一顺位（设为当前最小 `position - 1`）
+    pub fn promote_queued_prompt(&self, id: &str) -> Result<QueuedPromptItem, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let mut conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let tx = conn.transaction()?;
+
+        let row_opt = tx
+            .query_row(
+                "SELECT id, session_id, worktree_id, prompt_text, position, status, created_at, dispatched_at
+                 FROM prompt_queue WHERE id = ?1",
+                params![id],
+                extract_queued_prompt_tuple,
+            )
+            .optional()?;
+
+        let Some(row) = row_opt else {
+            return Err(StoreError::NotFound(format!("排队指令 {id}")));
+        };
+        let mut item = row_to_queued_prompt(row)?;
+        if item.status != QueuedPromptStatus::Pending {
+            return Err(StoreError::NotFound(format!("待发送排队指令 {id}")));
+        }
+
+        let min_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MIN(position), 0) FROM prompt_queue WHERE session_id = ?1 AND status = ?2",
+            params![item.session_id, pending_str],
+            |row| row.get(0),
+        )?;
+        let new_pos = min_pos - 1;
+        tx.execute(
+            "UPDATE prompt_queue SET position = ?1 WHERE id = ?2",
+            params![new_pos, item.id],
+        )?;
+        tx.commit()?;
+        item.position = new_pos;
+        Ok(item)
+    }
+
+    /// 清空指定会话全部待发送指令，返回被清理条数
+    pub fn clear_pending_queue(&self, session_id: &str) -> Result<usize, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let cancelled_str = enum_to_db(&QueuedPromptStatus::Cancelled)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute(
+            "UPDATE prompt_queue SET status = ?1 WHERE session_id = ?2 AND status = ?3",
+            params![cancelled_str, session_id, pending_str],
+        )?;
+        Ok(affected)
+    }
+
+    /// 统计指定会话当前处于 `pending` 状态的排队指令数量
+    pub fn count_pending_queue(&self, session_id: &str) -> Result<usize, StoreError> {
+        let pending_str = enum_to_db(&QueuedPromptStatus::Pending)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?1 AND status = ?2",
+            params![session_id, pending_str],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -1134,5 +1405,42 @@ fn row_to_race_entry(t: RaceEntryTuple) -> Result<RaceEntry, StoreError> {
         lines_added: t.10.max(0) as u32,
         lines_deleted: t.11.max(0) as u32,
         estimated_cost_usd: t.12,
+    })
+}
+
+type QueuedPromptTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    Option<i64>,
+);
+
+fn extract_queued_prompt_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedPromptTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn row_to_queued_prompt(t: QueuedPromptTuple) -> Result<QueuedPromptItem, StoreError> {
+    Ok(QueuedPromptItem {
+        id: t.0,
+        session_id: t.1,
+        worktree_id: t.2,
+        prompt_text: t.3,
+        position: t.4,
+        status: db_to_enum::<QueuedPromptStatus>(&t.5)?,
+        created_at: t.6,
+        dispatched_at: t.7,
     })
 }

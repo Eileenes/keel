@@ -294,6 +294,8 @@ private final class WorktreeSidebarCellView: NSTableCellView {
     private let dirtyBadge = NSTextField(labelWithString: "")
     /// 未解红笔批注数徽章（`💬N`）
     private let annotationBadge = NSTextField(labelWithString: "")
+    /// Steering Queue 待发送指令数迷你角标（`⏳N`）
+    private let queueBadge = NSTextField(labelWithString: "")
     private let rssHoverContainer = NSView()
     private let rssBarBg = NSView()
     private let rssBarFill = NSView()
@@ -362,6 +364,16 @@ private final class WorktreeSidebarCellView: NSTableCellView {
         annotationBadge.setContentHuggingPriority(.required, for: .horizontal)
         annotationBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        queueBadge.translatesAutoresizingMaskIntoConstraints = false
+        queueBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        queueBadge.textColor = .systemTeal
+        queueBadge.wantsLayer = true
+        queueBadge.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.16).cgColor
+        queueBadge.layer?.cornerRadius = 4
+        queueBadge.isHidden = true
+        queueBadge.setContentHuggingPriority(.required, for: .horizontal)
+        queueBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         rssHoverContainer.translatesAutoresizingMaskIntoConstraints = false
         rssHoverContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -391,6 +403,7 @@ private final class WorktreeSidebarCellView: NSTableCellView {
 
         bottomRowStack.addArrangedSubview(dirtyBadge)
         bottomRowStack.addArrangedSubview(annotationBadge)
+        bottomRowStack.addArrangedSubview(queueBadge)
         bottomRowStack.addArrangedSubview(rssHoverContainer)
 
         addSubview(statusDot)
@@ -506,6 +519,15 @@ private final class WorktreeSidebarCellView: NSTableCellView {
             annotationBadge.isHidden = true
         }
 
+        let queuedPromptsCount = bundle.queuedPromptsCount ?? 0
+        if queuedPromptsCount > 0 {
+            queueBadge.stringValue = " ⏳\(queuedPromptsCount) "
+            queueBadge.toolTip = "\(queuedPromptsCount) 条 Steering Queue 排队指令"
+            queueBadge.isHidden = false
+        } else {
+            queueBadge.isHidden = true
+        }
+
         let session = bundle.primarySession
         let state = session?.state
         stateLabel.stringValue = state?.displayName ?? "待启动"
@@ -573,6 +595,18 @@ private final class WorktreeSidebarCellView: NSTableCellView {
     }
 }
 
+/// 右键菜单动态 Agent 启动载荷封装
+@MainActor
+private final class SpawnAgentMenuPayload: NSObject {
+    let bundle: WorktreeBundle
+    let agent: AvailableAgentInfo
+
+    init(bundle: WorktreeBundle, agent: AvailableAgentInfo) {
+        self.bundle = bundle
+        self.agent = agent
+    }
+}
+
 // MARK: - 侧边栏主控制器
 
 @MainActor
@@ -599,6 +633,7 @@ public final class SidebarViewController: NSViewController {
     private var bundles: [WorktreeBundle] = []
     private var memorySummary: GlobalMemorySummary?
     private var conflictReports: [ConflictRadarReport] = []
+    private var availableAgents: [AvailableAgentInfo] = []
     private var activeSocketPath: String = KeelPaths.defaultSocketPath
     private var activeRemoteHost: String?
     private weak var activePopover: NSPopover?
@@ -609,6 +644,7 @@ public final class SidebarViewController: NSViewController {
     public var onRemoveRepo: (@MainActor (Repo) -> Void)?
     public var onCreateWorktree: (@MainActor (Repo) -> Void)?
     public var onSpawnAgent: (@MainActor (WorktreeBundle, AgentKind) -> Void)?
+    public var onSpawnAvailableAgent: (@MainActor (WorktreeBundle, AvailableAgentInfo) -> Void)?
     public var onStartRace: (@MainActor (Repo, WorktreeBundle?) -> Void)?
     public var onSuspendSession: (@MainActor (WorktreeBundle) -> Void)?
     public var onResumeSession: (@MainActor (WorktreeBundle) -> Void)?
@@ -819,7 +855,8 @@ public final class SidebarViewController: NSViewController {
                 sessions: old.sessions,
                 metrics: metrics,
                 dirtyFilesCount: old.dirtyFilesCount,
-                openAnnotationsCount: old.openAnnotationsCount
+                openAnnotationsCount: old.openAnnotationsCount,
+                queuedPromptsCount: old.queuedPromptsCount
             )
             updateWorktreeNodeInPlace(worktreeId: metrics.worktreeId, with: bundles[idx])
         }
@@ -850,10 +887,33 @@ public final class SidebarViewController: NSViewController {
                 sessions: old.sessions,
                 metrics: old.metrics,
                 dirtyFilesCount: old.dirtyFilesCount,
-                openAnnotationsCount: old.openAnnotationsCount
+                openAnnotationsCount: old.openAnnotationsCount,
+                queuedPromptsCount: old.queuedPromptsCount
             )
             updateWorktreeNodeInPlace(worktreeId: event.worktreeId, with: bundles[idx])
         }
+    }
+
+    /// 实时刷新指定 Worktree 的 `⏳N` 排队指令角标
+    public func updateQueuedPromptsCount(worktreeId: String, count: Int) {
+        if let idx = bundles.firstIndex(where: { $0.worktree.id == worktreeId }) {
+            let old = bundles[idx]
+            bundles[idx] = WorktreeBundle(
+                worktree: old.worktree,
+                session: old.session,
+                sessions: old.sessions,
+                metrics: old.metrics,
+                dirtyFilesCount: old.dirtyFilesCount,
+                openAnnotationsCount: old.openAnnotationsCount,
+                queuedPromptsCount: count
+            )
+            updateWorktreeNodeInPlace(worktreeId: worktreeId, with: bundles[idx])
+        }
+    }
+
+    /// 更新当前探测到的可用生态 Agent 列表（供右键菜单动态渲染）
+    public func updateAvailableAgents(_ agents: [AvailableAgentInfo]) {
+        self.availableAgents = agents
     }
 
     /// 更新顶部「⚡ 冲突雷达 (N 文件)」告警胶囊（无冲突时自动隐藏）
@@ -1083,6 +1143,15 @@ public final class SidebarViewController: NSViewController {
         }
     }
 
+    @objc private func menuSpawnDynamicAgent(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? SpawnAgentMenuPayload else { return }
+        if let handler = onSpawnAvailableAgent {
+            handler(payload.bundle, payload.agent)
+        } else {
+            onSpawnAgent?(payload.bundle, payload.agent.kind)
+        }
+    }
+
     @objc private func menuSpawnClaude(_ sender: NSMenuItem) {
         guard let bundle = sender.representedObject as? WorktreeBundle else { return }
         onSpawnAgent?(bundle, .claude)
@@ -1235,16 +1304,36 @@ extension SidebarViewController: NSMenuDelegate {
             }
 
             let spawnSubmenu = NSMenu()
-            for (title, selector) in [
-                ("启动 Claude Code", #selector(menuSpawnClaude(_:))),
-                ("启动 Codex", #selector(menuSpawnCodex(_:))),
-                ("启动 ACP Agent", #selector(menuSpawnAcp(_:))),
-                ("启动交互式 Shell", #selector(menuSpawnShell(_:))),
-            ] {
-                let subItem = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-                subItem.target = self
-                subItem.representedObject = bundle
-                spawnSubmenu.addItem(subItem)
+            if !availableAgents.isEmpty {
+                for agent in availableAgents {
+                    let statusTag = agent.installed ? "已安装" : "未探测"
+                    let customTag = agent.isCustom ? " · 预设" : ""
+                    let title = "启动 \(agent.displayName) (\(statusTag)\(customTag))"
+                    let subItem = NSMenuItem(title: title, action: #selector(menuSpawnDynamicAgent(_:)), keyEquivalent: "")
+                    subItem.target = self
+                    subItem.representedObject = SpawnAgentMenuPayload(bundle: bundle, agent: agent)
+                    spawnSubmenu.addItem(subItem)
+                }
+            } else {
+                for kind in AgentKind.allCases where kind != .custom {
+                    let subItem = NSMenuItem(
+                        title: "启动 \(kind.displayName)",
+                        action: #selector(menuSpawnDynamicAgent(_:)),
+                        keyEquivalent: ""
+                    )
+                    subItem.target = self
+                    subItem.representedObject = SpawnAgentMenuPayload(
+                        bundle: bundle,
+                        agent: AvailableAgentInfo(
+                            kind: kind,
+                            id: kind.rawValue,
+                            displayName: kind.displayName,
+                            binary: kind.rawValue,
+                            installed: kind == .shell
+                        )
+                    )
+                    spawnSubmenu.addItem(subItem)
+                }
             }
             let spawnRoot = NSMenuItem(title: "启动 Agent 会话", action: nil, keyEquivalent: "")
             spawnRoot.submenu = spawnSubmenu

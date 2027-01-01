@@ -12,13 +12,14 @@ use std::time::Instant;
 
 use keel_protocol::rpc::events;
 use keel_protocol::{
-    AgentKind, AgentState, GlobalMemorySummary, KeelConfig, ProcessMetrics, Repo, Session,
-    TransportMode, Worktree, WorktreeStatus,
+    AgentKind, AgentState, AvailableAgentInfo, GlobalMemorySummary, KeelConfig, ProcessMetrics,
+    QueuedPromptItem, Repo, Session, TransportMode, Worktree, WorktreeStatus,
 };
 use thiserror::Error;
+use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
-use crate::agent_tracker::{AgentTracker, TrackerError, TrackerEvent};
+use crate::agent_tracker::{self, AgentTracker, TrackerError, TrackerEvent};
 use crate::config::{self, ConfigError};
 use crate::extension_gateway::ExtensionGateway;
 use crate::process_monitor::{self, now_ms};
@@ -67,6 +68,7 @@ pub struct DaemonCore {
     pub registry: ClientRegistry,
     pub extension_gateway: ExtensionGateway,
     next_stream_id: Arc<AtomicU32>,
+    queue_dispatch_lock: Arc<TokioMutex<()>>,
 }
 
 impl DaemonCore {
@@ -110,6 +112,7 @@ impl DaemonCore {
             registry,
             extension_gateway,
             next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
+            queue_dispatch_lock: Arc::new(TokioMutex::new(())),
         });
 
         // 桥接 1：PTY 输出字节 & 退出事件 -> AgentTracker + ClientRegistry
@@ -156,6 +159,15 @@ impl DaemonCore {
                                 "state": state,
                             }),
                         );
+                        // 当会话转入 Idle 或 Done 时，异步检查 Steering Queue 自动派发下一条排队指令
+                        if matches!(state, AgentState::Idle | AgentState::Done) {
+                            let core_queue = Arc::clone(&core_trk);
+                            tokio::spawn(async move {
+                                core_queue
+                                    .try_dispatch_next_queued_prompt(&session_id, &worktree_id)
+                                    .await;
+                            });
+                        }
                     }
                     TrackerEvent::PermissionRequested(req) => {
                         core_trk
@@ -243,6 +255,32 @@ impl DaemonCore {
         prompt: Option<&str>,
         branch_override: Option<&str>,
     ) -> Result<(Worktree, Session), CoreError> {
+        self.create_worktree_with_preset_session(
+            repo_id,
+            name,
+            base_ref,
+            agent_kind,
+            command,
+            prompt,
+            branch_override,
+            None,
+        )
+        .await
+    }
+
+    /// 创建隔离 Worktree 并启动绑定的初始 Agent 会话（支持指定 `.keel.toml` 预设 ID）
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_worktree_with_preset_session(
+        &self,
+        repo_id: &str,
+        name: &str,
+        base_ref: Option<&str>,
+        agent_kind: AgentKind,
+        command: Option<&[String]>,
+        prompt: Option<&str>,
+        branch_override: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<(Worktree, Session), CoreError> {
         let repo = self
             .store
             .get_repo(repo_id)?
@@ -290,10 +328,132 @@ impl DaemonCore {
         self.watcher.watch(&wt_path, &wt.id);
 
         let session = self
-            .spawn_session_for_worktree(&wt, &cfg, agent_kind, command, prompt)
+            .spawn_session_for_worktree_with_preset(&wt, &cfg, agent_kind, command, prompt, preset_id)
             .await?;
 
         Ok((wt, session))
+    }
+
+    /// 探测本机可用的生态 CLI Agent 与 `.keel.toml` 自定义预设
+    pub fn available_agents(&self, repo_id: Option<&str>) -> Result<Vec<AvailableAgentInfo>, CoreError> {
+        let cfg_opt = if let Some(rid) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let repo = self
+                .store
+                .get_repo(rid)?
+                .ok_or_else(|| CoreError::NotFound(format!("仓库 {rid}")))?;
+            Some(config::load_repo_config(Path::new(&repo.root_path))?)
+        } else {
+            None
+        };
+        Ok(agent_tracker::detect_available_agents(cfg_opt.as_ref()))
+    }
+
+    /// 广播 `event.queue_updated` 事件给所有在线 UDS 客户端
+    pub fn broadcast_queue_updated(&self, session_id: &str, worktree_id: &str, pending_count: usize) {
+        self.registry.broadcast_event(
+            events::QUEUE_UPDATED,
+            &serde_json::json!({
+                "session_id": session_id,
+                "worktree_id": worktree_id,
+                "pending_count": pending_count,
+            }),
+        );
+    }
+
+    /// 将指令加入会话 Steering Queue；若 `dispatch_if_idle == true` 且满足条件则立即直发
+    pub async fn enqueue_session_prompt(
+        &self,
+        session_id: &str,
+        prompt_text: &str,
+        dispatch_if_idle: bool,
+    ) -> Result<(QueuedPromptItem, bool), CoreError> {
+        if prompt_text.trim().is_empty() {
+            return Err(CoreError::Invalid("排队指令内容不能为空".to_string()));
+        }
+
+        let _guard = self.queue_dispatch_lock.lock().await;
+        let session = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("会话 {session_id}")))?;
+        let live_state = self
+            .agent_tracker
+            .get_session_state(session_id)
+            .unwrap_or(session.state);
+        let pending_count = self.store.count_pending_queue(session_id)?;
+
+        // 仅当队列当前为空、会话处于 Idle/Done 且底层进程仍存活时，允许立即派发
+        if dispatch_if_idle
+            && pending_count == 0
+            && matches!(live_state, AgentState::Idle | AgentState::Done)
+            && !self.agent_tracker.is_process_exited(session_id)
+        {
+            match self
+                .agent_tracker
+                .dispatch_prompt(session_id, prompt_text)
+                .await
+            {
+                Ok(()) => {
+                    let item = self.store.insert_dispatched_prompt(
+                        session_id,
+                        &session.worktree_id,
+                        prompt_text,
+                    )?;
+                    self.broadcast_queue_updated(session_id, &session.worktree_id, 0);
+                    return Ok((item, true));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "即时派发排队指令失败，已自动回落为入队等待 (session={session_id}): {err}"
+                    );
+                }
+            }
+        }
+
+        let item = self
+            .store
+            .enqueue_prompt(session_id, &session.worktree_id, prompt_text)?;
+        let new_pending = self.store.count_pending_queue(session_id)?;
+        self.broadcast_queue_updated(session_id, &session.worktree_id, new_pending);
+        Ok((item, false))
+    }
+
+    /// 当会话变为 `Idle` 或 `Done` 时自动弹出下一条排队指令并注入底层会话
+    pub async fn try_dispatch_next_queued_prompt(&self, session_id: &str, worktree_id: &str) {
+        let _guard = self.queue_dispatch_lock.lock().await;
+        let Some(live_state) = self.agent_tracker.get_session_state(session_id) else {
+            return;
+        };
+        if !matches!(live_state, AgentState::Idle | AgentState::Done)
+            || self.agent_tracker.is_process_exited(session_id)
+        {
+            return;
+        }
+
+        let next_item = match self.store.pop_next_pending_prompt(session_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!("读取 Steering Queue 下一条指令失败 (session={session_id}): {err}");
+                return;
+            }
+        };
+
+        if let Err(err) = self
+            .agent_tracker
+            .dispatch_prompt(session_id, &next_item.prompt_text)
+            .await
+        {
+            tracing::warn!(
+                "自动派发 Steering Queue 指令失败，已回滚为 pending (session={session_id}, item={}): {err}",
+                next_item.id
+            );
+            let _ = self.store.restore_pending_prompt(&next_item.id);
+            return;
+        }
+
+        let remaining = self.store.count_pending_queue(session_id).unwrap_or(0);
+        self.broadcast_queue_updated(session_id, worktree_id, remaining);
     }
 
     /// 在指定 Worktree 中派生并绑定新的 Agent 会话
@@ -305,6 +465,34 @@ impl DaemonCore {
         command: Option<&[String]>,
         prompt: Option<&str>,
     ) -> Result<Session, CoreError> {
+        self.spawn_session_for_worktree_with_preset(wt, cfg, agent_kind, command, prompt, None)
+            .await
+    }
+
+    /// 在指定 Worktree 中派生并绑定新的 Agent 会话（支持指定 `.keel.toml` 预设 ID）
+    pub async fn spawn_session_for_worktree_with_preset(
+        &self,
+        wt: &Worktree,
+        cfg: &KeelConfig,
+        agent_kind: AgentKind,
+        command: Option<&[String]>,
+        prompt: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<Session, CoreError> {
+        let resolved_cmd = AgentTracker::resolve_command_with_config(
+            agent_kind,
+            command,
+            None,
+            Some(cfg),
+            preset_id,
+        );
+        if resolved_cmd.is_empty() {
+            return Err(CoreError::Invalid(
+                "使用 custom Agent 时必须传入 command 或在 .keel.toml 中配置 [[agents.presets]]"
+                    .to_string(),
+            ));
+        }
+
         let session_id = format!("sess-{}", Uuid::new_v4());
         let stream_id = self.allocate_stream_id();
         let transport_mode = match agent_kind {
@@ -327,7 +515,6 @@ impl DaemonCore {
         };
         self.store.insert_session(&session)?;
 
-        let resolved_cmd = AgentTracker::resolve_default_command(agent_kind, command, None);
         let env_vars = vec![
             (cfg.ports.env_var.clone(), wt.allocated_port.to_string()),
             (

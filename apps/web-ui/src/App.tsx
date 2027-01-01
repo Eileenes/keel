@@ -51,6 +51,7 @@ export function App() {
   const [loadingBoard, setLoadingBoard] = useState(false);
   const [loadingRaces, setLoadingRaces] = useState(false);
   const [suspendingIdle, setSuspendingIdle] = useState(false);
+  const [queueVersion, setQueueVersion] = useState(0);
   const [toasts, setToasts] = useState<UiToastMessage[]>([]);
 
   const loadWorkspaceSnapshot = useCallback(async () => {
@@ -200,6 +201,21 @@ export function App() {
                 ? prev.map((r) => (r.id === updatedRace.id ? updatedRace : r))
                 : [updatedRace, ...prev];
             });
+          }
+          break;
+        }
+        case 'event.queue_updated': {
+          const sessionId = String(p.session_id ?? '');
+          const pendingCount = Number(p.pending_count ?? 0);
+          if (sessionId) {
+            setWorktrees((prev) =>
+              prev.map((item) =>
+                item.session?.id === sessionId
+                  ? { ...item, queued_prompts_count: pendingCount }
+                  : item,
+              ),
+            );
+            setQueueVersion((v) => v + 1);
           }
           break;
         }
@@ -614,6 +630,7 @@ export function App() {
             conflictReports={conflictReports}
             pendingPermissions={pendingPermissions}
             loading={loadingBoard}
+            queueVersion={queueVersion}
             onRefresh={() => void loadWorkspaceSnapshot()}
             onSuspendSession={handleSuspendSession}
             onResumeSession={handleResumeSession}

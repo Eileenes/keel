@@ -1,4 +1,4 @@
-//! Keel Daemon 核心能力全栈自动化集成测试（覆盖全部 12 项必跑验收场景）
+//! Keel Daemon 核心能力全栈自动化集成测试（覆盖全部 13 项必跑验收场景）
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,8 +22,9 @@ use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, ConflictRadarReport, DiffSide, FeedCiResult,
-    RaceStatus, SyncStrategy, VerifyStatus, WorktreeSyncResult,
+    AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, ConflictRadarReport, DiffSide,
+    FeedCiResult, QueuedPromptItem, QueuedPromptStatus, RaceStatus, SyncStrategy, VerifyStatus,
+    WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -1847,6 +1848,323 @@ async fn test_12_commit_pr_guardrails_and_feed_ci_to_agent() {
     // 确认错误路径未影响 Daemon 稳定性
     let ping = rpc_call_once(&sock_path, methods::DAEMON_PING, None).await;
     assert_eq!(ping["pong"], json!(true));
+
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 13：Steering Queue 运行中指令排队闭环与全生态 Agent 自动探测集成测试
+// =========================================================================
+#[tokio::test]
+async fn test_13_steering_queue_and_available_agents() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    // 写入包含自定义 Agent 预设的 .keel.toml
+    fs::write(
+        repo_dir.join(".keel.toml"),
+        r#"
+[[agents.presets]]
+id = "my-custom-sh"
+display_name = "自定义 Shell Agent"
+command = ["/bin/sh"]
+resume_arg = "--resume"
+"#,
+    )
+    .unwrap();
+    let add_out = Command::new("git")
+        .args(["add", ".keel.toml"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(add_out.status.success());
+    let commit_out = Command::new("git")
+        .args(["commit", "-m", "add custom agent preset"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success());
+
+    let sock_path = dir.path().join("steering-queue.sock");
+    let db_path = dir.path().join("steering-queue.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+    let core = Arc::clone(&inst.core);
+
+    // 订阅全局事件流，用于断言 event.queue_updated 推送
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 1) 调用 daemon.available_agents 验证全生态 Agent 与自定义预设探测
+    let avail_res = rpc_call_once(
+        &sock_path,
+        methods::DAEMON_AVAILABLE_AGENTS,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let agents: Vec<AvailableAgentInfo> =
+        serde_json::from_value(avail_res["agents"].clone()).expect("解析 AvailableAgentInfo 失败");
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    for expected_id in [
+        "claude",
+        "codex",
+        "gemini",
+        "opencode",
+        "aider",
+        "acp",
+        "shell",
+        "my-custom-sh",
+    ] {
+        assert!(
+            ids.contains(&expected_id),
+            "daemon.available_agents 应包含 {expected_id}，实际: {ids:?}"
+        );
+    }
+    let shell_info = agents.iter().find(|a| a.id == "shell").unwrap();
+    assert!(shell_info.installed, "本机 Shell 必须探测为已安装");
+    assert!(shell_info.resolved_path.is_some());
+    let custom_info = agents.iter().find(|a| a.id == "my-custom-sh").unwrap();
+    assert!(custom_info.is_custom);
+    assert_eq!(custom_info.kind, AgentKind::Custom);
+    assert!(custom_info.installed, "自定义预设 /bin/sh 应探测为已安装");
+
+    // 2) 启动 shell 会话并将其置于 Working 状态，连续入队 3 条指令 (A, B, C)
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-steering-queue",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "while IFS= read -r line; do echo \"PTY_RECV:$line\"; done"],
+            "prompt": "BOOT_WORKING",
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_id = wt_res["session"]["id"].as_str().unwrap().to_string();
+
+    // 确认会话处于 Working 状态
+    let sess_db = core.store.get_session(&sess_id).unwrap().unwrap();
+    assert_eq!(sess_db.state, AgentState::Working);
+
+    let q_a = rpc_call_once(
+        &sock_path,
+        methods::SESSION_QUEUE_PROMPT,
+        Some(json!({
+            "session_id": sess_id,
+            "prompt_text": "STEER_PROMPT_A",
+            "dispatch_if_idle": true,
+        })),
+    )
+    .await;
+    assert_eq!(q_a["dispatched_immediately"], json!(false));
+    let id_a = q_a["item"]["id"].as_str().unwrap().to_string();
+
+    let q_b = rpc_call_once(
+        &sock_path,
+        methods::SESSION_QUEUE_PROMPT,
+        Some(json!({
+            "session_id": sess_id,
+            "prompt_text": "STEER_PROMPT_B",
+        })),
+    )
+    .await;
+    let id_b = q_b["item"]["id"].as_str().unwrap().to_string();
+
+    let q_c = rpc_call_once(
+        &sock_path,
+        methods::SESSION_QUEUE_PROMPT,
+        Some(json!({
+            "session_id": sess_id,
+            "prompt_text": "STEER_PROMPT_C",
+        })),
+    )
+    .await;
+    let id_c = q_c["item"]["id"].as_str().unwrap().to_string();
+    assert_eq!(q_c["pending_count"], json!(3));
+
+    let list_1 = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    let items_1: Vec<QueuedPromptItem> = serde_json::from_value(list_1["items"].clone()).unwrap();
+    let prompts_1: Vec<&str> = items_1.iter().map(|i| i.prompt_text.as_str()).collect();
+    assert_eq!(
+        prompts_1,
+        vec!["STEER_PROMPT_A", "STEER_PROMPT_B", "STEER_PROMPT_C"]
+    );
+
+    // 验证 worktree.list 附带 queued_prompts_count == 3
+    let wt_list = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let wt_item = wt_list["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worktree"]["id"] == json!(wt_id))
+        .unwrap();
+    assert_eq!(wt_item["queued_prompts_count"], json!(3));
+
+    // 3) 置顶 C 为 [C, A, B]，移除 B 后剩余 [C, A]
+    let promote_res = rpc_call_once(
+        &sock_path,
+        methods::SESSION_PROMOTE_QUEUED_PROMPT,
+        Some(json!({ "id": id_c })),
+    )
+    .await;
+    let promoted: QueuedPromptItem = serde_json::from_value(promote_res["item"].clone()).unwrap();
+    assert_eq!(promoted.id, id_c);
+
+    let list_2 = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    let items_2: Vec<QueuedPromptItem> = serde_json::from_value(list_2["items"].clone()).unwrap();
+    let prompts_2: Vec<&str> = items_2.iter().map(|i| i.prompt_text.as_str()).collect();
+    assert_eq!(
+        prompts_2,
+        vec!["STEER_PROMPT_C", "STEER_PROMPT_A", "STEER_PROMPT_B"]
+    );
+
+    let rm_res = rpc_call_once(
+        &sock_path,
+        methods::SESSION_REMOVE_QUEUED_PROMPT,
+        Some(json!({ "id": id_b })),
+    )
+    .await;
+    assert_eq!(rm_res["removed"], json!(true));
+
+    let list_3 = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    let items_3: Vec<QueuedPromptItem> = serde_json::from_value(list_3["items"].clone()).unwrap();
+    let prompts_3: Vec<&str> = items_3.iter().map(|i| i.prompt_text.as_str()).collect();
+    assert_eq!(prompts_3, vec!["STEER_PROMPT_C", "STEER_PROMPT_A"]);
+
+    // 清理触发前的历史广播，确保接下来捕获得到 Stop 后的自动派发事件
+    while let Ok(Ok(Some(_))) =
+        tokio::time::timeout(Duration::from_millis(20), read_frame(&mut ev_reader)).await
+    {}
+
+    // 4) 模拟隔离 Hook 触发 Stop 事件 -> 断言 Daemon 自动弹出 C 并真实写入 PTY stdin
+    let hook_dir = PathBuf::from(format!("/tmp/keel-hooks-{sess_id}"));
+    fs::write(
+        hook_dir.join("events.jsonl"),
+        "{\"event\":\"Stop\",\"payload\":\"turn done\"}\n",
+    )
+    .unwrap();
+
+    // 等待 PTY 输出中收到 C，且剩余队列仅剩 [A]
+    let mut saw_c_in_pty = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let history =
+            String::from_utf8_lossy(&core.pty_manager.snapshot_history(&sess_id)).into_owned();
+        if history.contains("PTY_RECV:STEER_PROMPT_C") {
+            saw_c_in_pty = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_c_in_pty,
+        "Daemon 自动弹出 C 后 PTY 输出应收到 PTY_RECV:STEER_PROMPT_C"
+    );
+
+    // 确认自动派发后收到 event.queue_updated (pending_count == 1)
+    let mut saw_queue_updated = false;
+    let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < ev_deadline {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(120), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.queue_updated"
+                    && v["params"]["session_id"] == json!(sess_id)
+                    && v["params"]["pending_count"] == json!(1)
+                {
+                    saw_queue_updated = true;
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(
+        saw_queue_updated,
+        "应当收到自动弹出后的 event.queue_updated (pending_count=1) 推送事件"
+    );
+
+    let list_4 = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id, "include_history": false })),
+    )
+    .await;
+    let items_4: Vec<QueuedPromptItem> = serde_json::from_value(list_4["items"].clone()).unwrap();
+    assert_eq!(items_4.len(), 1);
+    assert_eq!(items_4[0].id, id_a);
+    assert_eq!(items_4[0].prompt_text, "STEER_PROMPT_A");
+
+    let list_hist = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id, "include_history": true })),
+    )
+    .await;
+    let hist_items: Vec<QueuedPromptItem> =
+        serde_json::from_value(list_hist["items"].clone()).unwrap();
+    let dispatched_c = hist_items.iter().find(|i| i.id == id_c).unwrap();
+    assert_eq!(dispatched_c.status, QueuedPromptStatus::Dispatched);
+    assert!(dispatched_c.dispatched_at.is_some());
+
+    // 5) 测试 session.clear_queue 清空剩余队列并返回 cleared_count == 1
+    let clear_res = rpc_call_once(
+        &sock_path,
+        methods::SESSION_CLEAR_QUEUE,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    assert_eq!(clear_res["cleared_count"], json!(1));
+
+    let list_5 = rpc_call_once(
+        &sock_path,
+        methods::SESSION_LIST_QUEUE,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    assert_eq!(list_5["pending_count"], json!(0));
+    assert!(list_5["items"].as_array().unwrap().is_empty());
 
     let _ = rpc_call_once(
         &sock_path,

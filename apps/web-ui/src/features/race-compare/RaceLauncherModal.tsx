@@ -1,8 +1,9 @@
-// 发起多 Agent 并行赛马模态弹窗组件
+// 发起多 Agent 并行赛马模态弹窗组件（动态探测本机已安装生态 CLI Agent 与自定义预设）
 import { useEffect, useState } from 'react';
 import { Check, Flag, Rocket, X } from 'lucide-react';
+import { keelBridge } from '../../lib/bridge';
 import { getAgentKindMeta } from '../../lib/format';
-import type { AgentKind, Repo } from '../../lib/types';
+import type { AgentKind, AvailableAgentInfo, Repo } from '../../lib/types';
 
 interface RaceLauncherModalProps {
   open: boolean;
@@ -17,11 +18,61 @@ interface RaceLauncherModalProps {
   }) => Promise<void>;
 }
 
-const SELECTABLE_AGENTS: { kind: AgentKind; desc: string }[] = [
-  { kind: 'claude', desc: 'Claude Code CLI · PTY 终端流' },
-  { kind: 'codex', desc: 'OpenAI Codex CLI · PTY 终端流' },
-  { kind: 'acp', desc: '通用 ACP Agent · 结构化事件流' },
-  { kind: 'shell', desc: '原生交互式 Shell Worktree' },
+const FALLBACK_AGENTS: AvailableAgentInfo[] = [
+  {
+    kind: 'claude',
+    id: 'claude',
+    display_name: 'Claude Code',
+    binary: 'claude',
+    installed: true,
+    resolved_path: null,
+    is_custom: false,
+  },
+  {
+    kind: 'codex',
+    id: 'codex',
+    display_name: 'Codex',
+    binary: 'codex',
+    installed: true,
+    resolved_path: null,
+    is_custom: false,
+  },
+  {
+    kind: 'gemini',
+    id: 'gemini',
+    display_name: 'Gemini CLI',
+    binary: 'gemini',
+    installed: false,
+    resolved_path: null,
+    is_custom: false,
+  },
+  {
+    kind: 'opencode',
+    id: 'opencode',
+    display_name: 'OpenCode',
+    binary: 'opencode',
+    installed: false,
+    resolved_path: null,
+    is_custom: false,
+  },
+  {
+    kind: 'aider',
+    id: 'aider',
+    display_name: 'Aider',
+    binary: 'aider',
+    installed: false,
+    resolved_path: null,
+    is_custom: false,
+  },
+  {
+    kind: 'acp',
+    id: 'acp',
+    display_name: 'ACP Agent',
+    binary: 'claude',
+    installed: true,
+    resolved_path: null,
+    is_custom: false,
+  },
 ];
 
 export function RaceLauncherModal({
@@ -34,7 +85,8 @@ export function RaceLauncherModal({
   const [baseRef, setBaseRef] = useState(repos[0]?.default_branch ?? 'main');
   const [promptText, setPromptText] = useState('');
   const [verifyCmd, setVerifyCmd] = useState('cargo test');
-  const [selectedAgents, setSelectedAgents] = useState<AgentKind[]>([
+  const [availableAgents, setAvailableAgents] = useState<AvailableAgentInfo[]>(FALLBACK_AGENTS);
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([
     'claude',
     'codex',
     'acp',
@@ -48,24 +100,57 @@ export function RaceLauncherModal({
     }
   }, [repos, repoId]);
 
+  // 弹窗打开或仓库切换时向 Daemon 请求探测本机可用 Agent 与 .keel.toml 自定义预设
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void keelBridge
+      .call<{ agents: AvailableAgentInfo[] }>('daemon.available_agents', {
+        repo_id: repoId || undefined,
+      })
+      .then((resp) => {
+        if (cancelled || !Array.isArray(resp.agents) || resp.agents.length === 0) {
+          return;
+        }
+        // 赛马主要对比编码 Agent，保留非 shell 的全部生态 CLI 与自定义预设
+        const raceCandidates = resp.agents.filter((a) => a.kind !== 'shell');
+        const nextList = raceCandidates.length > 0 ? raceCandidates : resp.agents;
+        setAvailableAgents(nextList);
+        setSelectedAgentIds((prev) => {
+          const valid = prev.filter((id) => nextList.some((a) => a.id === id));
+          if (valid.length > 0) return valid;
+          const installedDefaults = nextList.filter((a) => a.installed).slice(0, 2).map((a) => a.id);
+          return installedDefaults.length > 0 ? installedDefaults : [nextList[0].id];
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, repoId]);
+
   if (!open) return null;
 
-  const toggleAgent = (kind: AgentKind) => {
-    setSelectedAgents((prev) =>
-      prev.includes(kind) ? prev.filter((k) => k !== kind) : [...prev, kind],
+  const toggleAgentId = (agentId: string) => {
+    setSelectedAgentIds((prev) =>
+      prev.includes(agentId) ? prev.filter((k) => k !== agentId) : [...prev, agentId],
     );
   };
 
+  const selectedAgentsList = availableAgents.filter((a) =>
+    selectedAgentIds.includes(a.id),
+  );
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!repoId || !promptText.trim() || selectedAgents.length === 0) return;
+    if (!repoId || !promptText.trim() || selectedAgentsList.length === 0) return;
     setSubmitting(true);
     try {
       await onLaunch({
         repo_id: repoId,
         prompt_text: promptText.trim(),
         base_ref: baseRef.trim() || 'main',
-        agents: selectedAgents,
+        agents: selectedAgentsList.map((a) => a.kind),
         verify_cmd: verifyCmd.trim() || undefined,
       });
       setPromptText('');
@@ -167,35 +252,52 @@ export function RaceLauncherModal({
           {/* 参赛 Agent 选择 */}
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              勾选参赛 Agent（每个 Agent 将分配独立 Worktree 与隔离 WORKTREE_PORT）
+              勾选参赛 Agent（自动探测本机 CLI 与 .keel.toml 预设，每个 Agent 分配独立 Worktree 与隔离 WORKTREE_PORT）
             </label>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {SELECTABLE_AGENTS.map((item) => {
-                const active = selectedAgents.includes(item.kind);
+              {availableAgents.map((item) => {
+                const active = selectedAgentIds.includes(item.id);
                 const meta = getAgentKindMeta(item.kind);
                 return (
                   <button
-                    key={item.kind}
+                    key={item.id}
                     type="button"
-                    onClick={() => toggleAgent(item.kind)}
+                    onClick={() => toggleAgentId(item.id)}
+                    title={item.resolved_path ?? `可执行命令: ${item.binary}`}
                     className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition ${
                       active
                         ? 'border-emerald-500/45 bg-emerald-950/25'
                         : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-700'
                     }`}
                   >
-                    <div>
-                      <span
-                        className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-                      >
-                        {meta.label}
-                      </span>
-                      <div className="mt-1 text-[11px] text-zinc-400">
-                        {item.desc}
+                    <div className="min-w-0 pr-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
+                        >
+                          {item.display_name}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                            item.installed
+                              ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                              : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                          }`}
+                        >
+                          {item.installed ? '已安装' : '未安装'}
+                        </span>
+                        {item.is_custom && (
+                          <span className="rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1 py-0.5 text-[9px] text-fuchsia-300">
+                            预设
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[10px] text-zinc-400">
+                        {item.resolved_path ?? `CLI: ${item.binary}`}
                       </div>
                     </div>
                     <span
-                      className={`flex h-5 w-5 items-center justify-center rounded-md border ${
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
                         active
                           ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
                           : 'border-zinc-700 bg-zinc-950 text-transparent'
@@ -226,7 +328,7 @@ export function RaceLauncherModal({
 
         <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/50 px-5 py-3.5">
           <span className="text-[11px] text-zinc-400">
-            已选择 {selectedAgents.length} 路并行隔离 Worktree
+            已选择 {selectedAgentsList.length} 路并行隔离 Worktree
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -239,7 +341,7 @@ export function RaceLauncherModal({
             <button
               type="submit"
               disabled={
-                submitting || !promptText.trim() || selectedAgents.length === 0
+                submitting || !promptText.trim() || selectedAgentsList.length === 0
               }
               className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-4 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-45"
             >

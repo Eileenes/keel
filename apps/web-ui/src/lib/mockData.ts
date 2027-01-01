@@ -3,10 +3,12 @@
 
 import type {
   AgentKind,
+  AvailableAgentInfo,
   CiCheckItem,
   ConflictRadarReport,
   DaemonInfo,
   DispatchAnnotationsResponse,
+  EnqueuePromptResult,
   FeedCiResult,
   GitDiffResponse,
   GlobalMemorySummary,
@@ -17,6 +19,7 @@ import type {
   PickWinnerResponse,
   PrChecksResult,
   PrCreateResult,
+  QueuedPromptItem,
   RaceGroup,
   Repo,
   ReviewAnnotation,
@@ -815,6 +818,99 @@ class KeelMockEngine {
   private ciChecksByWorktree = new Map<string, PrChecksResult>();
   private prSeq = 142;
 
+  /** Mock 生态 CLI Agent 探测数据 */
+  private availableAgentsList: AvailableAgentInfo[] = [
+    {
+      kind: 'claude',
+      id: 'claude',
+      display_name: 'Claude Code',
+      binary: 'claude',
+      installed: true,
+      resolved_path: '/opt/homebrew/bin/claude',
+      is_custom: false,
+    },
+    {
+      kind: 'codex',
+      id: 'codex',
+      display_name: 'Codex',
+      binary: 'codex',
+      installed: true,
+      resolved_path: '/opt/homebrew/bin/codex',
+      is_custom: false,
+    },
+    {
+      kind: 'gemini',
+      id: 'gemini',
+      display_name: 'Gemini CLI',
+      binary: 'gemini',
+      installed: true,
+      resolved_path: '/opt/homebrew/bin/gemini',
+      is_custom: false,
+    },
+    {
+      kind: 'opencode',
+      id: 'opencode',
+      display_name: 'OpenCode',
+      binary: 'opencode',
+      installed: false,
+      resolved_path: null,
+      is_custom: false,
+    },
+    {
+      kind: 'aider',
+      id: 'aider',
+      display_name: 'Aider',
+      binary: 'aider',
+      installed: true,
+      resolved_path: '/Users/dev/.local/bin/aider',
+      is_custom: false,
+    },
+    {
+      kind: 'acp',
+      id: 'acp',
+      display_name: 'ACP Agent',
+      binary: 'claude',
+      installed: true,
+      resolved_path: '/opt/homebrew/bin/claude',
+      is_custom: false,
+    },
+    {
+      kind: 'shell',
+      id: 'shell',
+      display_name: 'Shell',
+      binary: '/bin/zsh',
+      installed: true,
+      resolved_path: '/bin/zsh',
+      is_custom: false,
+    },
+  ];
+
+  /** Mock Steering Queue 排队指令存储（按 session_id 映射） */
+  private queueBySession: Record<string, QueuedPromptItem[]> = {
+    'sess-claude-01': [
+      {
+        id: 'q-mock-1',
+        session_id: 'sess-claude-01',
+        worktree_id: 'wt-auth-refactor',
+        prompt_text: '补充 UID 校验失败路径的集成测试并跑通 cargo clippy',
+        position: 1,
+        status: 'pending',
+        created_at: now - 1000 * 55,
+        dispatched_at: null,
+      },
+      {
+        id: 'q-mock-2',
+        session_id: 'sess-claude-01',
+        worktree_id: 'wt-auth-refactor',
+        prompt_text: '检查权限位设置后创建 Draft PR 并回传链接',
+        position: 2,
+        status: 'pending',
+        created_at: now - 1000 * 30,
+        dispatched_at: null,
+      },
+    ],
+  };
+
   /** 构建高仿真默认 CI 检查列表（默认包含 2 个通过 + 1 个失败，方便体验一键回灌修复） */
   private ensureMockChecks(worktreeId: string): PrChecksResult {
     const existing = this.ciChecksByWorktree.get(worktreeId);
@@ -992,6 +1088,23 @@ class KeelMockEngine {
       case 'daemon.info':
         return { ...this.daemonInfo };
 
+      case 'daemon.available_agents': {
+        const repoId = typeof params.repo_id === 'string' ? params.repo_id : undefined;
+        const agents = structuredClone(this.availableAgentsList);
+        if (repoId === 'repo-keel') {
+          agents.push({
+            kind: 'custom',
+            id: 'keel-reviewer',
+            display_name: 'Keel Custom Reviewer',
+            binary: 'aider',
+            installed: true,
+            resolved_path: '/Users/dev/.local/bin/aider',
+            is_custom: true,
+          });
+        }
+        return { agents };
+      }
+
       case 'repo.list':
         return { repos: [...this.repos] };
 
@@ -1012,6 +1125,11 @@ class KeelMockEngine {
             clone.open_annotations_count = (
               this.annotationsByWorktree[item.worktree.id] ?? []
             ).filter((ann) => ann.status === 'open').length;
+            clone.queued_prompts_count = item.session
+              ? (this.queueBySession[item.session.id] ?? []).filter(
+                  (q) => q.status === 'pending',
+                ).length
+              : 0;
             return clone;
           });
         return { worktrees: list };
@@ -1060,6 +1178,157 @@ class KeelMockEngine {
           this.emit('event.global_memory', this.computeGlobalMemory());
         }
         return { resumed: true };
+      }
+
+      case 'session.queue_prompt': {
+        const sessionId = String(params.session_id ?? '');
+        const promptText = String(params.prompt_text ?? '').trim();
+        const dispatchIfIdle = Boolean(params.dispatch_if_idle);
+        const target = this.worktrees.find((w) => w.session?.id === sessionId);
+        if (!target?.session) {
+          throw new Error(`未找到会话 ${sessionId}`);
+        }
+        if (!promptText) {
+          throw new Error('排队指令不能为空');
+        }
+        const list = this.queueBySession[sessionId] ?? [];
+        const pendingList = list.filter((q) => q.status === 'pending');
+        const isIdleOrDone =
+          target.session.state === 'idle' || target.session.state === 'done';
+        const maxPos = list.reduce((m, q) => Math.max(m, q.position), 0);
+
+        if (dispatchIfIdle && pendingList.length === 0 && isIdleOrDone) {
+          const item: QueuedPromptItem = {
+            id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            session_id: sessionId,
+            worktree_id: target.worktree.id,
+            prompt_text: promptText,
+            position: maxPos + 1,
+            status: 'dispatched',
+            created_at: Date.now(),
+            dispatched_at: Date.now(),
+          };
+          list.push(item);
+          this.queueBySession[sessionId] = list;
+          target.session.state = 'working';
+          target.session.updated_at = Date.now();
+          this.emit('event.agent_state', {
+            session_id: sessionId,
+            worktree_id: target.worktree.id,
+            state: 'working',
+          });
+          this.emit('event.queue_updated', {
+            session_id: sessionId,
+            worktree_id: target.worktree.id,
+            pending_count: 0,
+          });
+          const res: EnqueuePromptResult = {
+            item: structuredClone(item),
+            dispatched_immediately: true,
+            pending_count: 0,
+          };
+          return res;
+        }
+
+        const item: QueuedPromptItem = {
+          id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          session_id: sessionId,
+          worktree_id: target.worktree.id,
+          prompt_text: promptText,
+          position: Math.max(0, maxPos) + 1,
+          status: 'pending',
+          created_at: Date.now(),
+          dispatched_at: null,
+        };
+        list.push(item);
+        this.queueBySession[sessionId] = list;
+        const pendingCount = list.filter((q) => q.status === 'pending').length;
+        this.emit('event.queue_updated', {
+          session_id: sessionId,
+          worktree_id: target.worktree.id,
+          pending_count: pendingCount,
+        });
+        const res: EnqueuePromptResult = {
+          item: structuredClone(item),
+          dispatched_immediately: false,
+          pending_count: pendingCount,
+        };
+        return res;
+      }
+
+      case 'session.list_queue': {
+        const sessionId = String(params.session_id ?? '');
+        const includeHistory = Boolean(params.include_history);
+        const list = this.queueBySession[sessionId] ?? [];
+        const sorted = [...list]
+          .filter((q) => includeHistory || q.status === 'pending')
+          .sort((a, b) => a.position - b.position || a.created_at - b.created_at);
+        const pendingCount = list.filter((q) => q.status === 'pending').length;
+        return {
+          items: structuredClone(sorted),
+          pending_count: pendingCount,
+        };
+      }
+
+      case 'session.remove_queued_prompt': {
+        const id = String(params.id ?? '');
+        for (const [sid, list] of Object.entries(this.queueBySession)) {
+          const item = list.find((q) => q.id === id && q.status === 'pending');
+          if (item) {
+            item.status = 'cancelled';
+            const pendingCount = list.filter((q) => q.status === 'pending').length;
+            this.emit('event.queue_updated', {
+              session_id: sid,
+              worktree_id: item.worktree_id,
+              pending_count: pendingCount,
+            });
+            return { removed: true };
+          }
+        }
+        return { removed: false };
+      }
+
+      case 'session.promote_queued_prompt': {
+        const id = String(params.id ?? '');
+        for (const [sid, list] of Object.entries(this.queueBySession)) {
+          const item = list.find((q) => q.id === id && q.status === 'pending');
+          if (item) {
+            const minPos = list
+              .filter((q) => q.status === 'pending')
+              .reduce((m, q) => Math.min(m, q.position), 0);
+            item.position = minPos - 1;
+            const pendingCount = list.filter((q) => q.status === 'pending').length;
+            this.emit('event.queue_updated', {
+              session_id: sid,
+              worktree_id: item.worktree_id,
+              pending_count: pendingCount,
+            });
+            return { item: structuredClone(item) };
+          }
+        }
+        throw new Error(`未找到待发送排队指令 ${id}`);
+      }
+
+      case 'session.clear_queue': {
+        const sessionId = String(params.session_id ?? '');
+        const list = this.queueBySession[sessionId] ?? [];
+        let cleared = 0;
+        let worktreeId = '';
+        for (const item of list) {
+          if (item.status === 'pending') {
+            item.status = 'cancelled';
+            cleared += 1;
+            worktreeId = item.worktree_id;
+          }
+        }
+        if (cleared > 0) {
+          this.emit('event.queue_updated', {
+            session_id: sessionId,
+            worktree_id: worktreeId,
+            pending_count: 0,
+          });
+        }
+        return { cleared_count: cleared };
       }
 
       case 'git.diff': {

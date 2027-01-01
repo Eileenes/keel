@@ -236,6 +236,21 @@ export function getAgentKindMeta(kind: AgentKind): {
         label: 'Codex CLI',
         badgeClass: 'bg-emerald-500/12 text-emerald-200 border-emerald-500/25',
       };
+    case 'gemini':
+      return {
+        label: 'Gemini CLI',
+        badgeClass: 'bg-indigo-500/12 text-indigo-200 border-indigo-500/25',
+      };
+    case 'opencode':
+      return {
+        label: 'OpenCode',
+        badgeClass: 'bg-teal-500/12 text-teal-200 border-teal-500/25',
+      };
+    case 'aider':
+      return {
+        label: 'Aider',
+        badgeClass: 'bg-purple-500/12 text-purple-200 border-purple-500/25',
+      };
     case 'acp':
       return {
         label: 'ACP Agent',
@@ -245,6 +260,11 @@ export function getAgentKindMeta(kind: AgentKind): {
       return {
         label: 'Shell',
         badgeClass: 'bg-zinc-700/40 text-zinc-200 border-zinc-600/50',
+      };
+    case 'custom':
+      return {
+        label: '自定义 Agent',
+        badgeClass: 'bg-fuchsia-500/12 text-fuchsia-200 border-fuchsia-500/25',
       };
   }
 }

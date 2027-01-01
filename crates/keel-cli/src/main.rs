@@ -17,8 +17,8 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, ConflictRadarReport, FeedCiResult, PrChecksResult, PrCreateResult, SyncStrategy,
-    WorktreeSyncResult,
+    AgentKind, AvailableAgentInfo, ConflictRadarReport, FeedCiResult, PrChecksResult,
+    PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
@@ -97,6 +97,17 @@ enum Commands {
         #[command(subcommand)]
         action: RaceAction,
     },
+    /// 探测并展示本机可用生态 CLI Agent 与 .keel.toml 自定义预设
+    Agents {
+        /// 可选按仓库 ID 读取 .keel.toml 自定义预设
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// 管理运行中会话的 Steering Queue 排队指令（add / ls / promote / rm / clear）
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
     /// 安全基线检查（UDS 0o600 权限与 0 监听端口验证）
@@ -146,8 +157,12 @@ enum RepoAction {
 enum CliAgentKind {
     Claude,
     Codex,
+    Gemini,
+    Opencode,
+    Aider,
     Acp,
     Shell,
+    Custom,
 }
 
 impl From<CliAgentKind> for AgentKind {
@@ -155,8 +170,12 @@ impl From<CliAgentKind> for AgentKind {
         match value {
             CliAgentKind::Claude => AgentKind::Claude,
             CliAgentKind::Codex => AgentKind::Codex,
+            CliAgentKind::Gemini => AgentKind::Gemini,
+            CliAgentKind::Opencode => AgentKind::Opencode,
+            CliAgentKind::Aider => AgentKind::Aider,
             CliAgentKind::Acp => AgentKind::Acp,
             CliAgentKind::Shell => AgentKind::Shell,
+            CliAgentKind::Custom => AgentKind::Custom,
         }
     }
 }
@@ -202,6 +221,9 @@ enum WtAction {
         /// 启动后自动注入的初始提示词
         #[arg(long)]
         prompt: Option<String>,
+        /// 使用 `--agent custom` 时可选指定 `.keel.toml` 预设 ID
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// 归档清理 Worktree（默认清理 PGID 整棵进程树）
     Archive {
@@ -303,7 +325,7 @@ struct RaceCreateArgs {
     /// 统一下发给各参赛 Agent 的提示词
     #[arg(long)]
     prompt: String,
-    /// 逗号分隔参赛 Agent 列表（如 claude,codex）
+    /// 逗号分隔参赛 Agent 列表（如 claude,codex,gemini,opencode,aider）
     #[arg(long, value_delimiter = ',', value_enum, required = true)]
     agents: Vec<CliAgentKind>,
     /// 基准分支名
@@ -312,6 +334,43 @@ struct RaceCreateArgs {
     /// 自动验收命令
     #[arg(long)]
     verify: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueAction {
+    /// 将新指令加入会话排队队列（传 `--now` 时若空闲立即派发）
+    Add {
+        /// 目标会话 ID
+        session_id: String,
+        /// 提示词文本
+        prompt: String,
+        /// 若会话当前空闲/已完成且队列为空，立即直发执行
+        #[arg(long)]
+        now: bool,
+    },
+    /// 查看指定会话的排队指令列表
+    Ls {
+        /// 目标会话 ID
+        session_id: String,
+        /// 包含已派发与已取消的历史记录
+        #[arg(long)]
+        history: bool,
+    },
+    /// 将指定排队项置顶为下一条优先执行
+    Promote {
+        /// 排队项 ID
+        item_id: String,
+    },
+    /// 从队列中移除指定排队项
+    Rm {
+        /// 排队项 ID
+        item_id: String,
+    },
+    /// 清空指定会话全部待发送排队指令
+    Clear {
+        /// 目标会话 ID
+        session_id: String,
+    },
 }
 
 /// 终端 Raw Mode 守护结构体，确保任何路径退出都能恢复原始终端状态
@@ -458,6 +517,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                 agent,
                 base,
                 prompt,
+                preset,
             } => {
                 let agent_kind: AgentKind = agent.into();
                 let res = rpc_call(
@@ -469,6 +529,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                         "base_ref": base,
                         "agent_kind": agent_kind,
                         "prompt": prompt,
+                        "preset_id": preset,
                     })),
                 )
                 .await?;
@@ -772,6 +833,145 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                     res["archived_worktree_ids"]
                 );
                 print_race(&res["race"]);
+                Ok(())
+            }
+        },
+        Commands::Agents { repo } => {
+            let params = repo.map(|id| json!({ "repo_id": id }));
+            let res = rpc_call(socket_path, methods::DAEMON_AVAILABLE_AGENTS, params).await?;
+            let agents: Vec<AvailableAgentInfo> =
+                serde_json::from_value(res["agents"].clone())
+                    .map_err(|e| format!("解析可用 Agent 列表失败: {e}"))?;
+            if agents.is_empty() {
+                println!("未探测到任何 Agent。");
+                return Ok(());
+            }
+            println!(
+                "{:<16} {:<10} {:<20} {:<10} {:<8} 路径",
+                "ID", "类型", "展示名称", "安装状态", "来源"
+            );
+            for a in agents {
+                let kind_str = serde_json::to_value(a.kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| "-".to_string());
+                let status_str = if a.installed { "已安装" } else { "未安装" };
+                let source_str = if a.is_custom { "预设" } else { "内置" };
+                let path_str = a.resolved_path.as_deref().unwrap_or("-");
+                println!(
+                    "{:<16} {:<10} {:<20} {:<10} {:<8} {}",
+                    a.id, kind_str, a.display_name, status_str, source_str, path_str
+                );
+            }
+            Ok(())
+        }
+        Commands::Queue { action } => match action {
+            QueueAction::Add {
+                session_id,
+                prompt,
+                now,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::SESSION_QUEUE_PROMPT,
+                    Some(json!({
+                        "session_id": session_id,
+                        "prompt_text": prompt,
+                        "dispatch_if_idle": now,
+                    })),
+                )
+                .await?;
+                let item: QueuedPromptItem = serde_json::from_value(res["item"].clone())
+                    .map_err(|e| format!("解析排队项失败: {e}"))?;
+                let immediate = res["dispatched_immediately"].as_bool().unwrap_or(false);
+                let pending_count = res["pending_count"].as_u64().unwrap_or(0);
+                if immediate {
+                    println!(
+                        "会话当前空闲，已立即派发指令 (id={}, pending_count={})",
+                        item.id, pending_count
+                    );
+                } else {
+                    println!(
+                        "已入队 Steering Queue (id={}, position={}, pending_count={}): {}",
+                        item.id, item.position, pending_count, item.prompt_text
+                    );
+                }
+                Ok(())
+            }
+            QueueAction::Ls {
+                session_id,
+                history,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::SESSION_LIST_QUEUE,
+                    Some(json!({
+                        "session_id": session_id,
+                        "include_history": history,
+                    })),
+                )
+                .await?;
+                let items: Vec<QueuedPromptItem> = serde_json::from_value(res["items"].clone())
+                    .map_err(|e| format!("解析排队列表失败: {e}"))?;
+                let pending_count = res["pending_count"].as_u64().unwrap_or(0);
+                println!("=== Steering Queue | session={session_id} | 待发送: {pending_count} ===");
+                if items.is_empty() {
+                    println!("  （队列为空）");
+                    return Ok(());
+                }
+                println!("{:<40} {:<8} {:<12} 指令内容", "ID", "序号", "状态");
+                for item in items {
+                    let st = serde_json::to_value(item.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "{:<40} {:<8} {:<12} {}",
+                        item.id, item.position, st, item.prompt_text
+                    );
+                }
+                Ok(())
+            }
+            QueueAction::Promote { item_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::SESSION_PROMOTE_QUEUED_PROMPT,
+                    Some(json!({ "id": item_id })),
+                )
+                .await?;
+                let item: QueuedPromptItem = serde_json::from_value(res["item"].clone())
+                    .map_err(|e| format!("解析置顶结果失败: {e}"))?;
+                println!(
+                    "已置顶指令 id={} (new_position={}): {}",
+                    item.id, item.position, item.prompt_text
+                );
+                Ok(())
+            }
+            QueueAction::Rm { item_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::SESSION_REMOVE_QUEUED_PROMPT,
+                    Some(json!({ "id": item_id })),
+                )
+                .await?;
+                let removed = res["removed"].as_bool().unwrap_or(false);
+                println!(
+                    "移除结果: {}",
+                    if removed { "已从队列取消" } else { "未找到待发送排队项" }
+                );
+                Ok(())
+            }
+            QueueAction::Clear { session_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::SESSION_CLEAR_QUEUE,
+                    Some(json!({ "session_id": session_id })),
+                )
+                .await?;
+                println!(
+                    "已清空会话 {session_id} 队列，清理条数: {}",
+                    res["cleared_count"].as_u64().unwrap_or(0)
+                );
                 Ok(())
             }
         },

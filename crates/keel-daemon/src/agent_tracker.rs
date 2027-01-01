@@ -24,8 +24,8 @@ use keel_protocol::acp::{
     SessionPromptParams, SessionUpdateNotification,
 };
 use keel_protocol::{
-    AgentKind, AgentState, PermissionDecision, PermissionRequest, RpcId, RpcRequest, RpcResponse,
-    TransportMode,
+    AgentKind, AgentState, AvailableAgentInfo, KeelConfig, PermissionDecision, PermissionRequest,
+    RpcId, RpcRequest, RpcResponse, TransportMode,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -117,6 +117,7 @@ struct TrackedSession {
     has_seen_meaningful_output: bool,
     last_permission_prompt_sig: Option<String>,
     suspending: bool,
+    exited: bool,
     vt_parser: vt100::Parser<OscCollector>,
     osc_queue: Arc<Mutex<Vec<OscNotification>>>,
     acp_handle: Option<Arc<AcpRuntimeHandle>>,
@@ -207,11 +208,22 @@ impl AgentTracker {
         });
     }
 
-    /// 解析默认启动命令
+    /// 解析默认启动命令（向后兼容接口）
     pub fn resolve_default_command(
         agent_kind: AgentKind,
         custom_command: Option<&[String]>,
         resume_token: Option<&str>,
+    ) -> Vec<String> {
+        Self::resolve_command_with_config(agent_kind, custom_command, resume_token, None, None)
+    }
+
+    /// 结合 `.keel.toml` 自定义预设解析 Agent 启动命令
+    pub fn resolve_command_with_config(
+        agent_kind: AgentKind,
+        custom_command: Option<&[String]>,
+        resume_token: Option<&str>,
+        repo_config: Option<&KeelConfig>,
+        preset_id: Option<&str>,
     ) -> Vec<String> {
         if let Some(cmd) = custom_command {
             if !cmd.is_empty() {
@@ -227,12 +239,57 @@ impl AgentTracker {
                 }
             }
             AgentKind::Codex => vec!["codex".to_string()],
+            AgentKind::Gemini => vec!["gemini".to_string()],
+            AgentKind::Opencode => vec!["opencode".to_string()],
+            AgentKind::Aider => vec!["aider".to_string()],
             AgentKind::Acp => vec!["claude".to_string(), "--acp".to_string()],
             AgentKind::Shell => {
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
                 vec![shell]
             }
+            AgentKind::Custom => {
+                if let Some(cfg) = repo_config {
+                    let matched = preset_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|pid| cfg.agents.presets.iter().find(|p| p.id == pid))
+                        .or_else(|| cfg.agents.presets.first());
+                    if let Some(preset) = matched {
+                        if !preset.command.is_empty() {
+                            let mut cmd = preset.command.clone();
+                            if let (Some(tok), Some(arg)) =
+                                (resume_token, preset.resume_arg.as_deref())
+                            {
+                                let trimmed_arg = arg.trim();
+                                if !trimmed_arg.is_empty() {
+                                    cmd.push(trimmed_arg.to_string());
+                                    cmd.push(tok.to_string());
+                                }
+                            }
+                            return cmd;
+                        }
+                    }
+                }
+                Vec::new()
+            }
         }
+    }
+
+    /// 探测本机 `$PATH` 中已安装的生态 CLI Agent 及 `.keel.toml` 自定义预设
+    pub fn detect_available_agents(repo_config: Option<&KeelConfig>) -> Vec<AvailableAgentInfo> {
+        detect_available_agents(repo_config)
+    }
+
+    /// 查询内存追踪器中会话当前的实时状态
+    pub fn get_session_state(&self, session_id: &str) -> Option<AgentState> {
+        let map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+        map.get(session_id).map(|s| s.state)
+    }
+
+    /// 判断会话底层子进程是否已经真实退出（用于避免向已退出进程写 PTY stdin）
+    pub fn is_process_exited(&self, session_id: &str) -> bool {
+        let map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+        map.get(session_id).map(|s| s.exited).unwrap_or(true)
     }
 
     /// 为指定会话创建隔离临时 Hook 目录 `/tmp/keel-hooks-<session_id>/`（绝不接触 `$HOME/.claude`）
@@ -329,6 +386,7 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
             has_seen_meaningful_output: false,
             last_permission_prompt_sig: None,
             suspending: false,
+            exited: false,
             vt_parser,
             osc_queue,
             acp_handle: None,
@@ -378,9 +436,12 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
             }
         };
 
+        let current_state = self
+            .get_session_state(session_id)
+            .unwrap_or(AgentState::Starting);
         let _ = self.store.update_session_state(
             session_id,
-            AgentState::Starting,
+            current_state,
             pgid,
             now_ms(),
         );
@@ -857,8 +918,13 @@ printf '{"event":"%s","payload":"%s"}\n' "$EVENT_NAME" "$(printf '%s' "$PAYLOAD"
     /// 处理进程退出事件（仅当不是主动休眠引起时切换至 `Done` 或 `Error`）
     pub fn on_process_exited(&self, session_id: &str, exit_code: Option<i32>) {
         let is_suspending = {
-            let map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
-            map.get(session_id).map(|s| s.suspending).unwrap_or(false)
+            let mut map = self.sessions.lock().expect("Tracker sessions 锁已中毒");
+            if let Some(s) = map.get_mut(session_id) {
+                s.exited = true;
+                s.suspending
+            } else {
+                false
+            }
         };
         if is_suspending {
             return;
@@ -1345,4 +1411,127 @@ fn is_permission_prompt_tail(lower: &str) -> bool {
         || lower.contains("[y/n]")
         || lower.contains("(y/n)")
         || lower.contains("[y/n/a]")
+}
+
+/// 探测本机 `$PATH` 中已安装的编程 Agent CLI 与 `.keel.toml` 自定义预设
+pub fn detect_available_agents(repo_config: Option<&KeelConfig>) -> Vec<AvailableAgentInfo> {
+    let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let mut list = Vec::with_capacity(8);
+
+    // 内置生态 CLI Agent（按展示优先级依次探测）
+    let builtin_specs: [(AgentKind, &str, &str, &str); 5] = [
+        (AgentKind::Claude, "claude", "Claude Code", "claude"),
+        (AgentKind::Codex, "codex", "Codex", "codex"),
+        (AgentKind::Gemini, "gemini", "Gemini CLI", "gemini"),
+        (AgentKind::Opencode, "opencode", "OpenCode", "opencode"),
+        (AgentKind::Aider, "aider", "Aider", "aider"),
+    ];
+    for (kind, id, display_name, binary) in builtin_specs {
+        let resolved_path = find_executable_in_path(binary);
+        list.push(AvailableAgentInfo {
+            kind,
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            binary: binary.to_string(),
+            installed: resolved_path.is_some(),
+            resolved_path,
+            is_custom: false,
+        });
+    }
+
+    // ACP 结构化协议代理（优先匹配 claude --acp，若独立提供 acp 二进制亦可探测）
+    let acp_resolved = find_executable_in_path("claude").or_else(|| find_executable_in_path("acp"));
+    let acp_binary = if find_executable_in_path("acp").is_some()
+        && find_executable_in_path("claude").is_none()
+    {
+        "acp"
+    } else {
+        "claude"
+    };
+    list.push(AvailableAgentInfo {
+        kind: AgentKind::Acp,
+        id: "acp".to_string(),
+        display_name: "ACP Agent".to_string(),
+        binary: acp_binary.to_string(),
+        installed: acp_resolved.is_some(),
+        resolved_path: acp_resolved,
+        is_custom: false,
+    });
+
+    // 原生 Shell 终端
+    let shell_resolved =
+        find_executable_in_path(&shell_bin).or_else(|| find_executable_in_path("/bin/sh"));
+    list.push(AvailableAgentInfo {
+        kind: AgentKind::Shell,
+        id: "shell".to_string(),
+        display_name: "Shell".to_string(),
+        binary: shell_bin,
+        installed: shell_resolved.is_some(),
+        resolved_path: shell_resolved,
+        is_custom: false,
+    });
+
+    // `.keel.toml` 中配置的自定义 Agent 预设
+    if let Some(cfg) = repo_config {
+        for preset in &cfg.agents.presets {
+            let binary = preset.command.first().cloned().unwrap_or_default();
+            let resolved_path = find_executable_in_path(&binary);
+            list.push(AvailableAgentInfo {
+                kind: AgentKind::Custom,
+                id: preset.id.clone(),
+                display_name: preset.display_name.clone(),
+                binary,
+                installed: resolved_path.is_some(),
+                resolved_path,
+                is_custom: true,
+            });
+        }
+    }
+
+    list
+}
+
+/// 在 `$PATH`（或直接路径）中查找具有可执行权限的常规文件并返回绝对路径
+fn find_executable_in_path(binary: &str) -> Option<String> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.contains('/') {
+        let path = Path::new(trimmed);
+        if is_executable_file(path) {
+            return Some(to_absolute_path_string(path));
+        }
+        return None;
+    }
+
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(to_absolute_path_string(&candidate));
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    (meta.permissions().mode() & 0o111) != 0
+}
+
+fn to_absolute_path_string(path: &Path) -> String {
+    if path.is_absolute() {
+        path.to_string_lossy().into_owned()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path).to_string_lossy().into_owned()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
 }

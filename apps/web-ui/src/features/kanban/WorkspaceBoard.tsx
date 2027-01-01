@@ -1,7 +1,8 @@
-// 工作区看板视图：全局内存账单 + 权限审批高优横幅 + 四列 Agent Worktree 状态看板
-import { useMemo, useState } from 'react';
+// 工作区看板视图：全局内存账单 + 权限审批高优横幅 + 四列 Agent Worktree 状态看板 + Steering Queue 迷你队列抽屉
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,17 +11,21 @@ import {
   GitBranch,
   GitCompare,
   GitMerge,
+  ListOrdered,
   MessageSquare,
   Pause,
   Play,
   Radar,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   Terminal,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
+import { keelBridge } from '../../lib/bridge';
 import {
   formatBytes,
   formatRelativeTime,
@@ -30,9 +35,11 @@ import {
 import type {
   AgentState,
   ConflictRadarReport,
+  EnqueuePromptResult,
   GlobalMemorySummary,
   PermissionDecision,
   PermissionRequest,
+  QueuedPromptItem,
   Repo,
   SyncStrategy,
   WorktreeFileConflict,
@@ -47,6 +54,7 @@ interface WorkspaceBoardProps {
   conflictReports: ConflictRadarReport[];
   pendingPermissions: PermissionRequest[];
   loading: boolean;
+  queueVersion?: number;
   onRefresh: () => void;
   onSuspendSession: (sessionId: string) => Promise<void>;
   onResumeSession: (sessionId: string) => Promise<void>;
@@ -105,6 +113,7 @@ export function WorkspaceBoard({
   conflictReports,
   pendingPermissions,
   loading,
+  queueVersion = 0,
   onRefresh,
   onSuspendSession,
   onResumeSession,
@@ -119,6 +128,109 @@ export function WorkspaceBoard({
   const [busySyncWtId, setBusySyncWtId] = useState<string | null>(null);
   const [busyPermissionId, setBusyPermissionId] = useState<string | null>(null);
   const [expandedProcessWt, setExpandedProcessWt] = useState<Record<string, boolean>>({});
+  const [expandedQueueSession, setExpandedQueueSession] = useState<Record<string, boolean>>({});
+  const [queueItemsBySession, setQueueItemsBySession] = useState<
+    Record<string, QueuedPromptItem[]>
+  >({});
+  const [queueDraftBySession, setQueueDraftBySession] = useState<Record<string, string>>({});
+  const [busyQueueSessionId, setBusyQueueSessionId] = useState<string | null>(null);
+
+  const loadSessionQueue = useCallback(async (sessionId: string) => {
+    try {
+      const resp = await keelBridge.call<{ items: QueuedPromptItem[] }>('session.list_queue', {
+        session_id: sessionId,
+        include_history: false,
+      });
+      setQueueItemsBySession((prev) => ({ ...prev, [sessionId]: resp.items }));
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '加载 Steering Queue 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    }
+  }, []);
+
+  // 收到服务端 event.queue_updated 时刷新已展开卡片的队列明细
+  useEffect(() => {
+    const openSessionIds = Object.entries(expandedQueueSession)
+      .filter(([, isOpen]) => isOpen)
+      .map(([sid]) => sid);
+    for (const sid of openSessionIds) {
+      void loadSessionQueue(sid);
+    }
+  }, [queueVersion, expandedQueueSession, loadSessionQueue]);
+
+  const handleToggleQueueDrawer = (sessionId: string) => {
+    const nextOpen = !expandedQueueSession[sessionId];
+    setExpandedQueueSession((prev) => ({ ...prev, [sessionId]: nextOpen }));
+    if (nextOpen) {
+      void loadSessionQueue(sessionId);
+    }
+  };
+
+  const handleEnqueuePrompt = async (sessionId: string) => {
+    const text = (queueDraftBySession[sessionId] ?? '').trim();
+    if (!text) return;
+    setBusyQueueSessionId(sessionId);
+    try {
+      const res = await keelBridge.call<EnqueuePromptResult>('session.queue_prompt', {
+        session_id: sessionId,
+        prompt_text: text,
+        dispatch_if_idle: true,
+      });
+      setQueueDraftBySession((prev) => ({ ...prev, [sessionId]: '' }));
+      await loadSessionQueue(sessionId);
+      onRefresh();
+      keelBridge.notifyToast({
+        title: res.dispatched_immediately ? '会话空闲，已立即发送指令' : '已加入 Steering Queue',
+        detail: res.dispatched_immediately
+          ? text
+          : `当前待发送队列共 ${res.pending_count} 条`,
+        tone: res.dispatched_immediately ? 'success' : 'info',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '排队指令提交失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setBusyQueueSessionId(null);
+    }
+  };
+
+  const handlePromoteQueueItem = async (sessionId: string, itemId: string) => {
+    setBusyQueueSessionId(sessionId);
+    try {
+      await keelBridge.call('session.promote_queued_prompt', { id: itemId });
+      await loadSessionQueue(sessionId);
+    } finally {
+      setBusyQueueSessionId(null);
+    }
+  };
+
+  const handleRemoveQueueItem = async (sessionId: string, itemId: string) => {
+    setBusyQueueSessionId(sessionId);
+    try {
+      await keelBridge.call('session.remove_queued_prompt', { id: itemId });
+      await loadSessionQueue(sessionId);
+      onRefresh();
+    } finally {
+      setBusyQueueSessionId(null);
+    }
+  };
+
+  const handleClearQueue = async (sessionId: string) => {
+    setBusyQueueSessionId(sessionId);
+    try {
+      await keelBridge.call('session.clear_queue', { session_id: sessionId });
+      await loadSessionQueue(sessionId);
+      onRefresh();
+    } finally {
+      setBusyQueueSessionId(null);
+    }
+  };
 
   const repoMap = useMemo(
     () => new Map(repos.map((r) => [r.id, r])),
@@ -476,6 +588,11 @@ export function WorkspaceBoard({
                     const procCount = metrics?.processes.length ?? 0;
                     const dirtyFilesCount = item.dirty_files_count ?? 0;
                     const openAnnotationsCount = item.open_annotations_count ?? 0;
+                    const queuedPromptsCount = item.queued_prompts_count ?? 0;
+                    const queueOpen = session ? Boolean(expandedQueueSession[session.id]) : false;
+                    const queueItems = session ? (queueItemsBySession[session.id] ?? []) : [];
+                    const queueDraft = session ? (queueDraftBySession[session.id] ?? '') : '';
+                    const isQueueBusy = session ? busyQueueSessionId === session.id : false;
 
                     return (
                       <article
@@ -562,6 +679,21 @@ export function WorkspaceBoard({
                               {openAnnotationsCount}
                             </button>
                           )}
+                          {session && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleQueueDrawer(session.id)}
+                              title="展开/收起 Steering Queue 排队指令抽屉"
+                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
+                                queuedPromptsCount > 0
+                                  ? 'border-teal-500/45 bg-teal-500/15 text-teal-200 hover:bg-teal-500/25'
+                                  : 'border-zinc-700/80 bg-zinc-900/80 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'
+                              }`}
+                            >
+                              <ListOrdered className="h-2.5 w-2.5" />
+                              {queuedPromptsCount > 0 ? `⏳${queuedPromptsCount}` : '队列'}
+                            </button>
+                          )}
                         </div>
 
                         {/* 实时进程树 RSS 条 */}
@@ -640,6 +772,104 @@ export function WorkspaceBoard({
                           <div className="mt-2 flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300">
                             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                             <span>进程异常退出，请检查终端日志</span>
+                          </div>
+                        )}
+
+                        {/* 内联 Steering Queue 迷你队列抽屉 */}
+                        {session && queueOpen && (
+                          <div className="mt-2.5 rounded-lg border border-teal-500/30 bg-zinc-950/85 p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-200">
+                                <ListOrdered className="h-3 w-3 text-teal-400" />
+                                Steering Queue ({queueItems.length})
+                              </span>
+                              {queueItems.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={isQueueBusy}
+                                  onClick={() => void handleClearQueue(session.id)}
+                                  className="text-[10px] text-zinc-400 transition hover:text-rose-300 disabled:opacity-40"
+                                >
+                                  清空
+                                </button>
+                              )}
+                            </div>
+
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleEnqueuePrompt(session.id);
+                              }}
+                              className="mt-2 flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={queueDraft}
+                                onChange={(e) =>
+                                  setQueueDraftBySession((prev) => ({
+                                    ...prev,
+                                    [session.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="排队下一条指令..."
+                                className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-teal-500/50"
+                              />
+                              <button
+                                type="submit"
+                                disabled={isQueueBusy || !queueDraft.trim()}
+                                title="运行中入队，空闲时立即发送"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-teal-500/40 bg-teal-500/15 px-2 py-1 text-[10px] font-medium text-teal-200 transition hover:bg-teal-500/25 disabled:opacity-40"
+                              >
+                                <Send className="h-2.5 w-2.5" />
+                                排队
+                              </button>
+                            </form>
+
+                            <div className="mt-2 space-y-1.5">
+                              {queueItems.length === 0 ? (
+                                <div className="rounded border border-dashed border-zinc-800 px-2 py-1.5 text-center text-[10px] text-zinc-500">
+                                  暂无待发送排队指令
+                                </div>
+                              ) : (
+                                queueItems.map((qItem, idx) => (
+                                  <div
+                                    key={qItem.id}
+                                    className="flex items-start justify-between gap-2 rounded-md border border-zinc-800/90 bg-zinc-900/70 px-2 py-1.5"
+                                  >
+                                    <div className="min-w-0 flex-1 text-[11px] leading-snug text-zinc-200">
+                                      <span className="mr-1.5 font-mono text-[10px] text-teal-400">
+                                        #{idx + 1}
+                                      </span>
+                                      <span className="break-words">{qItem.prompt_text}</span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={isQueueBusy || idx === 0}
+                                        onClick={() =>
+                                          void handlePromoteQueueItem(session.id, qItem.id)
+                                        }
+                                        title="置顶为下一条优先执行"
+                                        className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-teal-300 disabled:opacity-30"
+                                      >
+                                        <ArrowUp className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isQueueBusy}
+                                        onClick={() =>
+                                          void handleRemoveQueueItem(session.id, qItem.id)
+                                        }
+                                        title="从队列删除"
+                                        className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-rose-300 disabled:opacity-30"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
                           </div>
                         )}
 

@@ -172,6 +172,7 @@ struct ProtocolModelsTests {
         let allMethods = [
             RpcConstants.Method.daemonPing,
             RpcConstants.Method.daemonInfo,
+            RpcConstants.Method.daemonAvailableAgents,
             RpcConstants.Method.repoAdd,
             RpcConstants.Method.repoList,
             RpcConstants.Method.repoRemove,
@@ -185,6 +186,11 @@ struct ProtocolModelsTests {
             RpcConstants.Method.sessionDetach,
             RpcConstants.Method.sessionSuspend,
             RpcConstants.Method.sessionResume,
+            RpcConstants.Method.sessionQueuePrompt,
+            RpcConstants.Method.sessionListQueue,
+            RpcConstants.Method.sessionRemoveQueuedPrompt,
+            RpcConstants.Method.sessionPromoteQueuedPrompt,
+            RpcConstants.Method.sessionClearQueue,
             RpcConstants.Method.gitStatus,
             RpcConstants.Method.gitDiff,
             RpcConstants.Method.gitLog,
@@ -207,9 +213,9 @@ struct ProtocolModelsTests {
             RpcConstants.Method.memorySummary,
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
-        ]
-        #expect(allMethods.count == 37)
-        #expect(Set(allMethods).count == 37)
+        ];
+        #expect(allMethods.count == 43)
+        #expect(Set(allMethods).count == 43)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -219,8 +225,9 @@ struct ProtocolModelsTests {
             RpcConstants.Event.permissionRequested,
             RpcConstants.Event.ptyResync,
             RpcConstants.Event.raceUpdated,
+            RpcConstants.Event.queueUpdated,
         ]
-        #expect(allEvents.count == 7)
+        #expect(allEvents.count == 8)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -498,5 +505,85 @@ struct ProtocolModelsTests {
         let feedReencoded = try JSONEncoder().encode(feedRes)
         let feedReparsed = try JSONDecoder().decode(FeedCiResult.self, from: feedReencoded)
         #expect(feedReparsed == feedRes)
+    }
+
+    @Test("AvailableAgentInfo、QueuedPromptItem、EnqueuePromptResult 与新增 AgentKind 编解码对齐")
+    func ecosystemAgentsAndSteeringQueueRoundtrip() throws {
+        // 核对新增 AgentKind 变体与 Rust snake_case 对齐
+        for (kind, raw) in [
+            (AgentKind.gemini, "\"gemini\""),
+            (AgentKind.opencode, "\"opencode\""),
+            (AgentKind.aider, "\"aider\""),
+            (AgentKind.custom, "\"custom\""),
+        ] {
+            let encoded = try JSONEncoder().encode(kind)
+            #expect(String(decoding: encoded, as: UTF8.self) == raw)
+            let decoded = try JSONDecoder().decode(AgentKind.self, from: Data(raw.utf8))
+            #expect(decoded == kind)
+        }
+
+        let availJson = """
+        {
+          "kind": "gemini",
+          "id": "gemini",
+          "display_name": "Gemini CLI",
+          "binary": "gemini",
+          "installed": true,
+          "resolved_path": "/opt/homebrew/bin/gemini",
+          "is_custom": false
+        }
+        """
+        let avail = try JSONDecoder().decode(AvailableAgentInfo.self, from: Data(availJson.utf8))
+        #expect(avail.kind == .gemini)
+        #expect(avail.displayName == "Gemini CLI")
+        #expect(avail.installed == true)
+        #expect(avail.resolvedPath == "/opt/homebrew/bin/gemini")
+        #expect(avail.isCustom == false)
+
+        let enqueueJson = """
+        {
+          "item": {
+            "id": "q-101",
+            "session_id": "sess-1",
+            "worktree_id": "wt-1",
+            "prompt_text": "运行全部测试并清理告警",
+            "position": 1,
+            "status": "pending",
+            "created_at": 1767225600500,
+            "dispatched_at": null
+          },
+          "dispatched_immediately": false,
+          "pending_count": 2
+        }
+        """
+        let enqueueRes = try JSONDecoder().decode(EnqueuePromptResult.self, from: Data(enqueueJson.utf8))
+        #expect(enqueueRes.item.id == "q-101")
+        #expect(enqueueRes.item.status == .pending)
+        #expect(enqueueRes.item.dispatchedAt == nil)
+        #expect(enqueueRes.dispatchedImmediately == false)
+        #expect(enqueueRes.pendingCount == 2)
+
+        let reencoded = try JSONEncoder().encode(enqueueRes)
+        let reparsed = try JSONDecoder().decode(EnqueuePromptResult.self, from: reencoded)
+        #expect(reparsed == enqueueRes)
+
+        let bundleWithQueueJson = """
+        {
+          "worktree": {
+            "id": "wt-q",
+            "repo_id": "repo-1",
+            "name": "feat-queue",
+            "branch": "keel/feat-queue",
+            "base_ref": "main",
+            "worktree_path": "/tmp/keel/.keel/worktrees/feat-queue",
+            "allocated_port": 14030,
+            "status": "active",
+            "created_at": 1767225600000
+          },
+          "queued_prompts_count": 3
+        }
+        """
+        let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(bundleWithQueueJson.utf8))
+        #expect(bundle.queuedPromptsCount == 3)
     }
 }

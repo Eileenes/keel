@@ -13,10 +13,18 @@ pub enum AgentKind {
     Claude,
     /// OpenAI Codex CLI
     Codex,
+    /// Google Gemini CLI
+    Gemini,
+    /// OpenCode CLI
+    Opencode,
+    /// Aider CLI
+    Aider,
     /// 遵循 Agent Client Protocol 的通用结构化 Agent
     Acp,
     /// 原生交互式 Shell 终端
     Shell,
+    /// 来自 `.keel.toml` 的自定义预设 Agent
+    Custom,
 }
 
 /// Agent 会话底层传输模式
@@ -676,6 +684,80 @@ pub struct HooksConfig {
     pub pre_merge: Option<String>,
 }
 
+/// `.keel.toml` 中自定义的 CLI Agent 预设条目
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentPreset {
+    /// 自定义预设唯一标识（如 `"my-aider"`）
+    pub id: String,
+    /// 展示名称（如 `"Aider (Sonnet)"`）
+    pub display_name: String,
+    /// 启动命令及参数列表
+    pub command: Vec<String>,
+    /// 可选的会话恢复命令行参数名（如 `"--resume"`）
+    #[serde(default)]
+    pub resume_arg: Option<String>,
+}
+
+/// `.keel.toml` 中 `[agents]` 自定义 Agent 配置段
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// 自定义预设列表
+    pub presets: Vec<CustomAgentPreset>,
+}
+
+/// 本机已探测到的编程 Agent CLI 与自定义预设信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableAgentInfo {
+    /// 所属 Agent 协议分类
+    pub kind: AgentKind,
+    /// 唯一标识（内置为 `claude`/`codex` 等，自定义为 `preset.id`）
+    pub id: String,
+    /// 前端展示名称
+    pub display_name: String,
+    /// 可执行文件名或路径
+    pub binary: String,
+    /// 本机 `$PATH` 中是否检测到可执行文件
+    pub installed: bool,
+    /// 解析出的可执行绝对路径（未安装时为 `None`）
+    pub resolved_path: Option<String>,
+    /// 是否来自 `.keel.toml` 自定义预设
+    pub is_custom: bool,
+}
+
+/// Steering Queue 中单条排队指令的状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedPromptStatus {
+    /// 等待会话空闲后自动派发
+    Pending,
+    /// 已自动或立即派发给 Agent 执行
+    Dispatched,
+    /// 已被用户取消或清空
+    Cancelled,
+}
+
+/// Steering Queue 排队指令项
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptItem {
+    /// 排队项唯一 ID
+    pub id: String,
+    /// 目标会话 ID
+    pub session_id: String,
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// 待发送指令文本
+    pub prompt_text: String,
+    /// 队列排序序号（越小越靠前，置顶操作设为当前最小 position - 1）
+    pub position: i64,
+    /// 当前排队状态
+    pub status: QueuedPromptStatus,
+    /// 入队时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+    /// 实际派发时间（Unix 毫秒时间戳，未派发时为 `None`）
+    pub dispatched_at: Option<i64>,
+}
+
 /// 对应项目根目录 `.keel.toml` 的完整工作台配置
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -688,6 +770,9 @@ pub struct KeelConfig {
     pub verify: VerifyConfig,
     /// 生命周期钩子配置
     pub hooks: HooksConfig,
+    /// 自定义 Agent 预设配置
+    #[serde(default)]
+    pub agents: AgentsConfig,
 }
 
 #[cfg(test)]
@@ -920,5 +1005,91 @@ post_create = "pnpm install"
         let feed_decoded: FeedCiResult =
             serde_json::from_str(&feed_json).expect("反序列化 FeedCiResult 失败");
         assert_eq!(feed_decoded, feed_res);
+    }
+
+    #[test]
+    fn test_ecosystem_agents_config_and_steering_queue_models() {
+        // 验证新增 AgentKind 变体的 snake_case 序列化与反序列化
+        for (kind, expected_json) in [
+            (AgentKind::Gemini, "\"gemini\""),
+            (AgentKind::Opencode, "\"opencode\""),
+            (AgentKind::Aider, "\"aider\""),
+            (AgentKind::Custom, "\"custom\""),
+        ] {
+            let encoded = serde_json::to_string(&kind).expect("序列化 AgentKind 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: AgentKind =
+                serde_json::from_str(&encoded).expect("反序列化 AgentKind 失败");
+            assert_eq!(decoded, kind);
+        }
+
+        // 验证 .keel.toml 自定义预设解析与老配置向后兼容
+        let legacy_cfg: KeelConfig = toml::from_str(
+            r#"
+[worktree]
+base_dir = ".keel/wt"
+"#,
+        )
+        .expect("老版本 .keel.toml 必须保持完全兼容");
+        assert!(legacy_cfg.agents.presets.is_empty());
+
+        let custom_cfg: KeelConfig = toml::from_str(
+            r#"
+[[agents.presets]]
+id = "my-aider"
+display_name = "Aider (Claude)"
+command = ["aider", "--model", "claude-sonnet"]
+resume_arg = "--restore"
+"#,
+        )
+        .expect("解析 [[agents.presets]] 失败");
+        assert_eq!(custom_cfg.agents.presets.len(), 1);
+        assert_eq!(custom_cfg.agents.presets[0].id, "my-aider");
+        assert_eq!(custom_cfg.agents.presets[0].display_name, "Aider (Claude)");
+        assert_eq!(
+            custom_cfg.agents.presets[0].command,
+            vec![
+                "aider".to_string(),
+                "--model".to_string(),
+                "claude-sonnet".to_string()
+            ]
+        );
+        assert_eq!(
+            custom_cfg.agents.presets[0].resume_arg.as_deref(),
+            Some("--restore")
+        );
+
+        // 验证 AvailableAgentInfo 与 QueuedPromptItem 往返序列化
+        let agent_info = AvailableAgentInfo {
+            kind: AgentKind::Gemini,
+            id: "gemini".to_string(),
+            display_name: "Gemini CLI".to_string(),
+            binary: "gemini".to_string(),
+            installed: true,
+            resolved_path: Some("/usr/local/bin/gemini".to_string()),
+            is_custom: false,
+        };
+        let agent_json =
+            serde_json::to_string(&agent_info).expect("序列化 AvailableAgentInfo 失败");
+        let agent_back: AvailableAgentInfo =
+            serde_json::from_str(&agent_json).expect("反序列化 AvailableAgentInfo 失败");
+        assert_eq!(agent_back, agent_info);
+
+        let queue_item = QueuedPromptItem {
+            id: "q-1".to_string(),
+            session_id: "sess-1".to_string(),
+            worktree_id: "wt-1".to_string(),
+            prompt_text: "请补充单元测试并修复 clippy 告警".to_string(),
+            position: 1,
+            status: QueuedPromptStatus::Pending,
+            created_at: 1_767_225_600_500,
+            dispatched_at: None,
+        };
+        let queue_json =
+            serde_json::to_string(&queue_item).expect("序列化 QueuedPromptItem 失败");
+        assert!(queue_json.contains("\"status\":\"pending\""));
+        let queue_back: QueuedPromptItem =
+            serde_json::from_str(&queue_json).expect("反序列化 QueuedPromptItem 失败");
+        assert_eq!(queue_back, queue_item);
     }
 }

@@ -2,7 +2,48 @@
 // 严格对齐 crates/keel-protocol/src/models.rs 与 crates/keel-protocol/src/rpc.rs
 
 /** 支持托管的编程 Agent 类型 */
-export type AgentKind = 'claude' | 'codex' | 'acp' | 'shell';
+export type AgentKind =
+  | 'claude'
+  | 'codex'
+  | 'gemini'
+  | 'opencode'
+  | 'aider'
+  | 'acp'
+  | 'shell'
+  | 'custom';
+
+/** 本机自动探测到的可用生态 CLI Agent 与自定义预设 */
+export interface AvailableAgentInfo {
+  kind: AgentKind;
+  id: string;
+  display_name: string;
+  binary: string;
+  installed: boolean;
+  resolved_path: string | null;
+  is_custom: boolean;
+}
+
+/** Steering Queue 排队指令状态 */
+export type QueuedPromptStatus = 'pending' | 'dispatched' | 'cancelled';
+
+/** Steering Queue 单条排队指令条目 */
+export interface QueuedPromptItem {
+  id: string;
+  session_id: string;
+  worktree_id: string;
+  prompt_text: string;
+  position: number;
+  status: QueuedPromptStatus;
+  created_at: number;
+  dispatched_at: number | null;
+}
+
+/** session.queue_prompt 返回体 */
+export interface EnqueuePromptResult {
+  item: QueuedPromptItem;
+  dispatched_immediately: boolean;
+  pending_count: number;
+}
 
 /** Agent 会话底层传输模式 */
 export type TransportMode = 'pty' | 'acp';
@@ -239,6 +280,8 @@ export interface WorktreeListItem {
   dirty_files_count?: number;
   /** 待处理的红笔批注数量 */
   open_annotations_count?: number;
+  /** 待发送的 Steering Queue 排队指令数量 */
+  queued_prompts_count?: number;
 }
 
 /** review.list 返回体 */
@@ -359,7 +402,8 @@ export type KeelEventMethod =
   | 'event.git_changed'
   | 'event.permission_requested'
   | 'event.pty_resync'
-  | 'event.race_updated';
+  | 'event.race_updated'
+  | 'event.queue_updated';
 
 /** JSON-RPC 2.0 错误对象 */
 export interface RpcErrorPayload {

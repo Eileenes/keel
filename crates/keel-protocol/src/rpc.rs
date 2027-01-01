@@ -22,9 +22,10 @@ pub mod error_codes {
 
 /// Keel JSON-RPC 2.0 全部方法名常量
 pub mod methods {
-    // 守护进程探活与元信息
+    // 守护进程探活、元信息与可用 Agent 探测
     pub const DAEMON_PING: &str = "daemon.ping";
     pub const DAEMON_INFO: &str = "daemon.info";
+    pub const DAEMON_AVAILABLE_AGENTS: &str = "daemon.available_agents";
 
     // 仓库注册管理
     pub const REPO_ADD: &str = "repo.add";
@@ -38,12 +39,17 @@ pub mod methods {
     pub const WORKTREE_CONFLICT_RADAR: &str = "worktree.conflict_radar";
     pub const WORKTREE_SYNC_BASE: &str = "worktree.sync_base";
 
-    // Agent 会话生命周期与 PTY 流挂载
+    // Agent 会话生命周期、PTY 流挂载与 Steering Queue 排队指令
     pub const SESSION_SPAWN: &str = "session.spawn";
     pub const SESSION_ATTACH: &str = "session.attach";
     pub const SESSION_DETACH: &str = "session.detach";
     pub const SESSION_SUSPEND: &str = "session.suspend";
     pub const SESSION_RESUME: &str = "session.resume";
+    pub const SESSION_QUEUE_PROMPT: &str = "session.queue_prompt";
+    pub const SESSION_LIST_QUEUE: &str = "session.list_queue";
+    pub const SESSION_REMOVE_QUEUED_PROMPT: &str = "session.remove_queued_prompt";
+    pub const SESSION_PROMOTE_QUEUED_PROMPT: &str = "session.promote_queued_prompt";
+    pub const SESSION_CLEAR_QUEUE: &str = "session.clear_queue";
 
     // Git 操作与差异查看
     pub const GIT_STATUS: &str = "git.status";
@@ -96,6 +102,8 @@ pub mod events {
     pub const PTY_RESYNC: &str = "event.pty_resync";
     /// 赛马对比实时进度与验收结果推送
     pub const RACE_UPDATED: &str = "event.race_updated";
+    /// 会话 Steering Queue 排队指令变更推送
+    pub const QUEUE_UPDATED: &str = "event.queue_updated";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -270,6 +278,7 @@ mod tests {
         let all_methods = [
             methods::DAEMON_PING,
             methods::DAEMON_INFO,
+            methods::DAEMON_AVAILABLE_AGENTS,
             methods::REPO_ADD,
             methods::REPO_LIST,
             methods::REPO_REMOVE,
@@ -283,6 +292,11 @@ mod tests {
             methods::SESSION_DETACH,
             methods::SESSION_SUSPEND,
             methods::SESSION_RESUME,
+            methods::SESSION_QUEUE_PROMPT,
+            methods::SESSION_LIST_QUEUE,
+            methods::SESSION_REMOVE_QUEUED_PROMPT,
+            methods::SESSION_PROMOTE_QUEUED_PROMPT,
+            methods::SESSION_CLEAR_QUEUE,
             methods::GIT_STATUS,
             methods::GIT_DIFF,
             methods::GIT_LOG,
@@ -306,7 +320,7 @@ mod tests {
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
         ];
-        assert_eq!(all_methods.len(), 37);
+        assert_eq!(all_methods.len(), 43);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -319,8 +333,9 @@ mod tests {
             events::PERMISSION_REQUESTED,
             events::PTY_RESYNC,
             events::RACE_UPDATED,
+            events::QUEUE_UPDATED,
         ];
-        assert_eq!(all_events.len(), 7);
+        assert_eq!(all_events.len(), 8);
         for e in all_events {
             assert!(e.starts_with("event."));
         }
