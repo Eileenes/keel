@@ -17,8 +17,9 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AvailableAgentInfo, ConflictRadarReport, FeedCiResult, PrChecksResult,
-    PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeSyncResult,
+    AgentKind, AvailableAgentInfo, CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport,
+    FeedCiResult, GitDiffLineKind, GitDiffResponse, PrChecksResult, PrCreateResult,
+    QueuedPromptItem, SyncStrategy, WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
@@ -107,6 +108,12 @@ enum Commands {
     Queue {
         #[command(subcommand)]
         action: QueueAction,
+    },
+    /// 管理 Worktree 零污染轮次快照与时光倒流回滚（create / ls / diff / restore / rm）
+    #[command(alias = "cp")]
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointAction,
     },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
@@ -370,6 +377,41 @@ enum QueueAction {
     Clear {
         /// 目标会话 ID
         session_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CheckpointAction {
+    /// 为指定 Worktree 创建零污染轮次快照（不污染 .git/index、git log 与 git stash）
+    Create {
+        /// 目标 Worktree ID
+        wt_id: String,
+        /// 可选快照标签描述
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// 列出指定 Worktree 的全部轮次快照
+    Ls {
+        /// 目标 Worktree ID
+        wt_id: String,
+    },
+    /// 查看指定快照的代码差异（默认对比基准提交，加 --vs-working 对比当前工作区）
+    Diff {
+        /// 目标快照 ID
+        checkpoint_id: String,
+        /// 对比快照与当前工作区实时文件差异
+        #[arg(long = "vs-working")]
+        vs_working: bool,
+    },
+    /// 时光倒流回滚工作区到指定快照（回滚前自动创建备份快照，不改分支提交历史）
+    Restore {
+        /// 目标快照 ID
+        checkpoint_id: String,
+    },
+    /// 删除指定快照记录及其隐藏 Git 引用
+    Rm {
+        /// 目标快照 ID
+        checkpoint_id: String,
     },
 }
 
@@ -975,6 +1017,162 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Checkpoint { action } => match action {
+            CheckpointAction::Create { wt_id, label } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::CHECKPOINT_CREATE,
+                    Some(json!({
+                        "worktree_id": wt_id,
+                        "label": label,
+                    })),
+                )
+                .await?;
+                let cp: WorktreeCheckpoint = serde_json::from_value(res["checkpoint"].clone())
+                    .map_err(|e| format!("解析快照结果失败: {e}"))?;
+                println!(
+                    "已创建零污染轮次快照 #{}:\n  id            : {}\n  worktree_id   : {}\n  label         : {}\n  trigger       : {}\n  files_changed : {}\n  snapshot_oid  : {}\n  snapshot_ref  : {}",
+                    cp.seq,
+                    cp.id,
+                    cp.worktree_id,
+                    cp.label,
+                    checkpoint_trigger_label(cp.trigger),
+                    cp.files_changed,
+                    cp.snapshot_oid,
+                    cp.snapshot_ref
+                );
+                Ok(())
+            }
+            CheckpointAction::Ls { wt_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::CHECKPOINT_LIST,
+                    Some(json!({ "worktree_id": wt_id })),
+                )
+                .await?;
+                let checkpoints: Vec<WorktreeCheckpoint> =
+                    serde_json::from_value(res["checkpoints"].clone())
+                        .map_err(|e| format!("解析快照列表失败: {e}"))?;
+                if checkpoints.is_empty() {
+                    println!("Worktree {wt_id} 暂无轮次快照。");
+                    return Ok(());
+                }
+                println!(
+                    "{:<40} {:<6} {:<16} {:<8} {:<12} 标签",
+                    "CHECKPOINT_ID", "轮次", "触发来源", "改动数", "SNAPSHOT_OID"
+                );
+                for cp in checkpoints {
+                    let short_oid: String = cp.snapshot_oid.chars().take(10).collect();
+                    println!(
+                        "{:<40} #{:<5} {:<16} {:<8} {:<12} {}",
+                        cp.id,
+                        cp.seq,
+                        checkpoint_trigger_label(cp.trigger),
+                        cp.files_changed,
+                        short_oid,
+                        cp.label
+                    );
+                }
+                Ok(())
+            }
+            CheckpointAction::Diff {
+                checkpoint_id,
+                vs_working,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::CHECKPOINT_DIFF,
+                    Some(json!({
+                        "checkpoint_id": checkpoint_id,
+                        "compare_to_working_tree": vs_working,
+                    })),
+                )
+                .await?;
+                let diff: GitDiffResponse = serde_json::from_value(res)
+                    .map_err(|e| format!("解析快照 Diff 失败: {e}"))?;
+                let mode_desc = if vs_working {
+                    "快照 vs 当前工作区"
+                } else {
+                    "快照 vs 基准提交"
+                };
+                println!(
+                    "=== 快照差异 ({}) | wt={} | oid={} | 文件数={} ===",
+                    mode_desc,
+                    diff.worktree_id,
+                    diff.commit_hash.chars().take(10).collect::<String>(),
+                    diff.files.len()
+                );
+                if diff.files.is_empty() {
+                    println!("  （无文件差异）");
+                    return Ok(());
+                }
+                for file in diff.files {
+                    println!(
+                        "\n--- {} [{}] (+{} / -{}) ---",
+                        file.path, file.status, file.additions, file.deletions
+                    );
+                    if file.is_binary {
+                        println!("  [二进制文件]");
+                        continue;
+                    }
+                    for hunk in file.hunks {
+                        println!("{}", hunk.header);
+                        for line in hunk.lines {
+                            let prefix = match line.kind {
+                                GitDiffLineKind::Context => ' ',
+                                GitDiffLineKind::Add => '+',
+                                GitDiffLineKind::Del => '-',
+                            };
+                            println!("{prefix}{}", line.content);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            CheckpointAction::Restore { checkpoint_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::CHECKPOINT_RESTORE,
+                    Some(json!({ "checkpoint_id": checkpoint_id })),
+                )
+                .await?;
+                let restore: CheckpointRestoreResult = serde_json::from_value(res)
+                    .map_err(|e| format!("解析快照回滚结果失败: {e}"))?;
+                println!(
+                    "时光倒流回滚完成:\n  已还原至轮次 : #{} ({}) [{}]\n  恢复文件数   : {}\n  清理多余文件 : {}",
+                    restore.restored_checkpoint.seq,
+                    restore.restored_checkpoint.label,
+                    restore.restored_checkpoint.id,
+                    restore.restored_files,
+                    restore.removed_files
+                );
+                if let Some(backup) = restore.backup_checkpoint {
+                    println!(
+                        "  回滚前备份   : #{} ({}) [{}]",
+                        backup.seq, backup.label, backup.id
+                    );
+                }
+                Ok(())
+            }
+            CheckpointAction::Rm { checkpoint_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::CHECKPOINT_DELETE,
+                    Some(json!({ "checkpoint_id": checkpoint_id })),
+                )
+                .await?;
+                let deleted = res["deleted"].as_bool().unwrap_or(false);
+                println!(
+                    "删除结果: {}",
+                    if deleted {
+                        "已删除快照记录与隐藏 Git 引用"
+                    } else {
+                        "未找到指定快照"
+                    }
+                );
+                Ok(())
+            }
+        },
         Commands::Memory => cmd_memory(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
     }
@@ -1518,6 +1716,17 @@ fn print_race(race: &Value) {
                 e["files_changed"].as_u64().unwrap_or(0),
             );
         }
+    }
+}
+
+fn checkpoint_trigger_label(trigger: CheckpointTrigger) -> &'static str {
+    match trigger {
+        CheckpointTrigger::Manual => "手动",
+        CheckpointTrigger::BeforeDispatch => "派发批注前",
+        CheckpointTrigger::BeforeQueueDispatch => "排队派发前",
+        CheckpointTrigger::AgentDone => "Agent 完成后",
+        CheckpointTrigger::BeforeSync => "同步基准前",
+        CheckpointTrigger::BeforeRestore => "回滚前备份",
     }
 }
 

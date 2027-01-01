@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use keel_protocol::rpc::events;
 use keel_protocol::{
-    AgentKind, AgentState, AvailableAgentInfo, GlobalMemorySummary, KeelConfig, ProcessMetrics,
-    QueuedPromptItem, Repo, Session, TransportMode, Worktree, WorktreeStatus,
+    AgentKind, AgentState, AvailableAgentInfo, CheckpointRestoreResult, CheckpointTrigger,
+    GlobalMemorySummary, KeelConfig, ProcessMetrics, QueuedPromptItem, Repo, Session,
+    TransportMode, Worktree, WorktreeCheckpoint, WorktreeStatus,
 };
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
@@ -69,6 +70,7 @@ pub struct DaemonCore {
     pub extension_gateway: ExtensionGateway,
     next_stream_id: Arc<AtomicU32>,
     queue_dispatch_lock: Arc<TokioMutex<()>>,
+    checkpoint_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl DaemonCore {
@@ -113,6 +115,7 @@ impl DaemonCore {
             extension_gateway,
             next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
             queue_dispatch_lock: Arc::new(TokioMutex::new(())),
+            checkpoint_lock: Arc::new(std::sync::Mutex::new(())),
         });
 
         // 桥接 1：PTY 输出字节 & 退出事件 -> AgentTracker + ClientRegistry
@@ -439,6 +442,19 @@ impl DaemonCore {
             }
         };
 
+        // Steering Queue 自动派发前静默打快照（零污染、失败不阻断排队派发主流程）
+        let prompt_preview: String = next_item.prompt_text.chars().take(24).collect();
+        let cp_label = format!("排队指令派发前: {prompt_preview}");
+        if let Err(err) = self.create_checkpoint(
+            worktree_id,
+            Some(&cp_label),
+            CheckpointTrigger::BeforeQueueDispatch,
+        ) {
+            tracing::warn!(
+                "Steering Queue 派发前自动打快照失败（不阻断主流程，wt={worktree_id}）: {err}"
+            );
+        }
+
         if let Err(err) = self
             .agent_tracker
             .dispatch_prompt(session_id, &next_item.prompt_text)
@@ -584,10 +600,131 @@ impl DaemonCore {
             delete_branch,
         )?;
 
+        if let Err(err) =
+            worktree_engine::prune_worktree_checkpoint_refs(Path::new(&repo.root_path), worktree_id)
+        {
+            tracing::warn!("归档 Worktree 时清理快照引用失败 (wt={worktree_id}): {err}");
+        }
+
         self.store
             .update_worktree_status(worktree_id, WorktreeStatus::Archived)?;
 
         Ok((true, killed_pids))
+    }
+
+    // ==================== 零污染 Agent 轮次快照（Checkpoint / Time-Travel） ====================
+
+    /// 为指定 Worktree 创建零污染轮次快照并写入 SQLite 与隐藏 Git 引用
+    pub fn create_checkpoint(
+        &self,
+        worktree_id: &str,
+        label: Option<&str>,
+        trigger: CheckpointTrigger,
+    ) -> Result<WorktreeCheckpoint, CoreError> {
+        let _guard = self.checkpoint_lock.lock().expect("checkpoint_lock 锁已中毒");
+        let wt = self
+            .store
+            .get_worktree(worktree_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Worktree {worktree_id}")))?;
+
+        let seq = self.store.next_checkpoint_seq(worktree_id)?;
+        let resolved_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| match trigger {
+                CheckpointTrigger::Manual => format!("手动快照 #{seq}"),
+                CheckpointTrigger::BeforeDispatch => format!("派发批注前 #{seq}"),
+                CheckpointTrigger::BeforeQueueDispatch => format!("排队派发前 #{seq}"),
+                CheckpointTrigger::AgentDone => format!("Agent 轮次完成 #{seq}"),
+                CheckpointTrigger::BeforeSync => format!("同步基准前 #{seq}"),
+                CheckpointTrigger::BeforeRestore => "回滚前自动备份".to_string(),
+            });
+
+        let (head_commit, snapshot_oid, snapshot_ref, files_changed) =
+            worktree_engine::create_zero_pollution_checkpoint(&wt, seq, &resolved_label)?;
+
+        let checkpoint = WorktreeCheckpoint {
+            id: format!("cp-{}", Uuid::new_v4()),
+            worktree_id: wt.id.clone(),
+            seq,
+            label: resolved_label,
+            trigger,
+            head_commit,
+            snapshot_oid,
+            snapshot_ref,
+            files_changed,
+            created_at: now_ms(),
+        };
+        self.store.insert_checkpoint(&checkpoint)?;
+
+        self.registry.broadcast_event(
+            events::CHECKPOINT_CREATED,
+            &serde_json::json!({ "checkpoint": &checkpoint }),
+        );
+        Ok(checkpoint)
+    }
+
+    /// 安全时光倒流回滚到指定快照（回滚前先自动创建 `BeforeRestore` 备份快照，绝不动 `HEAD` 与真实 `.git/index`）
+    pub fn restore_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointRestoreResult, CoreError> {
+        let target = self
+            .store
+            .get_checkpoint(checkpoint_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("快照 {checkpoint_id}")))?;
+        let wt = self
+            .store
+            .get_worktree(&target.worktree_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Worktree {}", target.worktree_id)))?;
+
+        // 回滚前必先自动生成安全备份快照，支持随时双向时光机恢复
+        let backup_checkpoint = self.create_checkpoint(
+            &wt.id,
+            Some("回滚前自动备份"),
+            CheckpointTrigger::BeforeRestore,
+        )?;
+
+        let (restored_files, removed_files) =
+            worktree_engine::restore_zero_pollution_checkpoint(&wt, &target.snapshot_oid)?;
+
+        let current_head = worktree_engine::current_head_hash(Path::new(&wt.worktree_path));
+        self.registry.broadcast_event(
+            events::GIT_CHANGED,
+            &serde_json::json!({
+                "worktree_id": wt.id,
+                "commit_hash": current_head,
+            }),
+        );
+
+        Ok(CheckpointRestoreResult {
+            restored_checkpoint: target,
+            backup_checkpoint: Some(backup_checkpoint),
+            restored_files,
+            removed_files,
+        })
+    }
+
+    /// 删除指定快照记录及其对应的隐藏 Git 引用
+    pub fn delete_checkpoint(&self, checkpoint_id: &str) -> Result<bool, CoreError> {
+        let Some(cp) = self.store.get_checkpoint(checkpoint_id)? else {
+            return Ok(false);
+        };
+
+        if let Some(wt) = self.store.get_worktree(&cp.worktree_id)? {
+            let wt_path = Path::new(&wt.worktree_path);
+            if wt_path.exists() {
+                worktree_engine::delete_checkpoint_ref(wt_path, &cp.snapshot_ref)?;
+            } else if let Some(repo) = self.store.get_repo(&wt.repo_id)? {
+                worktree_engine::delete_checkpoint_ref(
+                    Path::new(&repo.root_path),
+                    &cp.snapshot_ref,
+                )?;
+            }
+        }
+
+        Ok(self.store.delete_checkpoint(checkpoint_id)?)
     }
 
     /// 执行一次全量进程树内存与重复 MCP 采样，并按需广播事件

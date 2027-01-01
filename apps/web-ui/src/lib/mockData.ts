@@ -4,12 +4,15 @@
 import type {
   AgentKind,
   AvailableAgentInfo,
+  CheckpointRestoreResult,
+  CheckpointTrigger,
   CiCheckItem,
   ConflictRadarReport,
   DaemonInfo,
   DispatchAnnotationsResponse,
   EnqueuePromptResult,
   FeedCiResult,
+  GitDiffFile,
   GitDiffResponse,
   GlobalMemorySummary,
   KeelEventMethod,
@@ -25,6 +28,7 @@ import type {
   ReviewAnnotation,
   ReviewListResponse,
   SyncStrategy,
+  WorktreeCheckpoint,
   WorktreeFileConflict,
   WorktreeListItem,
   WorktreeSyncResult,
@@ -818,6 +822,280 @@ class KeelMockEngine {
   private ciChecksByWorktree = new Map<string, PrChecksResult>();
   private prSeq = 142;
 
+  /** Mock 轮次快照列表（按 worktree_id 映射） */
+  private checkpointsByWorktree: Record<string, WorktreeCheckpoint[]> = {
+    'wt-auth-refactor': [
+      {
+        id: 'cp-mock-2',
+        worktree_id: 'wt-auth-refactor',
+        seq: 2,
+        label: '补充 peer_cred UID 校验',
+        trigger: 'before_dispatch',
+        head_commit: 'a4f83d29c10e77b3',
+        snapshot_oid: '2b8f91d0e442c8a1',
+        snapshot_ref: 'refs/keel/checkpoints/wt-auth-refactor/2',
+        files_changed: 2,
+        created_at: now - 1000 * 60 * 14,
+      },
+      {
+        id: 'cp-mock-1',
+        worktree_id: 'wt-auth-refactor',
+        seq: 1,
+        label: 'Round 1：初版 UDS 0o600 加固',
+        trigger: 'manual',
+        head_commit: 'a4f83d29c10e77b3',
+        snapshot_oid: '1a7c30f9910e4d22',
+        snapshot_ref: 'refs/keel/checkpoints/wt-auth-refactor/1',
+        files_changed: 1,
+        created_at: now - 1000 * 60 * 28,
+      },
+    ],
+  };
+
+  /** Mock 每个快照 ID 对应的代码树 Diff 快照（相对基准提交） */
+  private checkpointDiffSnapshots: Record<string, GitDiffResponse> = {
+    'cp-mock-1': {
+      worktree_id: 'wt-auth-refactor',
+      commit_hash: '1a7c30f9910e4d22',
+      files: [
+        {
+          path: 'crates/keel-daemon/src/uds_server.rs',
+          old_path: null,
+          status: 'modified',
+          additions: 5,
+          deletions: 2,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -42,7 +42,10 @@ pub async fn bind_secure_uds(path: &Path) -> Result<UnixListener> {',
+              old_start: 42,
+              old_lines: 7,
+              new_start: 42,
+              new_lines: 10,
+              lines: [
+                { kind: 'context', old_line: 42, new_line: 42, content: '    if path.exists() {' },
+                { kind: 'del', old_line: 43, new_line: null, content: '        std::fs::remove_file(path)?;' },
+                { kind: 'add', old_line: null, new_line: 43, content: '        let _ = std::fs::remove_file(path);' },
+                { kind: 'context', old_line: 44, new_line: 44, content: '    }' },
+                { kind: 'context', old_line: 45, new_line: 45, content: '    let listener = UnixListener::bind(path)?;' },
+                { kind: 'del', old_line: 46, new_line: null, content: '    // TODO: tighten permissions' },
+                { kind: 'add', old_line: null, new_line: 46, content: '    #[cfg(unix)]' },
+                { kind: 'add', old_line: null, new_line: 47, content: '    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;' },
+                { kind: 'context', old_line: 47, new_line: 48, content: '    Ok(listener)' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    'cp-mock-2': {
+      worktree_id: 'wt-auth-refactor',
+      commit_hash: '2b8f91d0e442c8a1',
+      files: [
+        {
+          path: 'crates/keel-daemon/src/uds_server.rs',
+          old_path: null,
+          status: 'modified',
+          additions: 14,
+          deletions: 4,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -42,10 +42,20 @@ pub async fn bind_secure_uds(path: &Path) -> Result<UnixListener> {',
+              old_start: 42,
+              old_lines: 10,
+              new_start: 42,
+              new_lines: 20,
+              lines: [
+                { kind: 'context', old_line: 42, new_line: 42, content: '    if path.exists() {' },
+                { kind: 'del', old_line: 43, new_line: null, content: '        std::fs::remove_file(path)?;' },
+                { kind: 'add', old_line: null, new_line: 43, content: '        // 仅清理僵尸 Socket，避免误删仍在运行中的 Daemon 套接字' },
+                { kind: 'add', old_line: null, new_line: 44, content: '        ensure_stale_socket_cleanup(path).await?;' },
+                { kind: 'context', old_line: 44, new_line: 45, content: '    }' },
+                { kind: 'context', old_line: 45, new_line: 46, content: '    let listener = UnixListener::bind(path)?;' },
+                { kind: 'del', old_line: 46, new_line: null, content: '    // TODO: tighten permissions' },
+                { kind: 'add', old_line: null, new_line: 47, content: '    #[cfg(unix)]' },
+                { kind: 'add', old_line: null, new_line: 48, content: '    {' },
+                { kind: 'add', old_line: null, new_line: 49, content: '        use std::os::unix::fs::PermissionsExt;' },
+                { kind: 'add', old_line: null, new_line: 50, content: '        let perms = std::fs::Permissions::from_mode(0o600);' },
+                { kind: 'add', old_line: null, new_line: 51, content: '        std::fs::set_permissions(path, perms)?;' },
+                { kind: 'add', old_line: null, new_line: 52, content: '    }' },
+                { kind: 'context', old_line: 47, new_line: 53, content: '    Ok(listener)' },
+              ],
+            },
+          ],
+        },
+        {
+          path: 'crates/keel-daemon/src/auth_peer.rs',
+          old_path: null,
+          status: 'added',
+          additions: 11,
+          deletions: 0,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -0,0 +1,11 @@',
+              old_start: 0,
+              old_lines: 0,
+              new_start: 1,
+              new_lines: 11,
+              lines: [
+                { kind: 'add', old_line: null, new_line: 1, content: 'use tokio::net::UnixStream;' },
+                { kind: 'add', old_line: null, new_line: 2, content: '' },
+                { kind: 'add', old_line: null, new_line: 3, content: 'pub fn verify_peer_uid(stream: &UnixStream) -> std::io::Result<()> {' },
+                { kind: 'add', old_line: null, new_line: 4, content: '    let cred = stream.peer_cred()?;' },
+                { kind: 'add', old_line: null, new_line: 5, content: '    let current_uid = unsafe { libc::geteuid() };' },
+                { kind: 'add', old_line: null, new_line: 6, content: '    if cred.uid() != current_uid {' },
+                { kind: 'add', old_line: null, new_line: 7, content: '        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "UID mismatch"));' },
+                { kind: 'add', old_line: null, new_line: 8, content: '    }' },
+                { kind: 'add', old_line: null, new_line: 9, content: '    Ok(())' },
+                { kind: 'add', old_line: null, new_line: 10, content: '}' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  /** 在 Mock 中记录一条零污染轮次快照并保存当前工作区 Diff 镜像 */
+  private createMockCheckpoint(
+    worktreeId: string,
+    label: string | undefined,
+    trigger: CheckpointTrigger,
+  ): WorktreeCheckpoint {
+    const existingList = this.checkpointsByWorktree[worktreeId] ?? [];
+    const nextSeq = existingList.reduce((m, c) => Math.max(m, c.seq), 0) + 1;
+    const currentDiff = structuredClone(
+      this.diffsByWorktree[worktreeId] ?? {
+        worktree_id: worktreeId,
+        commit_hash: 'c821f09a3b44d112',
+        files: [],
+      },
+    );
+    const oid = `${Date.now().toString(16)}${nextSeq.toString(16).padStart(4, '0')}9e4b1c2a`
+      .slice(-16)
+      .padStart(16, '0');
+    const resolvedLabel =
+      label?.trim() ||
+      (trigger === 'before_restore'
+        ? '回滚前自动备份'
+        : trigger === 'before_dispatch'
+          ? `派发批注前 #${nextSeq}`
+          : trigger === 'before_sync'
+            ? `同步基准前 #${nextSeq}`
+            : `手动快照 #${nextSeq}`);
+
+    const cp: WorktreeCheckpoint = {
+      id: `cp-${Date.now().toString(36)}-${nextSeq}`,
+      worktree_id: worktreeId,
+      seq: nextSeq,
+      label: resolvedLabel,
+      trigger,
+      head_commit: currentDiff.commit_hash || 'a4f83d29c10e77b3',
+      snapshot_oid: oid,
+      snapshot_ref: `refs/keel/checkpoints/${worktreeId}/${nextSeq}`,
+      files_changed: currentDiff.files.length,
+      created_at: Date.now(),
+    };
+
+    currentDiff.commit_hash = oid;
+    this.checkpointDiffSnapshots[cp.id] = currentDiff;
+    this.checkpointsByWorktree[worktreeId] = [cp, ...existingList];
+    this.emit('event.checkpoint_created', { checkpoint: structuredClone(cp) });
+    return cp;
+  }
+
+  /** 将某个快照树与当前工作区树的文件列表进行高仿真对比 */
+  private diffSnapshotAgainstWorking(
+    snapshotDiff: GitDiffResponse,
+    workingDiff: GitDiffResponse,
+  ): GitDiffResponse {
+    const snapByPath = new Map(snapshotDiff.files.map((f) => [f.path, f]));
+    const workByPath = new Map(workingDiff.files.map((f) => [f.path, f]));
+    const allPaths = Array.from(new Set([...snapByPath.keys(), ...workByPath.keys()])).sort();
+    const diffFiles: GitDiffFile[] = [];
+
+    for (const filePath of allPaths) {
+      const snapFile = snapByPath.get(filePath);
+      const workFile = workByPath.get(filePath);
+      if (!snapFile && workFile) {
+        diffFiles.push(structuredClone({ ...workFile, status: 'added' }));
+        continue;
+      }
+      if (snapFile && !workFile) {
+        diffFiles.push({
+          path: snapFile.path,
+          old_path: snapFile.old_path,
+          status: 'deleted',
+          additions: 0,
+          deletions: snapFile.additions || 1,
+          is_binary: snapFile.is_binary,
+          hunks: snapFile.hunks.map((h) => ({
+            ...h,
+            lines: h.lines.map((l) => ({
+              kind: 'del' as const,
+              old_line: l.new_line ?? l.old_line,
+              new_line: null,
+              content: l.content,
+            })),
+          })),
+        });
+        continue;
+      }
+      if (snapFile && workFile && JSON.stringify(snapFile.hunks) !== JSON.stringify(workFile.hunks)) {
+        const snapLines = snapFile.hunks.flatMap((h) => h.lines.filter((l) => l.kind !== 'del'));
+        const workLines = workFile.hunks.flatMap((h) => h.lines.filter((l) => l.kind !== 'del'));
+        const lines = [
+          ...snapLines
+            .filter((sl) => !workLines.some((wl) => wl.content === sl.content))
+            .map((sl, idx) => ({
+              kind: 'del' as const,
+              old_line: idx + 1,
+              new_line: null,
+              content: sl.content,
+            })),
+          ...workLines
+            .filter((wl) => !snapLines.some((sl) => sl.content === wl.content))
+            .map((wl, idx) => ({
+              kind: 'add' as const,
+              old_line: null,
+              new_line: idx + 1,
+              content: wl.content,
+            })),
+        ];
+        if (lines.length > 0) {
+          const dels = lines.filter((l) => l.kind === 'del').length;
+          const adds = lines.filter((l) => l.kind === 'add').length;
+          diffFiles.push({
+            path: filePath,
+            old_path: null,
+            status: 'modified',
+            additions: adds,
+            deletions: dels,
+            is_binary: false,
+            hunks: [
+              {
+                header: `@@ -1,${Math.max(1, dels)} +1,${Math.max(1, adds)} @@ 快照对比当前工作区`,
+                old_start: 1,
+                old_lines: Math.max(1, dels),
+                new_start: 1,
+                new_lines: Math.max(1, adds),
+                lines,
+              },
+            ],
+          });
+        }
+      }
+    }
+
+    return {
+      worktree_id: workingDiff.worktree_id,
+      commit_hash: snapshotDiff.commit_hash,
+      files: diffFiles,
+    };
+  }
+
   /** Mock 生态 CLI Agent 探测数据 */
   private availableAgentsList: AvailableAgentInfo[] = [
     {
@@ -1403,6 +1681,11 @@ class KeelMockEngine {
         if (!target) {
           throw new Error(`未找到目标 Worktree: ${worktreeId}`);
         }
+        this.createMockCheckpoint(
+          worktreeId,
+          `同步基准 ${target.worktree.base_ref} 前`,
+          'before_sync',
+        );
         const repoName =
           this.repos.find((r) => r.id === target.worktree.repo_id)?.name ?? 'keel';
         const draft = Boolean(params.draft);
@@ -1438,6 +1721,11 @@ class KeelMockEngine {
         if (!target) {
           throw new Error(`未找到目标 Worktree: ${worktreeId}`);
         }
+        this.createMockCheckpoint(
+          worktreeId,
+          `同步基准 ${target.worktree.base_ref} 前`,
+          'before_sync',
+        );
         return this.ensureMockChecks(worktreeId);
       }
 
@@ -1447,6 +1735,11 @@ class KeelMockEngine {
         if (!target) {
           throw new Error(`未找到目标 Worktree: ${worktreeId}`);
         }
+        this.createMockCheckpoint(
+          worktreeId,
+          `同步基准 ${target.worktree.base_ref} 前`,
+          'before_sync',
+        );
         if (!target.session) {
           throw new Error(`Worktree ${worktreeId} 暂无可回灌的活跃会话`);
         }
@@ -1628,6 +1921,11 @@ class KeelMockEngine {
           prompt_sent: lines.join('\n'),
           head_drifted: headDrifted,
         };
+        this.createMockCheckpoint(
+          worktreeId,
+          `派发 ${selected.length} 条批注前`,
+          'before_dispatch',
+        );
         return resp;
       }
 
@@ -1842,6 +2140,11 @@ class KeelMockEngine {
         if (!target) {
           throw new Error(`未找到目标 Worktree: ${worktreeId}`);
         }
+        this.createMockCheckpoint(
+          worktreeId,
+          `同步基准 ${target.worktree.base_ref} 前`,
+          'before_sync',
+        );
 
         // wt-frame-codec 默认用于演示遇到同行冲突时自动 --abort 回滚保持工作区干净
         if (worktreeId === 'wt-frame-codec') {
@@ -1915,6 +2218,117 @@ class KeelMockEngine {
         }
         const resp: PermissionRespondResponse = { accepted: true };
         return resp;
+      }
+
+      case 'checkpoint.create': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const label = typeof params.label === 'string' ? params.label : undefined;
+        const trigger = (params.trigger as CheckpointTrigger | undefined) ?? 'manual';
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+        const cp = this.createMockCheckpoint(worktreeId, label, trigger);
+        return { checkpoint: structuredClone(cp) };
+      }
+
+      case 'checkpoint.list': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const list = [...(this.checkpointsByWorktree[worktreeId] ?? [])].sort(
+          (a, b) => b.seq - a.seq || b.created_at - a.created_at,
+        );
+        return { checkpoints: structuredClone(list) };
+      }
+
+      case 'checkpoint.diff': {
+        const checkpointId = String(params.checkpoint_id ?? '');
+        const compareToWorking = Boolean(params.compare_to_working_tree);
+        const allCheckpoints = Object.values(this.checkpointsByWorktree).flat();
+        const cp = allCheckpoints.find((c) => c.id === checkpointId);
+        if (!cp) {
+          throw new Error(`未找到快照 ${checkpointId}`);
+        }
+        const snapDiff = structuredClone(
+          this.checkpointDiffSnapshots[cp.id] ?? {
+            worktree_id: cp.worktree_id,
+            commit_hash: cp.snapshot_oid,
+            files: [],
+          },
+        );
+        if (!compareToWorking) {
+          return snapDiff;
+        }
+        const workingDiff =
+          this.diffsByWorktree[cp.worktree_id] ?? {
+            worktree_id: cp.worktree_id,
+            commit_hash: cp.head_commit,
+            files: [],
+          };
+        return this.diffSnapshotAgainstWorking(snapDiff, workingDiff);
+      }
+
+      case 'checkpoint.restore': {
+        const checkpointId = String(params.checkpoint_id ?? '');
+        const allCheckpoints = Object.values(this.checkpointsByWorktree).flat();
+        const targetCp = allCheckpoints.find((c) => c.id === checkpointId);
+        if (!targetCp) {
+          throw new Error(`未找到快照 ${checkpointId}`);
+        }
+
+        // 先自动生成回滚前安全备份快照
+        const backupCp = this.createMockCheckpoint(
+          targetCp.worktree_id,
+          '回滚前自动备份',
+          'before_restore',
+        );
+
+        const currentDiff =
+          this.diffsByWorktree[targetCp.worktree_id] ?? {
+            worktree_id: targetCp.worktree_id,
+            commit_hash: targetCp.head_commit,
+            files: [],
+          };
+        const targetSnap = structuredClone(
+          this.checkpointDiffSnapshots[targetCp.id] ?? {
+            worktree_id: targetCp.worktree_id,
+            commit_hash: targetCp.head_commit,
+            files: [],
+          },
+        );
+        const delta = this.diffSnapshotAgainstWorking(targetSnap, currentDiff);
+        const removedFiles = delta.files.filter((f) => f.status === 'added').length;
+        const restoredFiles = delta.files.filter((f) => f.status !== 'added').length;
+
+        this.diffsByWorktree[targetCp.worktree_id] = {
+          worktree_id: targetCp.worktree_id,
+          commit_hash: targetCp.head_commit,
+          files: structuredClone(targetSnap.files),
+        };
+        this.emit('event.git_changed', {
+          worktree_id: targetCp.worktree_id,
+          commit_hash: targetCp.head_commit,
+        });
+
+        const res: CheckpointRestoreResult = {
+          restored_checkpoint: structuredClone(targetCp),
+          backup_checkpoint: structuredClone(backupCp),
+          restored_files: restoredFiles,
+          removed_files: removedFiles,
+        };
+        return res;
+      }
+
+      case 'checkpoint.delete': {
+        const checkpointId = String(params.checkpoint_id ?? '');
+        for (const [wtId, list] of Object.entries(this.checkpointsByWorktree)) {
+          const next = list.filter((c) => c.id !== checkpointId);
+          if (next.length !== list.length) {
+            this.checkpointsByWorktree[wtId] = next;
+            delete this.checkpointDiffSnapshots[checkpointId];
+            return { deleted: true };
+          }
+        }
+        return { deleted: false };
       }
 
       default:

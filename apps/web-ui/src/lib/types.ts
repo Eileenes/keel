@@ -383,6 +383,37 @@ export interface FeedCiResult {
   prompt_sent: string;
 }
 
+/** 轮次快照触发来源 */
+export type CheckpointTrigger =
+  | 'manual'
+  | 'before_dispatch'
+  | 'before_queue_dispatch'
+  | 'agent_done'
+  | 'before_sync'
+  | 'before_restore';
+
+/** Worktree 零污染轮次快照记录 */
+export interface WorktreeCheckpoint {
+  id: string;
+  worktree_id: string;
+  seq: number;
+  label: string;
+  trigger: CheckpointTrigger;
+  head_commit: string;
+  snapshot_oid: string;
+  snapshot_ref: string;
+  files_changed: number;
+  created_at: number;
+}
+
+/** checkpoint.restore 时光倒流回滚结果 */
+export interface CheckpointRestoreResult {
+  restored_checkpoint: WorktreeCheckpoint;
+  backup_checkpoint: WorktreeCheckpoint | null;
+  restored_files: number;
+  removed_files: number;
+}
+
 /** 前端主导航视图标识 */
 export type ViewTab = 'kanban' | 'diff' | 'race';
 
@@ -403,7 +434,8 @@ export type KeelEventMethod =
   | 'event.permission_requested'
   | 'event.pty_resync'
   | 'event.race_updated'
-  | 'event.queue_updated';
+  | 'event.queue_updated'
+  | 'event.checkpoint_created';
 
 /** JSON-RPC 2.0 错误对象 */
 export interface RpcErrorPayload {

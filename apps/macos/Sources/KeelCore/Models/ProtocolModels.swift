@@ -1165,6 +1165,112 @@ public struct FeedCiResult: Codable, Hashable, Sendable {
     }
 }
 
+/// 轮次快照触发来源
+public enum CheckpointTrigger: String, Codable, Hashable, Sendable {
+    /// 手动创建
+    case manual
+    /// 派发红笔批注前自动创建
+    case beforeDispatch = "before_dispatch"
+    /// Steering Queue 自动派发前自动创建
+    case beforeQueueDispatch = "before_queue_dispatch"
+    /// Agent 轮次完成后创建
+    case agentDone = "agent_done"
+    /// 同步基准分支前自动创建
+    case beforeSync = "before_sync"
+    /// 时光倒流回滚前自动备份
+    case beforeRestore = "before_restore"
+
+    /// 中文展示名称
+    public var displayName: String {
+        switch self {
+        case .manual: return "手动"
+        case .beforeDispatch: return "派发批注前"
+        case .beforeQueueDispatch: return "排队派发前"
+        case .agentDone: return "Agent 完成后"
+        case .beforeSync: return "同步基准前"
+        case .beforeRestore: return "回滚前备份"
+        }
+    }
+}
+
+/// Worktree 零污染轮次快照记录
+public struct WorktreeCheckpoint: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let worktreeId: String
+    public let seq: UInt32
+    public let label: String
+    public let trigger: CheckpointTrigger
+    public let headCommit: String
+    public let snapshotOid: String
+    public let snapshotRef: String
+    public let filesChanged: UInt32
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case worktreeId = "worktree_id"
+        case seq
+        case label
+        case trigger
+        case headCommit = "head_commit"
+        case snapshotOid = "snapshot_oid"
+        case snapshotRef = "snapshot_ref"
+        case filesChanged = "files_changed"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        worktreeId: String,
+        seq: UInt32,
+        label: String,
+        trigger: CheckpointTrigger,
+        headCommit: String,
+        snapshotOid: String,
+        snapshotRef: String,
+        filesChanged: UInt32,
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.worktreeId = worktreeId
+        self.seq = seq
+        self.label = label
+        self.trigger = trigger
+        self.headCommit = headCommit
+        self.snapshotOid = snapshotOid
+        self.snapshotRef = snapshotRef
+        self.filesChanged = filesChanged
+        self.createdAt = createdAt
+    }
+}
+
+/// `checkpoint.restore` 时光倒流回滚结果
+public struct CheckpointRestoreResult: Codable, Hashable, Sendable {
+    public let restoredCheckpoint: WorktreeCheckpoint
+    public let backupCheckpoint: WorktreeCheckpoint?
+    public let restoredFiles: Int
+    public let removedFiles: Int
+
+    enum CodingKeys: String, CodingKey {
+        case restoredCheckpoint = "restored_checkpoint"
+        case backupCheckpoint = "backup_checkpoint"
+        case restoredFiles = "restored_files"
+        case removedFiles = "removed_files"
+    }
+
+    public init(
+        restoredCheckpoint: WorktreeCheckpoint,
+        backupCheckpoint: WorktreeCheckpoint? = nil,
+        restoredFiles: Int,
+        removedFiles: Int
+    ) {
+        self.restoredCheckpoint = restoredCheckpoint
+        self.backupCheckpoint = backupCheckpoint
+        self.restoredFiles = restoredFiles
+        self.removedFiles = removedFiles
+    }
+}
+
 /// 赛马对比中单个参赛 Agent 的实时状态与指标
 public struct RaceEntry: Codable, Hashable, Sendable {
     public let raceId: String
@@ -1378,6 +1484,12 @@ public enum RpcConstants {
         public static let memorySummary = "memory.summary"
         public static let extensionStatus = "extension.status"
         public static let extensionToggle = "extension.toggle"
+
+        public static let checkpointCreate = "checkpoint.create"
+        public static let checkpointList = "checkpoint.list"
+        public static let checkpointDiff = "checkpoint.diff"
+        public static let checkpointRestore = "checkpoint.restore"
+        public static let checkpointDelete = "checkpoint.delete"
     }
 
     /// Keel 服务端主动推送事件常量（与 Rust `rpc::events` 一一对应）
@@ -1390,6 +1502,7 @@ public enum RpcConstants {
         public static let ptyResync = "event.pty_resync"
         public static let raceUpdated = "event.race_updated"
         public static let queueUpdated = "event.queue_updated"
+        public static let checkpointCreated = "event.checkpoint_created"
     }
 }
 

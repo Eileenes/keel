@@ -775,6 +775,62 @@ pub struct KeelConfig {
     pub agents: AgentsConfig,
 }
 
+/// 轮次快照触发来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointTrigger {
+    /// 用户手动创建的轮次快照
+    Manual,
+    /// 派发红笔代码审阅批注前自动快照
+    BeforeDispatch,
+    /// Steering Queue 自动派发下一条排队指令前自动快照
+    BeforeQueueDispatch,
+    /// Agent 单轮任务完成后快照
+    AgentDone,
+    /// Worktree 执行基准同步前自动快照
+    BeforeSync,
+    /// 执行时光倒流回滚前自动生成的安全备份快照
+    BeforeRestore,
+}
+
+/// Worktree 零污染轮次快照记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCheckpoint {
+    /// 快照唯一标识
+    pub id: String,
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// 同一 Worktree 内单调递增的轮次序号（从 1 开始）
+    pub seq: u32,
+    /// 快照可读标签描述
+    pub label: String,
+    /// 快照触发来源
+    pub trigger: CheckpointTrigger,
+    /// 快照基准父提交 `HEAD` Commit Hash
+    pub head_commit: String,
+    /// 快照对应的隐藏 Git Commit 对象 OID
+    pub snapshot_oid: String,
+    /// 隐藏 Git 引用名称（`refs/keel/checkpoints/<wt_id>/<seq>`）
+    pub snapshot_ref: String,
+    /// 相对父提交变更的文件数量
+    pub files_changed: u32,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// `checkpoint.restore` 时光倒流回滚操作结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRestoreResult {
+    /// 已还原到的目标快照记录
+    pub restored_checkpoint: WorktreeCheckpoint,
+    /// 回滚前自动生成的工作区安全备份快照（`BeforeRestore`）
+    pub backup_checkpoint: Option<WorktreeCheckpoint>,
+    /// 从目标快照恢复写入的文件数量
+    pub restored_files: usize,
+    /// 清理删除目标快照中不存在的多余未忽略文件数量
+    pub removed_files: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,5 +1147,70 @@ resume_arg = "--restore"
         let queue_back: QueuedPromptItem =
             serde_json::from_str(&queue_json).expect("反序列化 QueuedPromptItem 失败");
         assert_eq!(queue_back, queue_item);
+    }
+
+    #[test]
+    fn test_checkpoint_models_roundtrip() {
+        for (trigger, expected_json) in [
+            (CheckpointTrigger::Manual, "\"manual\""),
+            (CheckpointTrigger::BeforeDispatch, "\"before_dispatch\""),
+            (
+                CheckpointTrigger::BeforeQueueDispatch,
+                "\"before_queue_dispatch\"",
+            ),
+            (CheckpointTrigger::AgentDone, "\"agent_done\""),
+            (CheckpointTrigger::BeforeSync, "\"before_sync\""),
+            (CheckpointTrigger::BeforeRestore, "\"before_restore\""),
+        ] {
+            let encoded = serde_json::to_string(&trigger).expect("序列化 CheckpointTrigger 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: CheckpointTrigger =
+                serde_json::from_str(&encoded).expect("反序列化 CheckpointTrigger 失败");
+            assert_eq!(decoded, trigger);
+        }
+
+        let cp1 = WorktreeCheckpoint {
+            id: "cp-1".to_string(),
+            worktree_id: "wt-1".to_string(),
+            seq: 1,
+            label: "Round 1 完成".to_string(),
+            trigger: CheckpointTrigger::Manual,
+            head_commit: "1111111111111111111111111111111111111111".to_string(),
+            snapshot_oid: "2222222222222222222222222222222222222222".to_string(),
+            snapshot_ref: "refs/keel/checkpoints/wt-1/1".to_string(),
+            files_changed: 3,
+            created_at: 1_767_225_601_000,
+        };
+        let cp_json = serde_json::to_string(&cp1).expect("序列化 WorktreeCheckpoint 失败");
+        assert!(cp_json.contains("\"trigger\":\"manual\""));
+        let cp_back: WorktreeCheckpoint =
+            serde_json::from_str(&cp_json).expect("反序列化 WorktreeCheckpoint 失败");
+        assert_eq!(cp_back, cp1);
+
+        let backup = WorktreeCheckpoint {
+            id: "cp-2".to_string(),
+            worktree_id: "wt-1".to_string(),
+            seq: 2,
+            label: "回滚前自动备份".to_string(),
+            trigger: CheckpointTrigger::BeforeRestore,
+            head_commit: "1111111111111111111111111111111111111111".to_string(),
+            snapshot_oid: "3333333333333333333333333333333333333333".to_string(),
+            snapshot_ref: "refs/keel/checkpoints/wt-1/2".to_string(),
+            files_changed: 4,
+            created_at: 1_767_225_602_000,
+        };
+
+        let restore_res = CheckpointRestoreResult {
+            restored_checkpoint: cp1,
+            backup_checkpoint: Some(backup),
+            restored_files: 2,
+            removed_files: 1,
+        };
+        let restore_json =
+            serde_json::to_string(&restore_res).expect("序列化 CheckpointRestoreResult 失败");
+        assert!(restore_json.contains("\"trigger\":\"before_restore\""));
+        let restore_back: CheckpointRestoreResult =
+            serde_json::from_str(&restore_json).expect("反序列化 CheckpointRestoreResult 失败");
+        assert_eq!(restore_back, restore_res);
     }
 }

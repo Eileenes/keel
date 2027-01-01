@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 43 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 48 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,9 +7,9 @@ use keel_protocol::rpc::{
     error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
 };
 use keel_protocol::{
-    AgentKind, AnnotationStatus, CiCheckItem, ConflictRadarReport, DiffSide, FeedCiResult,
-    PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SyncStrategy, Worktree,
-    WorktreeStatus,
+    AgentKind, AnnotationStatus, CheckpointTrigger, CiCheckItem, ConflictRadarReport, DiffSide,
+    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SyncStrategy,
+    Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -325,6 +325,20 @@ async fn handle_method(
             let p: Params = parse_params(params)?;
             let wt = load_worktree(core, &p.worktree_id)?;
             let strategy = p.strategy.unwrap_or(SyncStrategy::Rebase);
+
+            // 执行同步基准分支前自动打零污染快照（静默容错，不阻断主流程）
+            let sync_cp_label = format!("同步基准 {} 前", wt.base_ref);
+            if let Err(err) = core.create_checkpoint(
+                &wt.id,
+                Some(&sync_cp_label),
+                CheckpointTrigger::BeforeSync,
+            ) {
+                tracing::warn!(
+                    "同步基准分支前自动打快照失败（不阻断主流程，wt={}）: {err}",
+                    wt.id
+                );
+            }
+
             let sync_res = worktree_engine::sync_worktree_with_base(&wt, strategy)
                 .map_err(wt_err_to_rpc)?;
             if sync_res.synced && !sync_res.already_up_to_date {
@@ -1014,6 +1028,19 @@ async fn handle_method(
             let (prompt_sent, head_drifted) =
                 build_review_dispatch_prompt(&current_head, &p.commit_hash, &selected);
 
+            // 派发红笔批注前自动打零污染快照（静默容错，不阻断批注派发主流程）
+            let dispatch_cp_label = format!("派发 {} 条批注前", selected.len());
+            if let Err(err) = core.create_checkpoint(
+                &wt.id,
+                Some(&dispatch_cp_label),
+                CheckpointTrigger::BeforeDispatch,
+            ) {
+                tracing::warn!(
+                    "派发红笔批注前自动打快照失败（不阻断主流程，wt={}）: {err}",
+                    wt.id
+                );
+            }
+
             core.agent_tracker
                 .dispatch_prompt(&session.id, &prompt_sent)
                 .await
@@ -1157,6 +1184,87 @@ async fn handle_method(
                 serde_json::to_value(res).map_err(|e| internal_err(e.to_string()))?,
                 None,
             ))
+        }
+
+        // ==================== 零污染轮次快照与时光倒流回滚 ====================
+        methods::CHECKPOINT_CREATE => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default)]
+                trigger: Option<CheckpointTrigger>,
+            }
+            let p: Params = parse_params(params)?;
+            let trigger = p.trigger.unwrap_or(CheckpointTrigger::Manual);
+            let checkpoint = core
+                .create_checkpoint(&p.worktree_id, p.label.as_deref(), trigger)
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "checkpoint": checkpoint }), None))
+        }
+        methods::CHECKPOINT_LIST => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let _wt = load_worktree(core, &p.worktree_id)?;
+            let checkpoints = core
+                .store
+                .list_checkpoints(&p.worktree_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "checkpoints": checkpoints }), None))
+        }
+        methods::CHECKPOINT_DIFF => {
+            #[derive(Deserialize)]
+            struct Params {
+                checkpoint_id: String,
+                #[serde(default)]
+                compare_to_working_tree: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let cp = core
+                .store
+                .get_checkpoint(&p.checkpoint_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("快照 {}", p.checkpoint_id)))?;
+            let wt = load_worktree(core, &cp.worktree_id)?;
+            let diff = worktree_engine::diff_checkpoint(
+                &wt,
+                &cp.snapshot_oid,
+                p.compare_to_working_tree,
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(diff).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::CHECKPOINT_RESTORE => {
+            #[derive(Deserialize)]
+            struct Params {
+                checkpoint_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let result = core
+                .restore_checkpoint(&p.checkpoint_id)
+                .map_err(core_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::CHECKPOINT_DELETE => {
+            #[derive(Deserialize)]
+            struct Params {
+                checkpoint_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let deleted = core
+                .delete_checkpoint(&p.checkpoint_id)
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "deleted": deleted }), None))
         }
 
         other => Err(RpcError::new(

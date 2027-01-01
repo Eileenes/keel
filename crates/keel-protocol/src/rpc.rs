@@ -84,6 +84,13 @@ pub mod methods {
     // 扩展（如共享 MCP 或辅助插件）状态与开关
     pub const EXTENSION_STATUS: &str = "extension.status";
     pub const EXTENSION_TOGGLE: &str = "extension.toggle";
+
+    // 零污染 Agent 轮次快照（Checkpoint / Time-Travel）
+    pub const CHECKPOINT_CREATE: &str = "checkpoint.create";
+    pub const CHECKPOINT_LIST: &str = "checkpoint.list";
+    pub const CHECKPOINT_DIFF: &str = "checkpoint.diff";
+    pub const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
+    pub const CHECKPOINT_DELETE: &str = "checkpoint.delete";
 }
 
 /// Keel 服务端主动向客户端推送的事件通知常量
@@ -104,6 +111,8 @@ pub mod events {
     pub const RACE_UPDATED: &str = "event.race_updated";
     /// 会话 Steering Queue 排队指令变更推送
     pub const QUEUE_UPDATED: &str = "event.queue_updated";
+    /// 轮次快照创建完成推送
+    pub const CHECKPOINT_CREATED: &str = "event.checkpoint_created";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -319,8 +328,13 @@ mod tests {
             methods::MEMORY_SUMMARY,
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
+            methods::CHECKPOINT_CREATE,
+            methods::CHECKPOINT_LIST,
+            methods::CHECKPOINT_DIFF,
+            methods::CHECKPOINT_RESTORE,
+            methods::CHECKPOINT_DELETE,
         ];
-        assert_eq!(all_methods.len(), 43);
+        assert_eq!(all_methods.len(), 48);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -334,8 +348,9 @@ mod tests {
             events::PTY_RESYNC,
             events::RACE_UPDATED,
             events::QUEUE_UPDATED,
+            events::CHECKPOINT_CREATED,
         ];
-        assert_eq!(all_events.len(), 8);
+        assert_eq!(all_events.len(), 9);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

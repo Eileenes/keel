@@ -321,6 +321,9 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarVC.onOpenDiffReview = { [weak self] bundle in
             self?.openDiffReview(for: bundle)
         }
+        sidebarVC.onCreateCheckpoint = { [weak self] bundle in
+            self?.promptCreateCheckpoint(for: bundle)
+        }
         sidebarVC.onSyncWorktreeBase = { [weak self] bundle, strategy in
             self?.syncWorktreeBase(bundle, strategy: strategy)
         }
@@ -1368,6 +1371,16 @@ public final class MainSplitViewController: NSSplitViewController {
         let selectedBundle = bundles.first(where: { $0.worktree.id == selectedWorktreeId && $0.worktree.status == .active })
         entries.append(
             CommandPaletteEntry(
+                id: "action:create-checkpoint",
+                title: "创建当前分支时光快照（Checkpoint）",
+                subtitle: selectedBundle.map { "为 \($0.worktree.branch) 创建零污染轮次快照（不改 git log / stash）" }
+                    ?? "请先选择一个活跃 Worktree",
+                category: "时光机",
+                keywords: ["checkpoint", "snapshot", "time travel", "快照", "时光", "回滚"]
+            )
+        )
+        entries.append(
+            CommandPaletteEntry(
                 id: "action:sync-current-base",
                 title: "同步当前分支基准（Rebase）",
                 subtitle: selectedBundle.map { "将 \($0.worktree.branch) 安全变基同步至 \($0.worktree.baseRef)（冲突自动回滚）" }
@@ -1522,6 +1535,12 @@ public final class MainSplitViewController: NSSplitViewController {
         }
         if id == "action:scan-conflict-radar" {
             scanConflictRadarFromPalette()
+            return
+        }
+        if id == "action:create-checkpoint" {
+            if let bundle = requireSelectedActiveBundle(actionName: "创建当前分支时光快照（Checkpoint）") {
+                promptCreateCheckpoint(for: bundle)
+            }
             return
         }
         if id == "action:sync-current-base" {
@@ -1742,6 +1761,60 @@ public final class MainSplitViewController: NSSplitViewController {
             } catch {
                 self.presentErrorAlert(title: "回灌 CI 失败给 Agent 失败", error: error)
             }
+        }
+    }
+
+    /// 弹出轻量化快照标签输入框并在指定 Worktree 创建零污染时光快照
+    private func promptCreateCheckpoint(for bundle: WorktreeBundle) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "创建当前分支时光快照（\(bundle.worktree.branch)）"
+        alert.informativeText = "通过独立临时索引写入隐藏引用 refs/keel/checkpoints/...，不会污染分支提交历史、暂存区或 git stash。"
+        alert.addButton(withTitle: "创建快照")
+        alert.addButton(withTitle: "取消")
+
+        let labelField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        labelField.placeholderString = "快照标签（可选，例如：Round 1 验证通过）"
+        alert.accessoryView = labelField
+
+        let executeCreate: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let rawLabel = labelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let labelOpt = rawLabel.isEmpty ? nil : rawLabel
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let cp = try await self.udsClient.createCheckpoint(
+                        worktreeId: bundle.worktree.id,
+                        label: labelOpt
+                    )
+                    let doneAlert = NSAlert()
+                    doneAlert.alertStyle = .informational
+                    doneAlert.messageText = "已创建时光快照 #\(cp.seq)（\(cp.label)）"
+                    doneAlert.informativeText = "改动文件数：\(cp.filesChanged)\n引用：\(cp.snapshotRef)\n可在「红笔 Diff 审阅」视图顶部的时光机时间线中对比或一键回滚。"
+                    doneAlert.addButton(withTitle: "打开时光机时间线")
+                    doneAlert.addButton(withTitle: "完成")
+
+                    let handleDone: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                        guard resp == .alertFirstButtonReturn else { return }
+                        self?.openDiffReview(for: bundle)
+                    }
+                    if let window = self.view.window {
+                        doneAlert.beginSheetModal(for: window, completionHandler: handleDone)
+                    } else {
+                        handleDone(doneAlert.runModal())
+                    }
+                } catch {
+                    self.presentErrorAlert(title: "创建时光快照失败", error: error)
+                }
+            }
+        }
+
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: executeCreate)
+        } else {
+            executeCreate(alert.runModal())
         }
     }
 

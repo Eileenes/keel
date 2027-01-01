@@ -8,8 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2179,6 +2180,554 @@ pub fn fetch_failed_ci_log(worktree: &Worktree, max_chars: usize) -> String {
     let fallback = "未能从 GitHub Actions 拉取到失败日志（可能尚未安装/登录 gh，或当前分支暂无失败的工作流运行记录）。";
     let (safe, _) = truncate_chars_prefix(fallback, max_chars);
     safe.to_string()
+}
+
+// ==================== 零污染 Agent 轮次快照与时光倒流引擎 ====================
+
+/// 校验并返回合法的 Worktree 目录路径字符串
+fn ensure_worktree_dir(worktree: &Worktree) -> Result<(&Path, String), WorktreeError> {
+    let wt_path = Path::new(&worktree.worktree_path);
+    if !wt_path.exists() {
+        return Err(WorktreeError::InvalidRepo {
+            path: worktree.worktree_path.clone(),
+            reason: "Worktree 目录不存在".to_string(),
+        });
+    }
+    Ok((wt_path, wt_path.to_string_lossy().into_owned()))
+}
+
+/// 解析以 NUL (`\0`) 分隔的 Git 路径列表输出
+fn split_nul_paths(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+/// 校验相对路径安全（禁止绝对路径、`..` 穿越或触碰 `.git` 元数据目录）
+fn is_safe_worktree_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        return false;
+    }
+    let p = Path::new(rel);
+    !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// 获取 Git 空树对象 OID（兼容仓库尚无初始提交的场景）
+fn empty_tree_oid(repo_path: &Path) -> Result<String, WorktreeError> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo_path.to_string_lossy(),
+            "hash-object",
+            "-t",
+            "tree",
+            "/dev/null",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "计算空树对象 OID 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// 在独立临时 `GIT_INDEX_FILE` 中构建当前工作区完整瞬时 Tree OID（绝对不触碰真实 `.git/index`）
+fn build_working_tree_in_temp_index(
+    wt_path: &Path,
+    head_commit: &str,
+) -> Result<String, WorktreeError> {
+    let wt_str = wt_path.to_string_lossy();
+    // 使用独立临时目录中的未创建索引文件路径，由 `git read-tree` 自动初始化并随 Drop 彻底销毁
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_index = tmp_dir.path().join("index");
+
+    let read_tree_arg = if head_commit.is_empty() {
+        "--empty"
+    } else {
+        "HEAD"
+    };
+    let read_out = Command::new("git")
+        .args(["-C", &wt_str, "read-tree", read_tree_arg])
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output()?;
+    if !read_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "临时索引初始化 read-tree 失败: {}",
+            String::from_utf8_lossy(&read_out.stderr).trim()
+        )));
+    }
+
+    // `git add -A` 自动收集已跟踪改动与未被 `.gitignore` 忽略的新文件，天然跳过 node_modules / target / .env
+    let add_out = Command::new("git")
+        .args(["-C", &wt_str, "add", "-A"])
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output()?;
+    if !add_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "临时索引收集工作区文件 add -A 失败: {}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        )));
+    }
+
+    let tree_out = Command::new("git")
+        .args(["-C", &wt_str, "write-tree"])
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .output()?;
+    if !tree_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "临时索引写入树对象 write-tree 失败: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        )));
+    }
+
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if tree_oid.is_empty() {
+        return Err(WorktreeError::Git("git write-tree 返回了空树对象 OID".to_string()));
+    }
+    Ok(tree_oid)
+}
+
+/// 验证目标快照提交对象是否存在于对象库中
+fn verify_snapshot_commit(wt_path: &Path, snapshot_oid: &str) -> Result<(), WorktreeError> {
+    let spec = format!("{snapshot_oid}^{{commit}}");
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &wt_path.to_string_lossy(),
+            "cat-file",
+            "-e",
+            &spec,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "目标快照对象 `{snapshot_oid}` 不存在或已失效: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// 列出 Worktree 当前所有受跟踪文件 + 未被 `.gitignore` 忽略的新建未跟踪文件集合
+fn collect_non_ignored_working_files(wt_path: &Path) -> Result<BTreeSet<String>, WorktreeError> {
+    let wt_str = wt_path.to_string_lossy();
+    let mut files = BTreeSet::new();
+
+    for extra_args in [
+        vec!["-C", &wt_str, "-c", "core.quotePath=false", "ls-files", "-z"],
+        vec![
+            "-C",
+            &wt_str,
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    ] {
+        let out = Command::new("git").args(&extra_args).output()?;
+        if !out.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "枚举工作区文件集合失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        for path in split_nul_paths(&out.stdout) {
+            if is_safe_worktree_rel_path(&path) {
+                files.insert(path);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+/// 列出目标快照树中的全部文件路径集合
+fn collect_snapshot_tree_files(
+    wt_path: &Path,
+    snapshot_oid: &str,
+) -> Result<BTreeSet<String>, WorktreeError> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &wt_path.to_string_lossy(),
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            snapshot_oid,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "读取快照文件清单失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let files = split_nul_paths(&out.stdout)
+        .into_iter()
+        .filter(|p| is_safe_worktree_rel_path(p))
+        .collect();
+    Ok(files)
+}
+
+/// 从已删除文件的直接父目录开始向上回收变空目录（绝不删除 `wt_path` 自身或含忽略文件的非空目录）
+fn remove_empty_parents_until(start_dir: Option<&Path>, wt_root: &Path) {
+    let mut cur = start_dir;
+    while let Some(dir) = cur {
+        if dir == wt_root || !dir.starts_with(wt_root) {
+            break;
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            break;
+        }
+        // `remove_dir` 仅在目录彻底为空时成功，含 `.env` / `node_modules` 等忽略文件的目录会自动安全保留
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// 创建零污染轮次快照：
+/// 使用临时 `GIT_INDEX_FILE` + `read-tree HEAD` + `add -A` + `write-tree` + `commit-tree` + `update-ref`，
+/// 绝不触碰真实 `.git/index`、绝不污染 `git log` 与 `git stash list`。
+/// 返回 `(head_commit, snapshot_oid, snapshot_ref, files_changed)`。
+pub fn create_zero_pollution_checkpoint(
+    worktree: &Worktree,
+    seq: u32,
+    label: &str,
+) -> Result<(String, String, String, u32), WorktreeError> {
+    let (wt_path, wt_str) = ensure_worktree_dir(worktree)?;
+    let head_commit = current_head_hash(wt_path);
+    let tree_oid = build_working_tree_in_temp_index(wt_path, &head_commit)?;
+
+    let commit_msg = format!("keel checkpoint #{seq}: {label}");
+    let mut commit_args = vec![
+        "-C".to_string(),
+        wt_str.clone(),
+        "-c".to_string(),
+        "user.name=Keel Agent".to_string(),
+        "-c".to_string(),
+        "user.email=keel@local".to_string(),
+        "commit-tree".to_string(),
+        tree_oid,
+    ];
+    if !head_commit.is_empty() {
+        commit_args.push("-p".to_string());
+        commit_args.push(head_commit.clone());
+    }
+    commit_args.push("-m".to_string());
+    commit_args.push(commit_msg);
+
+    let commit_out = Command::new("git").args(&commit_args).output()?;
+    if !commit_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "git commit-tree 创建快照对象失败: {}",
+            String::from_utf8_lossy(&commit_out.stderr).trim()
+        )));
+    }
+    let snapshot_oid = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+    if snapshot_oid.is_empty() {
+        return Err(WorktreeError::Git("git commit-tree 返回了空的 OID".to_string()));
+    }
+
+    let snapshot_ref = format!("refs/keel/checkpoints/{}/{seq}", worktree.id);
+    let ref_out = Command::new("git")
+        .args(["-C", &wt_str, "update-ref", &snapshot_ref, &snapshot_oid])
+        .output()?;
+    if !ref_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "git update-ref 写入隐藏快照引用失败: {}",
+            String::from_utf8_lossy(&ref_out.stderr).trim()
+        )));
+    }
+
+    let files_changed = if head_commit.is_empty() {
+        collect_snapshot_tree_files(wt_path, &snapshot_oid)?.len() as u32
+    } else {
+        let diff_out = Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                "-z",
+                &head_commit,
+                &snapshot_oid,
+            ])
+            .output()?;
+        if !diff_out.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "统计快照改动文件数失败: {}",
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            )));
+        }
+        split_nul_paths(&diff_out.stdout).len() as u32
+    };
+
+    Ok((head_commit, snapshot_oid, snapshot_ref, files_changed))
+}
+
+/// 零污染对比快照差异：
+/// - `compare_to_working_tree == false`：返回快照相对其父提交 `HEAD` 的全部改动；
+/// - `compare_to_working_tree == true`：先在临时索引计算当前工作区瞬时树 `<current_tree>`，再对比 `<snapshot_oid>` 与 `<current_tree>`。
+pub fn diff_checkpoint(
+    worktree: &Worktree,
+    snapshot_oid: &str,
+    compare_to_working_tree: bool,
+) -> Result<GitDiffResponse, WorktreeError> {
+    let (wt_path, wt_str) = ensure_worktree_dir(worktree)?;
+    verify_snapshot_commit(wt_path, snapshot_oid)?;
+
+    let (left_ref, right_ref) = if compare_to_working_tree {
+        let head_commit = current_head_hash(wt_path);
+        let current_tree = build_working_tree_in_temp_index(wt_path, &head_commit)?;
+        (snapshot_oid.to_string(), current_tree)
+    } else {
+        let parent_spec = format!("{snapshot_oid}^");
+        let parent_out = Command::new("git")
+            .args(["-C", &wt_str, "rev-parse", "--verify", "--quiet", &parent_spec])
+            .output()?;
+        let base_oid = if parent_out.status.success() {
+            String::from_utf8_lossy(&parent_out.stdout).trim().to_string()
+        } else {
+            empty_tree_oid(wt_path)?
+        };
+        (base_oid, snapshot_oid.to_string())
+    };
+
+    let diff_out = Command::new("git")
+        .args([
+            "-C",
+            &wt_str,
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "-U3",
+            &left_ref,
+            &right_ref,
+        ])
+        .output()?;
+    if !diff_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "计算快照 Diff 失败: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        )));
+    }
+
+    let files = parse_unified_diff(&String::from_utf8_lossy(&diff_out.stdout));
+    Ok(GitDiffResponse {
+        worktree_id: worktree.id.clone(),
+        commit_hash: snapshot_oid.to_string(),
+        files,
+    })
+}
+
+/// 零污染还原工作区文件到目标快照树（不动 `HEAD` 与真实 `.git/index`，精准清除多余未忽略文件并保留 `.gitignore` 忽略目录）：
+/// 返回 `(restored_files, removed_files)`。
+pub fn restore_zero_pollution_checkpoint(
+    worktree: &Worktree,
+    snapshot_oid: &str,
+) -> Result<(usize, usize), WorktreeError> {
+    let (wt_path, wt_str) = ensure_worktree_dir(worktree)?;
+    verify_snapshot_commit(wt_path, snapshot_oid)?;
+
+    let current_files = collect_non_ignored_working_files(wt_path)?;
+    let target_files = collect_snapshot_tree_files(wt_path, snapshot_oid)?;
+    let head_commit = current_head_hash(wt_path);
+    let current_tree = build_working_tree_in_temp_index(wt_path, &head_commit)?;
+
+    // 1. 先计算需从快照恢复写入的文件清单（禁止折叠为 rename，避免漏写）
+    let restore_list_out = Command::new("git")
+        .args([
+            "-C",
+            &wt_str,
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--diff-filter=ACMRT",
+            "--name-only",
+            "-z",
+            &current_tree,
+            snapshot_oid,
+        ])
+        .output()?;
+    if !restore_list_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "计算待还原文件列表失败: {}",
+            String::from_utf8_lossy(&restore_list_out.stderr).trim()
+        )));
+    }
+    let files_to_restore: Vec<String> = split_nul_paths(&restore_list_out.stdout)
+        .into_iter()
+        .filter(|p| is_safe_worktree_rel_path(p) && target_files.contains(p))
+        .collect();
+
+    // 2. 删除 `current_files - target_files` 中的多余文件并向上清理空目录（绝不误删 `.gitignore` 忽略文件）
+    let mut removed_files = 0usize;
+    for rel in current_files.difference(&target_files) {
+        if !is_safe_worktree_rel_path(rel) {
+            continue;
+        }
+        let full_path = wt_path.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+            if !meta.is_dir() {
+                std::fs::remove_file(&full_path)?;
+                removed_files += 1;
+                remove_empty_parents_until(full_path.parent(), wt_path);
+            }
+        }
+    }
+
+    // 3. 在临时索引加载快照树并精确签出 `files_to_restore`（不污染真实 `.git/index` 与 `HEAD`）
+    if !files_to_restore.is_empty() {
+        // 先处理路径中可能存在的文件/空目录类型冲突
+        for rel in &files_to_restore {
+            let full_path = wt_path.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+                if meta.is_dir() {
+                    let _ = std::fs::remove_dir(&full_path);
+                }
+            }
+            if let Some(parent) = Path::new(rel).parent() {
+                for anc in parent.ancestors() {
+                    if anc.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let anc_full = wt_path.join(anc);
+                    if let Ok(meta) = std::fs::symlink_metadata(&anc_full) {
+                        if !meta.is_dir() {
+                            let _ = std::fs::remove_file(&anc_full);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tmp_dir = tempfile::tempdir()?;
+        let tmp_index = tmp_dir.path().join("index");
+        let read_out = Command::new("git")
+            .args(["-C", &wt_str, "read-tree", snapshot_oid])
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .output()?;
+        if !read_out.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "临时索引加载目标快照失败: {}",
+                String::from_utf8_lossy(&read_out.stderr).trim()
+            )));
+        }
+
+        let mut child = Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "-c",
+                "core.quotePath=false",
+                "checkout-index",
+                "-f",
+                "-z",
+                "--stdin",
+            ])
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            for rel in &files_to_restore {
+                stdin.write_all(rel.as_bytes())?;
+                stdin.write_all(&[0])?;
+            }
+        }
+        let checkout_out = child.wait_with_output()?;
+        if !checkout_out.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "git checkout-index 还原快照文件失败: {}",
+                String::from_utf8_lossy(&checkout_out.stderr).trim()
+            )));
+        }
+    }
+
+    Ok((files_to_restore.len(), removed_files))
+}
+
+/// 删除单条快照对应的隐藏 Git 引用 `refs/keel/checkpoints/<wt_id>/<seq>`
+pub fn delete_checkpoint_ref(
+    worktree_path_or_repo: &Path,
+    snapshot_ref: &str,
+) -> Result<(), WorktreeError> {
+    let trimmed = snapshot_ref.trim();
+    if trimmed.is_empty() || !worktree_path_or_repo.exists() {
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &worktree_path_or_repo.to_string_lossy(),
+            "update-ref",
+            "-d",
+            trimmed,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "删除快照引用 `{trimmed}` 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// 清理指定 Worktree 名下全部隐藏快照引用 `refs/keel/checkpoints/<wt_id>/*`
+pub fn prune_worktree_checkpoint_refs(
+    repo_root: &Path,
+    worktree_id: &str,
+) -> Result<usize, WorktreeError> {
+    let wt_id = worktree_id.trim();
+    if wt_id.is_empty() || !repo_root.exists() {
+        return Ok(0);
+    }
+    let prefix = format!("refs/keel/checkpoints/{wt_id}");
+    let repo_str = repo_root.to_string_lossy();
+    let list_out = Command::new("git")
+        .args(["-C", &repo_str, "for-each-ref", "--format=%(refname)", &prefix])
+        .output()?;
+    if !list_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "枚举 Worktree `{wt_id}` 快照引用失败: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        )));
+    }
+
+    let refs: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let mut deleted = 0usize;
+    for ref_name in refs {
+        delete_checkpoint_ref(repo_root, &ref_name)?;
+        deleted += 1;
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]

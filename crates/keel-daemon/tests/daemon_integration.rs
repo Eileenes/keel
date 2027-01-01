@@ -22,9 +22,10 @@ use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, ConflictRadarReport, DiffSide,
-    FeedCiResult, QueuedPromptItem, QueuedPromptStatus, RaceStatus, SyncStrategy, VerifyStatus,
-    WorktreeSyncResult,
+    AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, CheckpointRestoreResult,
+    CheckpointTrigger, ConflictRadarReport, DiffSide, FeedCiResult, GitDiffResponse,
+    QueuedPromptItem, QueuedPromptStatus, RaceStatus, SyncStrategy, VerifyStatus,
+    WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -2172,6 +2173,427 @@ resume_arg = "--resume"
         Some(json!({ "worktree_id": wt_id })),
     )
     .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 14：零污染 Agent 轮次快照（Checkpoint / Time-Travel）与双向回滚测试
+// =========================================================================
+#[tokio::test]
+async fn test_14_zero_pollution_checkpoints_and_time_travel() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    // 写入初始 app.rs 与 .gitignore（忽略 .env、node_modules/、target/）
+    fs::write(repo_dir.join(".gitignore"), ".env\nnode_modules/\ntarget/\n").unwrap();
+    fs::write(repo_dir.join("app.rs"), "pub fn version() -> u32 { 0 }\n").unwrap();
+    let run_repo_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("执行仓库 git 命令失败");
+        assert!(
+            out.status.success(),
+            "git {:?} 失败: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_repo_git(&["add", ".gitignore", "app.rs"]);
+    run_repo_git(&["commit", "-m", "add app.rs and gitignore"]);
+    let initial_log = run_repo_git(&["log", "--oneline"]);
+
+    let sock_path = dir.path().join("checkpoint.sock");
+    let db_path = dir.path().join("checkpoint.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 订阅事件流验证 event.checkpoint_created 推送
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-checkpoint",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "while IFS= read -r line; do echo \"PTY:$line\"; done"],
+            "prompt": "BOOT_WORKING",
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_id = wt_res["session"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(wt_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    let run_wt_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&wt_path)
+            .output()
+            .expect("执行 Worktree git 命令失败");
+        assert!(
+            out.status.success(),
+            "wt git {:?} 失败: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 在 Worktree 中创建 .gitignore 忽略的 .env 与 node_modules 依赖，验证绝对保留且不进快照
+    fs::write(wt_path.join(".env"), "API_SECRET=do_not_touch\n").unwrap();
+    fs::create_dir_all(wt_path.join("node_modules/demo")).unwrap();
+    fs::write(
+        wt_path.join("node_modules/demo/index.js"),
+        "module.exports = 'keep-me';\n",
+    )
+    .unwrap();
+
+    // 1) Round 1：修改 tracked 文件 app.rs + 新建 untracked 文件 round1_note.txt，调用 checkpoint.create 生成快照 #1
+    fs::write(wt_path.join("app.rs"), "pub fn version() -> u32 { 1 }\n").unwrap();
+    fs::write(wt_path.join("round1_note.txt"), "round 1 verified note\n").unwrap();
+
+    let cp1_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_CREATE,
+        Some(json!({
+            "worktree_id": wt_id,
+            "label": "Round 1 完成",
+        })),
+    )
+    .await;
+    let cp1: WorktreeCheckpoint =
+        serde_json::from_value(cp1_val["checkpoint"].clone()).expect("解析 cp1 失败");
+    assert_eq!(cp1.seq, 1);
+    assert_eq!(cp1.trigger, CheckpointTrigger::Manual);
+    assert_eq!(cp1.label, "Round 1 完成");
+    assert_eq!(cp1.snapshot_ref, format!("refs/keel/checkpoints/{wt_id}/1"));
+    assert_eq!(cp1.files_changed, 2);
+
+    // 验证收到 event.checkpoint_created 推送
+    let mut saw_cp_event = false;
+    let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < ev_deadline {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(120), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.checkpoint_created"
+                    && v["params"]["checkpoint"]["id"] == json!(cp1.id)
+                {
+                    saw_cp_event = true;
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(saw_cp_event, "创建快照后应广播 event.checkpoint_created 事件");
+
+    // 确认快照树中包含 round1_note.txt，但绝不包含被 .gitignore 忽略的 .env 与 node_modules
+    let cp1_tree_files = run_wt_git(&["ls-tree", "-r", "--name-only", &cp1.snapshot_oid]);
+    assert!(cp1_tree_files.contains("app.rs"));
+    assert!(cp1_tree_files.contains("round1_note.txt"));
+    assert!(!cp1_tree_files.contains(".env"));
+    assert!(!cp1_tree_files.contains("node_modules"));
+
+    // 2) 零污染断言：git log 无新增提交、git stash list 为空、真实暂存区完全干净、.env 完好无损
+    assert_eq!(
+        run_wt_git(&["log", "--oneline"]),
+        initial_log,
+        "创建快照严禁向分支产生 git log 提交"
+    );
+    assert!(
+        run_wt_git(&["stash", "list"]).is_empty(),
+        "创建快照严禁向 git stash list 写入任何条目"
+    );
+    assert!(
+        run_wt_git(&["diff", "--cached", "--name-only"]).is_empty(),
+        "创建快照严禁污染用户真实 .git/index 暂存区"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join(".env")).unwrap(),
+        "API_SECRET=do_not_touch\n"
+    );
+
+    // 验证快照 relative base diff (compare_to_working_tree: false)
+    let cp1_base_diff_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_DIFF,
+        Some(json!({ "checkpoint_id": cp1.id, "compare_to_working_tree": false })),
+    )
+    .await;
+    let cp1_base_diff: GitDiffResponse = serde_json::from_value(cp1_base_diff_val).unwrap();
+    assert!(cp1_base_diff.files.iter().any(|f| f.path == "app.rs"));
+    assert!(cp1_base_diff.files.iter().any(|f| f.path == "round1_note.txt"));
+
+    // 3) Round 2：把 app.rs 改崩并新建 untracked 文件 broken_round2.txt 与嵌套目录文件，验证 checkpoint.diff(vs_working)
+    fs::write(
+        wt_path.join("app.rs"),
+        "pub fn version() -> u32 { panic!(\"round 2 broken\") }\n",
+    )
+    .unwrap();
+    fs::write(wt_path.join("broken_round2.txt"), "broken artifact\n").unwrap();
+    fs::create_dir_all(wt_path.join("nested/broken_dir")).unwrap();
+    fs::write(wt_path.join("nested/broken_dir/tmp.txt"), "nested broken\n").unwrap();
+
+    let vs_working_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_DIFF,
+        Some(json!({
+            "checkpoint_id": cp1.id,
+            "compare_to_working_tree": true,
+        })),
+    )
+    .await;
+    let vs_working: GitDiffResponse = serde_json::from_value(vs_working_val).unwrap();
+    let app_diff = vs_working
+        .files
+        .iter()
+        .find(|f| f.path == "app.rs")
+        .expect("vs_working Diff 应包含 app.rs");
+    assert_eq!(app_diff.status, "modified");
+    assert!(vs_working
+        .files
+        .iter()
+        .any(|f| f.path == "broken_round2.txt" && f.status == "added"));
+    assert!(vs_working
+        .files
+        .iter()
+        .any(|f| f.path == "nested/broken_dir/tmp.txt" && f.status == "added"));
+    assert!(
+        !vs_working.files.iter().any(|f| f.path == "round1_note.txt"),
+        "未改动的 round1_note.txt 不应出现在 Round 1 vs 当前工作区差异中"
+    );
+
+    // 4) 调用 checkpoint.restore(#1)：断言自动生成 BeforeRestore 备份快照 #2，Round 1 精准还原且忽略文件完好
+    let restore1_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_RESTORE,
+        Some(json!({ "checkpoint_id": cp1.id })),
+    )
+    .await;
+    let restore1: CheckpointRestoreResult = serde_json::from_value(restore1_val).unwrap();
+    assert_eq!(restore1.restored_checkpoint.id, cp1.id);
+    assert!(restore1.restored_files >= 1);
+    assert_eq!(restore1.removed_files, 2);
+
+    let cp2_backup = restore1
+        .backup_checkpoint
+        .expect("回滚前必须自动生成 BeforeRestore 安全备份快照");
+    assert_eq!(cp2_backup.seq, 2);
+    assert_eq!(cp2_backup.trigger, CheckpointTrigger::BeforeRestore);
+
+    assert_eq!(
+        fs::read_to_string(wt_path.join("app.rs")).unwrap(),
+        "pub fn version() -> u32 { 1 }\n",
+        "app.rs 必须精确还原为 Round 1 内容"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("round1_note.txt")).unwrap(),
+        "round 1 verified note\n",
+        "round1_note.txt 必须完整保留"
+    );
+    assert!(
+        !wt_path.join("broken_round2.txt").exists(),
+        "Round 2 新增的 broken_round2.txt 必须被干净清除"
+    );
+    assert!(
+        !wt_path.join("nested").exists(),
+        "删除多余文件后变空的目录 nested 应被干净回收"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join(".env")).unwrap(),
+        "API_SECRET=do_not_touch\n",
+        ".gitignore 忽略的 .env 必须完好无损"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("node_modules/demo/index.js")).unwrap(),
+        "module.exports = 'keep-me';\n",
+        ".gitignore 忽略的 node_modules 必须完好无损"
+    );
+    assert_eq!(run_wt_git(&["log", "--oneline"]), initial_log);
+    assert!(run_wt_git(&["stash", "list"]).is_empty());
+    assert!(run_wt_git(&["diff", "--cached", "--name-only"]).is_empty());
+
+    // 5) 双向时光机验证：从备份快照 #2 回滚回 Round 2 状态
+    let restore2_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_RESTORE,
+        Some(json!({ "checkpoint_id": cp2_backup.id })),
+    )
+    .await;
+    let restore2: CheckpointRestoreResult = serde_json::from_value(restore2_val).unwrap();
+    let cp3_backup = restore2.backup_checkpoint.expect("二次回滚也应自动生成备份快照 #3");
+    assert_eq!(cp3_backup.seq, 3);
+    assert_eq!(cp3_backup.trigger, CheckpointTrigger::BeforeRestore);
+    assert_eq!(
+        fs::read_to_string(wt_path.join("app.rs")).unwrap(),
+        "pub fn version() -> u32 { panic!(\"round 2 broken\") }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("broken_round2.txt")).unwrap(),
+        "broken artifact\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("nested/broken_dir/tmp.txt")).unwrap(),
+        "nested broken\n"
+    );
+
+    // 验证 checkpoint.list 按 seq DESC 倒序返回 [#3, #2, #1]
+    let list_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    let listed: Vec<WorktreeCheckpoint> =
+        serde_json::from_value(list_val["checkpoints"].clone()).unwrap();
+    let seqs: Vec<u32> = listed.iter().map(|c| c.seq).collect();
+    assert_eq!(seqs, vec![3, 2, 1]);
+
+    // 测试自动触发点：派发红笔批注前自动生成 BeforeDispatch 快照 #4，同步基准前自动生成 BeforeSync 快照 #5
+    let ann_val = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_ADD_ANNOTATION,
+        Some(json!({
+            "worktree_id": wt_id,
+            "commit_hash": cp1.head_commit,
+            "file_path": "app.rs",
+            "side": "new",
+            "line_start": 1,
+            "line_end": 1,
+            "code_snippet": "pub fn version() -> u32 { panic!(\"round 2 broken\") }",
+            "comment_body": "修复 panic 并返回版本号 2",
+        })),
+    )
+    .await;
+    let ann_id = ann_val["annotation"]["id"].as_str().unwrap().to_string();
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_DISPATCH_TO_AGENT,
+        Some(json!({
+            "worktree_id": wt_id,
+            "commit_hash": cp1.head_commit,
+            "annotation_ids": [ann_id],
+        })),
+    )
+    .await;
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_SYNC_BASE,
+        Some(json!({ "worktree_id": wt_id, "strategy": SyncStrategy::Rebase })),
+    )
+    .await;
+
+    let list_auto_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    let listed_auto: Vec<WorktreeCheckpoint> =
+        serde_json::from_value(list_auto_val["checkpoints"].clone()).unwrap();
+    assert!(
+        listed_auto
+            .iter()
+            .any(|c| c.trigger == CheckpointTrigger::BeforeDispatch),
+        "review.dispatch_to_agent 应自动生成 BeforeDispatch 快照"
+    );
+    assert!(
+        listed_auto
+            .iter()
+            .any(|c| c.trigger == CheckpointTrigger::BeforeSync),
+        "worktree.sync_base 应自动生成 BeforeSync 快照"
+    );
+
+    // 验证 Steering Queue 自动派发前自动生成 BeforeQueueDispatch 快照
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::SESSION_QUEUE_PROMPT,
+        Some(json!({
+            "session_id": sess_id,
+            "prompt_text": "AUTO_CP_QUEUED_TASK",
+            "dispatch_if_idle": false,
+        })),
+    )
+    .await;
+    let hook_dir = PathBuf::from(format!("/tmp/keel-hooks-{sess_id}"));
+    fs::write(
+        hook_dir.join("events.jsonl"),
+        "{\"event\":\"Stop\",\"payload\":\"turn done\"}\n",
+    )
+    .unwrap();
+    let mut saw_before_queue_cp = false;
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < q_deadline {
+        let q_list_val = rpc_call_once(
+            &sock_path,
+            methods::CHECKPOINT_LIST,
+            Some(json!({ "worktree_id": wt_id })),
+        )
+        .await;
+        let cps: Vec<WorktreeCheckpoint> =
+            serde_json::from_value(q_list_val["checkpoints"].clone()).unwrap();
+        if cps
+            .iter()
+            .any(|c| c.trigger == CheckpointTrigger::BeforeQueueDispatch)
+        {
+            saw_before_queue_cp = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        saw_before_queue_cp,
+        "Steering Queue 自动派发指令前应自动生成 BeforeQueueDispatch 快照"
+    );
+
+    // 测试删除单条快照记录及其隐藏引用
+    let del_val = rpc_call_once(
+        &sock_path,
+        methods::CHECKPOINT_DELETE,
+        Some(json!({ "checkpoint_id": cp3_backup.id })),
+    )
+    .await;
+    assert_eq!(del_val["deleted"], json!(true));
+    let remaining_refs = run_repo_git(&["for-each-ref", &format!("refs/keel/checkpoints/{wt_id}")]);
+    assert!(!remaining_refs.contains(&format!("refs/keel/checkpoints/{wt_id}/3")));
+    assert!(remaining_refs.contains(&format!("refs/keel/checkpoints/{wt_id}/1")));
+
+    // 6) 归档 Worktree 后验证 refs/keel/checkpoints/<wt_id> 全部清除无残留
+    let arch_val = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert_eq!(arch_val["archived"], json!(true));
+
+    let refs_after_archive =
+        run_repo_git(&["for-each-ref", &format!("refs/keel/checkpoints/{wt_id}")]);
+    assert!(
+        refs_after_archive.is_empty(),
+        "归档 Worktree 后 refs/keel/checkpoints/{wt_id} 必须全部清除无残留，实际: {refs_after_archive}"
+    );
+
     inst.shutdown().await;
 }
 

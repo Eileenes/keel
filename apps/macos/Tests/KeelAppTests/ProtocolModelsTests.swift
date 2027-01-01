@@ -213,9 +213,14 @@ struct ProtocolModelsTests {
             RpcConstants.Method.memorySummary,
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
+            RpcConstants.Method.checkpointCreate,
+            RpcConstants.Method.checkpointList,
+            RpcConstants.Method.checkpointDiff,
+            RpcConstants.Method.checkpointRestore,
+            RpcConstants.Method.checkpointDelete,
         ];
-        #expect(allMethods.count == 43)
-        #expect(Set(allMethods).count == 43)
+        #expect(allMethods.count == 48)
+        #expect(Set(allMethods).count == 48)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -226,8 +231,9 @@ struct ProtocolModelsTests {
             RpcConstants.Event.ptyResync,
             RpcConstants.Event.raceUpdated,
             RpcConstants.Event.queueUpdated,
+            RpcConstants.Event.checkpointCreated,
         ]
-        #expect(allEvents.count == 8)
+        #expect(allEvents.count == 9)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -585,5 +591,68 @@ struct ProtocolModelsTests {
         """
         let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(bundleWithQueueJson.utf8))
         #expect(bundle.queuedPromptsCount == 3)
+    }
+
+    @Test("WorktreeCheckpoint 与 CheckpointRestoreResult 蛇形字段及触发枚举编解码对齐")
+    func checkpointModelsRoundtrip() throws {
+        for (trigger, raw) in [
+            (CheckpointTrigger.manual, "\"manual\""),
+            (CheckpointTrigger.beforeDispatch, "\"before_dispatch\""),
+            (CheckpointTrigger.beforeQueueDispatch, "\"before_queue_dispatch\""),
+            (CheckpointTrigger.agentDone, "\"agent_done\""),
+            (CheckpointTrigger.beforeSync, "\"before_sync\""),
+            (CheckpointTrigger.beforeRestore, "\"before_restore\""),
+        ] {
+            let encoded = try JSONEncoder().encode(trigger)
+            #expect(String(decoding: encoded, as: UTF8.self) == raw)
+            let decoded = try JSONDecoder().decode(CheckpointTrigger.self, from: Data(raw.utf8))
+            #expect(decoded == trigger)
+        }
+
+        let restoreJson = """
+        {
+          "restored_checkpoint": {
+            "id": "cp-1",
+            "worktree_id": "wt-1",
+            "seq": 1,
+            "label": "Round 1 完成",
+            "trigger": "before_dispatch",
+            "head_commit": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+            "snapshot_oid": "1111aaaa2222bbbb3333cccc4444dddd5555eeee",
+            "snapshot_ref": "refs/keel/checkpoints/wt-1/1",
+            "files_changed": 3,
+            "created_at": 1767225610000
+          },
+          "backup_checkpoint": {
+            "id": "cp-2",
+            "worktree_id": "wt-1",
+            "seq": 2,
+            "label": "回滚前自动备份",
+            "trigger": "before_restore",
+            "head_commit": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+            "snapshot_oid": "9999aaaa8888bbbb7777cccc6666dddd5555eeee",
+            "snapshot_ref": "refs/keel/checkpoints/wt-1/2",
+            "files_changed": 4,
+            "created_at": 1767225620000
+          },
+          "restored_files": 2,
+          "removed_files": 1
+        }
+        """
+
+        let restoreRes = try JSONDecoder().decode(CheckpointRestoreResult.self, from: Data(restoreJson.utf8))
+        #expect(restoreRes.restoredCheckpoint.id == "cp-1")
+        #expect(restoreRes.restoredCheckpoint.seq == 1)
+        #expect(restoreRes.restoredCheckpoint.trigger == .beforeDispatch)
+        #expect(restoreRes.restoredCheckpoint.snapshotRef == "refs/keel/checkpoints/wt-1/1")
+        #expect(restoreRes.backupCheckpoint?.id == "cp-2")
+        #expect(restoreRes.backupCheckpoint?.seq == 2)
+        #expect(restoreRes.backupCheckpoint?.trigger == .beforeRestore)
+        #expect(restoreRes.restoredFiles == 2)
+        #expect(restoreRes.removedFiles == 1)
+
+        let reencoded = try JSONEncoder().encode(restoreRes)
+        let reparsed = try JSONDecoder().decode(CheckpointRestoreResult.self, from: reencoded)
+        #expect(reparsed == restoreRes)
     }
 }

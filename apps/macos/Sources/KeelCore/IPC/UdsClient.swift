@@ -650,6 +650,68 @@ public final class UdsClient: @unchecked Sendable {
         try await callDecodable(method: RpcConstants.Method.memorySummary, as: GlobalMemorySummary.self)
     }
 
+    // MARK: - 零污染轮次快照（Checkpoint / Time-Travel）
+
+    /// 为指定 Worktree 创建零污染轮次快照
+    public func createCheckpoint(worktreeId: String, label: String? = nil) async throws -> WorktreeCheckpoint {
+        var obj: [String: JSONValue] = [
+            "worktree_id": .string(worktreeId),
+        ]
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            obj["label"] = .string(label)
+        }
+        let value = try await call(method: RpcConstants.Method.checkpointCreate, params: .object(obj))
+        if let cp = value.objectValue?["checkpoint"] {
+            return try cp.decode(WorktreeCheckpoint.self)
+        }
+        return try value.decode(WorktreeCheckpoint.self)
+    }
+
+    /// 列出指定 Worktree 的全部轮次快照（按轮次倒序）
+    public func listCheckpoints(worktreeId: String) async throws -> [WorktreeCheckpoint] {
+        let value = try await call(
+            method: RpcConstants.Method.checkpointList,
+            params: .object(["worktree_id": .string(worktreeId)])
+        )
+        if let items = value.objectValue?["checkpoints"] {
+            return try items.decode([WorktreeCheckpoint].self)
+        }
+        return try value.decode([WorktreeCheckpoint].self)
+    }
+
+    /// 查看指定快照 Diff（`compareToWorkingTree == true` 时对比当前工作区实时状态）
+    public func diffCheckpoint(
+        checkpointId: String,
+        compareToWorkingTree: Bool = false
+    ) async throws -> GitDiffResponse {
+        try await callDecodable(
+            method: RpcConstants.Method.checkpointDiff,
+            params: .object([
+                "checkpoint_id": .string(checkpointId),
+                "compare_to_working_tree": .bool(compareToWorkingTree),
+            ]),
+            as: GitDiffResponse.self
+        )
+    }
+
+    /// 安全时光倒流回滚到指定快照（自动先生成回滚前安全备份快照）
+    public func restoreCheckpoint(checkpointId: String) async throws -> CheckpointRestoreResult {
+        try await callDecodable(
+            method: RpcConstants.Method.checkpointRestore,
+            params: .object(["checkpoint_id": .string(checkpointId)]),
+            as: CheckpointRestoreResult.self
+        )
+    }
+
+    /// 删除指定快照记录及其隐藏 Git 引用
+    public func deleteCheckpoint(checkpointId: String) async throws -> Bool {
+        let value = try await call(
+            method: RpcConstants.Method.checkpointDelete,
+            params: .object(["checkpoint_id": .string(checkpointId)])
+        )
+        return value.objectValue?["deleted"]?.boolValue ?? false
+    }
+
     // MARK: - 内部 Socket I/O（仅在 ioQueue 上调用）
 
     private func openSocketAndStartSources() throws {

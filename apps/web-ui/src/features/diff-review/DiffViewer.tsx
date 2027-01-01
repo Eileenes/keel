@@ -2,7 +2,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock3,
   Columns2,
   ExternalLink,
@@ -10,18 +13,23 @@ import {
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
+  History,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Rows3,
   Send,
   ShieldAlert,
   Terminal,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import { keelBridge } from '../../lib/bridge';
-import { shortHash } from '../../lib/format';
+import { formatRelativeTime, shortHash } from '../../lib/format';
 import type {
+  CheckpointRestoreResult,
+  CheckpointTrigger,
   DiffSide,
   DispatchAnnotationsResponse,
   FeedCiResult,
@@ -33,6 +41,7 @@ import type {
   PrCreateResult,
   ReviewAnnotation,
   ReviewListResponse,
+  WorktreeCheckpoint,
   WorktreeListItem,
 } from '../../lib/types';
 import { DispatchDrawer } from './DispatchDrawer';
@@ -118,6 +127,44 @@ function extractSnippet(
   return collected.join('\n');
 }
 
+function getCheckpointTriggerMeta(trigger: CheckpointTrigger): {
+  label: string;
+  cls: string;
+} {
+  switch (trigger) {
+    case 'manual':
+      return {
+        label: '手动',
+        cls: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300',
+      };
+    case 'before_dispatch':
+      return {
+        label: '派发批注前',
+        cls: 'border-rose-500/35 bg-rose-500/12 text-rose-300',
+      };
+    case 'before_queue_dispatch':
+      return {
+        label: '排队派发前',
+        cls: 'border-teal-500/35 bg-teal-500/12 text-teal-300',
+      };
+    case 'agent_done':
+      return {
+        label: '轮次完成',
+        cls: 'border-sky-500/35 bg-sky-500/12 text-sky-300',
+      };
+    case 'before_sync':
+      return {
+        label: '同步基准前',
+        cls: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-300',
+      };
+    case 'before_restore':
+      return {
+        label: '回滚前备份',
+        cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+      };
+  }
+}
+
 function getFileStatusBadge(status: string): { label: string; cls: string } {
   switch (status) {
     case 'added':
@@ -174,6 +221,23 @@ export function DiffViewer({
   const [savingAnnotation, setSavingAnnotation] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
+  // 轮次快照（时光机）状态
+  const [checkpoints, setCheckpoints] = useState<WorktreeCheckpoint[]>([]);
+  const [timelineExpanded, setTimelineExpanded] = useState(true);
+  const [selectedCheckpointId, setSelectedCheckpointId] = useState<string | null>(null);
+  const [checkpointCompareMode, setCheckpointCompareMode] = useState<'vs_working' | 'vs_base'>(
+    'vs_working',
+  );
+  const [checkpointDiffData, setCheckpointDiffData] = useState<GitDiffResponse | null>(null);
+  const [loadingCheckpointDiff, setLoadingCheckpointDiff] = useState(false);
+  const [checkpointLabelInputOpen, setCheckpointLabelInputOpen] = useState(false);
+  const [checkpointLabelInput, setCheckpointLabelInput] = useState('');
+  const [creatingCheckpoint, setCreatingCheckpoint] = useState(false);
+  const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<WorktreeCheckpoint | null>(
+    null,
+  );
+  const [restoringCheckpoint, setRestoringCheckpoint] = useState(false);
+
   // 交付与 CI 闭环状态
   const [commitModalOpen, setCommitModalOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
@@ -193,33 +257,55 @@ export function DiffViewer({
   const [ciPanelOpen, setCiPanelOpen] = useState(false);
   const [feedingCi, setFeedingCi] = useState(false);
 
-  const loadDiffAndReview = useCallback(async (wtId: string) => {
+  const loadCheckpoints = useCallback(async (wtId: string) => {
     if (!wtId) return;
-    setLoading(true);
     try {
-      const [diffResp, reviewResp] = await Promise.all([
-        keelBridge.call<GitDiffResponse>('git.diff', { worktree_id: wtId }),
-        keelBridge.call<ReviewListResponse>('review.list', { worktree_id: wtId }),
-      ]);
-      setDiffData(diffResp);
-      setAnnotations(reviewResp.annotations);
-      setCurrentHead(reviewResp.current_head || diffResp.commit_hash);
-      setSelectedFilePath((prev) =>
-        diffResp.files.some((f) => f.path === prev)
-          ? prev
-          : diffResp.files[0]?.path ?? '',
+      const resp = await keelBridge.call<{ checkpoints: WorktreeCheckpoint[] }>(
+        'checkpoint.list',
+        { worktree_id: wtId },
       );
-      setSelection(null);
-    } catch (err) {
-      keelBridge.notifyToast({
-        title: '加载 Diff 失败',
-        detail: err instanceof Error ? err.message : String(err),
-        tone: 'error',
-      });
-    } finally {
-      setLoading(false);
+      setCheckpoints(resp.checkpoints);
+    } catch {
+      // 静默忽略旧版不支持或临时读取失败，避免干扰主审阅流程
     }
   }, []);
+
+  const loadDiffAndReview = useCallback(
+    async (wtId: string) => {
+      if (!wtId) return;
+      setLoading(true);
+      try {
+        const [diffResp, reviewResp, cpResp] = await Promise.all([
+          keelBridge.call<GitDiffResponse>('git.diff', { worktree_id: wtId }),
+          keelBridge.call<ReviewListResponse>('review.list', { worktree_id: wtId }),
+          keelBridge
+            .call<{ checkpoints: WorktreeCheckpoint[] }>('checkpoint.list', {
+              worktree_id: wtId,
+            })
+            .catch(() => ({ checkpoints: [] as WorktreeCheckpoint[] })),
+        ]);
+        setDiffData(diffResp);
+        setAnnotations(reviewResp.annotations);
+        setCheckpoints(cpResp.checkpoints);
+        setCurrentHead(reviewResp.current_head || diffResp.commit_hash);
+        setSelectedFilePath((prev) =>
+          diffResp.files.some((f) => f.path === prev)
+            ? prev
+            : diffResp.files[0]?.path ?? '',
+        );
+        setSelection(null);
+      } catch (err) {
+        keelBridge.notifyToast({
+          title: '加载 Diff 失败',
+          detail: err instanceof Error ? err.message : String(err),
+          tone: 'error',
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     setCommitModalOpen(false);
@@ -228,12 +314,17 @@ export function DiffViewer({
     setCreatedPr(null);
     setPrChecks(null);
     setCiPanelOpen(false);
+    setSelectedCheckpointId(null);
+    setCheckpointDiffData(null);
+    setCheckpointLabelInputOpen(false);
+    setCheckpointLabelInput('');
+    setRestoreConfirmTarget(null);
     if (effectiveWorktreeId) {
       void loadDiffAndReview(effectiveWorktreeId);
     }
   }, [effectiveWorktreeId, loadDiffAndReview]);
 
-  // 订阅 git_changed 事件以在 Agent 改完代码后实时刷新 Diff
+  // 订阅 git_changed 与 checkpoint_created 事件以实时刷新 Diff 与快照时间线
   useEffect(() => {
     return keelBridge.subscribeEvent((method, params) => {
       if (method === 'event.git_changed') {
@@ -241,15 +332,72 @@ export function DiffViewer({
         if (p?.worktree_id === effectiveWorktreeId) {
           void loadDiffAndReview(effectiveWorktreeId);
         }
+      } else if (method === 'event.checkpoint_created') {
+        const p = params as
+          | { checkpoint?: WorktreeCheckpoint; worktree_id?: string }
+          | undefined;
+        const cpWtId = p?.checkpoint?.worktree_id ?? p?.worktree_id;
+        if (cpWtId === effectiveWorktreeId) {
+          void loadCheckpoints(effectiveWorktreeId);
+        }
       }
     });
-  }, [effectiveWorktreeId, loadDiffAndReview]);
+  }, [effectiveWorktreeId, loadDiffAndReview, loadCheckpoints]);
+
+  // 选中特定轮次快照时加载该快照 Diff（支持 vs 当前工作区 或 vs 基准提交）
+  useEffect(() => {
+    if (!selectedCheckpointId) {
+      setCheckpointDiffData(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCheckpointDiff(true);
+    setSelection(null);
+    void keelBridge
+      .call<GitDiffResponse>('checkpoint.diff', {
+        checkpoint_id: selectedCheckpointId,
+        compare_to_working_tree: checkpointCompareMode === 'vs_working',
+      })
+      .then((resp) => {
+        if (cancelled) return;
+        setCheckpointDiffData(resp);
+        setSelectedFilePath((prev) =>
+          resp.files.some((f) => f.path === prev)
+            ? prev
+            : resp.files[0]?.path ?? '',
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        keelBridge.notifyToast({
+          title: '加载快照 Diff 失败',
+          detail: err instanceof Error ? err.message : String(err),
+          tone: 'error',
+        });
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingCheckpointDiff(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCheckpointId, checkpointCompareMode]);
+
+  const selectedCheckpoint = useMemo(
+    () => checkpoints.find((c) => c.id === selectedCheckpointId) ?? null,
+    [checkpoints, selectedCheckpointId],
+  );
+
+  const activeDiffData = selectedCheckpoint ? checkpointDiffData : diffData;
 
   const currentFile = useMemo(
     () =>
-      diffData?.files.find((f) => f.path === selectedFilePath) ??
-      diffData?.files[0],
-    [diffData, selectedFilePath],
+      activeDiffData?.files.find((f) => f.path === selectedFilePath) ??
+      activeDiffData?.files[0],
+    [activeDiffData, selectedFilePath],
   );
 
   // 按文件统计待处理批注数
@@ -264,8 +412,10 @@ export function DiffViewer({
 
   const currentFileAnnotations = useMemo(
     () =>
-      annotations.filter((a) => a.file_path === (currentFile?.path ?? '')),
-    [annotations, currentFile],
+      selectedCheckpoint
+        ? []
+        : annotations.filter((a) => a.file_path === (currentFile?.path ?? '')),
+    [annotations, currentFile, selectedCheckpoint],
   );
 
   const openAnnotationCount = useMemo(
@@ -283,7 +433,7 @@ export function DiffViewer({
     [annotations, currentHead],
   );
 
-  /** 点击行号触发单行选中或 Shift+点击区间选中 */
+  /** 点击行号触发单行选中或 Shift+点击区间选中（预览历史快照时为只读模式） */
   const handleSelectLine = (
     e: React.MouseEvent,
     side: DiffSide,
@@ -291,7 +441,7 @@ export function DiffViewer({
     anchorKey: string,
     lineContent: string,
   ) => {
-    if (!currentFile || lineNumber === null) return;
+    if (selectedCheckpoint || !currentFile || lineNumber === null) return;
 
     if (
       e.shiftKey &&
@@ -385,16 +535,106 @@ export function DiffViewer({
         annotation_ids: annotationIds,
       },
     );
-    // 刷新批注状态为 dispatched
-    const reviewResp = await keelBridge.call<ReviewListResponse>('review.list', {
-      worktree_id: effectiveWorktreeId,
-    });
+    // 刷新批注状态为 dispatched 与自动打的 BeforeDispatch 快照
+    const [reviewResp] = await Promise.all([
+      keelBridge.call<ReviewListResponse>('review.list', {
+        worktree_id: effectiveWorktreeId,
+      }),
+      loadCheckpoints(effectiveWorktreeId),
+    ]);
     setAnnotations(reviewResp.annotations);
     keelBridge.notifyToast({
       title: `已派发 ${res.dispatched_count} 条红笔批注给 Agent`,
       tone: 'success',
     });
     return res;
+  };
+
+  /** 手动创建零污染轮次快照 */
+  const handleCreateCheckpoint = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!effectiveWorktreeId || creatingCheckpoint) return;
+    setCreatingCheckpoint(true);
+    try {
+      const label = checkpointLabelInput.trim() || undefined;
+      const resp = await keelBridge.call<{ checkpoint: WorktreeCheckpoint }>(
+        'checkpoint.create',
+        {
+          worktree_id: effectiveWorktreeId,
+          label,
+        },
+      );
+      setCheckpointLabelInput('');
+      setCheckpointLabelInputOpen(false);
+      await loadCheckpoints(effectiveWorktreeId);
+      keelBridge.notifyToast({
+        title: `已创建零污染快照 #${resp.checkpoint.seq}`,
+        detail: `${resp.checkpoint.label} · ${resp.checkpoint.files_changed} 个改动文件`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '创建快照失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setCreatingCheckpoint(false);
+    }
+  };
+
+  /** 确认执行时光倒流回滚（自动生成回滚前备份快照并刷新 Diff 与时间线） */
+  const handleConfirmRestoreCheckpoint = async () => {
+    if (!restoreConfirmTarget || restoringCheckpoint) return;
+    setRestoringCheckpoint(true);
+    try {
+      const res = await keelBridge.call<CheckpointRestoreResult>(
+        'checkpoint.restore',
+        { checkpoint_id: restoreConfirmTarget.id },
+      );
+      setRestoreConfirmTarget(null);
+      setSelectedCheckpointId(null);
+      setCheckpointDiffData(null);
+      await loadDiffAndReview(effectiveWorktreeId);
+      keelBridge.notifyToast({
+        title: `已时光倒流回滚至 #${res.restored_checkpoint.seq}（${res.restored_checkpoint.label}）`,
+        detail: res.backup_checkpoint
+          ? `已自动备份 #${res.backup_checkpoint.seq} · 恢复 ${res.restored_files} 个文件，清理 ${res.removed_files} 个多余文件`
+          : `恢复 ${res.restored_files} 个文件，清理 ${res.removed_files} 个多余文件`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '时光倒流回滚失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setRestoringCheckpoint(false);
+    }
+  };
+
+  /** 删除指定轮次快照 */
+  const handleDeleteCheckpoint = async (cp: WorktreeCheckpoint) => {
+    try {
+      await keelBridge.call('checkpoint.delete', { checkpoint_id: cp.id });
+      if (selectedCheckpointId === cp.id) {
+        setSelectedCheckpointId(null);
+        setCheckpointDiffData(null);
+      }
+      await loadCheckpoints(effectiveWorktreeId);
+      keelBridge.notifyToast({
+        title: `已删除快照 #${cp.seq}`,
+        detail: cp.label,
+        tone: 'info',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '删除快照失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    }
   };
 
   /** 提交当前 Worktree 更改 */
@@ -826,21 +1066,224 @@ export function DiffViewer({
         </div>
       )}
 
+      {/* 紧凑可折叠「时光机 / 轮次快照 (Checkpoints)」时间线条 */}
+      <section className="border-b border-zinc-800/90 bg-zinc-950/85 px-5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setTimelineExpanded((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-200 hover:text-white"
+          >
+            {timelineExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+            )}
+            <History className="h-3.5 w-3.5 text-emerald-400" />
+            <span>时光机 / 轮次快照 (Checkpoints)</span>
+            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400">
+              {checkpoints.length}
+            </span>
+            {selectedCheckpoint && (
+              <span className="ml-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] text-amber-200">
+                正在对比 #{selectedCheckpoint.seq} ·{' '}
+                {checkpointCompareMode === 'vs_working' ? 'vs 当前工作区' : 'vs 基准提交'}
+              </span>
+            )}
+          </button>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedCheckpoint && (
+              <>
+                <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/90 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setCheckpointCompareMode('vs_working')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      checkpointCompareMode === 'vs_working'
+                        ? 'bg-zinc-800 font-medium text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    vs 当前工作区
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckpointCompareMode('vs_base')}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      checkpointCompareMode === 'vs_base'
+                        ? 'bg-zinc-800 font-medium text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    vs 基准提交
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedCheckpointId(null)}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                >
+                  返回当前实时 Diff
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRestoreConfirmTarget(selectedCheckpoint)}
+                  disabled={restoringCheckpoint}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3 text-amber-300" />
+                  回滚到此轮次
+                </button>
+              </>
+            )}
+
+            {checkpointLabelInputOpen ? (
+              <form
+                onSubmit={(e) => void handleCreateCheckpoint(e)}
+                className="flex items-center gap-1"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={checkpointLabelInput}
+                  onChange={(e) => setCheckpointLabelInput(e.target.value)}
+                  placeholder="快照标签（可选，回车确认）"
+                  className="w-48 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-emerald-500/60"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingCheckpoint}
+                  className="rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                >
+                  {creatingCheckpoint ? '保存中...' : '保存'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCheckpointLabelInputOpen(false);
+                    setCheckpointLabelInput('');
+                  }}
+                  className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setCheckpointLabelInputOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/22"
+              >
+                <Camera className="h-3 w-3 text-emerald-400" />
+                手动打快照
+              </button>
+            )}
+          </div>
+        </div>
+
+        {timelineExpanded && (
+          <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-1">
+            {/* 当前实时 Diff 胶囊 */}
+            <button
+              type="button"
+              onClick={() => setSelectedCheckpointId(null)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                selectedCheckpointId === null
+                  ? 'border-emerald-500/55 bg-emerald-500/18 font-medium text-emerald-100'
+                  : 'border-zinc-800 bg-zinc-900/75 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900'
+              }`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span>当前实时 Diff</span>
+              <span className="font-mono text-[10px] text-zinc-400">
+                {diffData?.files.length ?? 0} 文件
+              </span>
+            </button>
+
+            {checkpoints.length === 0 ? (
+              <span className="px-2 text-[11px] text-zinc-500">
+                暂无历史快照（派发批注、同步基准或点击「手动打快照」将自动生成零污染快照）
+              </span>
+            ) : (
+              checkpoints.map((cp) => {
+                const isSelected = selectedCheckpointId === cp.id;
+                const triggerMeta = getCheckpointTriggerMeta(cp.trigger);
+                return (
+                  <div
+                    key={cp.id}
+                    className={`group inline-flex shrink-0 items-center gap-1 rounded-lg border pr-1 transition ${
+                      isSelected
+                        ? 'border-amber-500/60 bg-amber-500/16 text-amber-100'
+                        : 'border-zinc-800 bg-zinc-900/75 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedCheckpointId((prev) =>
+                          prev === cp.id ? null : cp.id,
+                        )
+                      }
+                      title={`${cp.snapshot_ref} (${shortHash(cp.snapshot_oid)}) · ${formatRelativeTime(cp.created_at)}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-left text-[11px]"
+                    >
+                      <span className="font-mono font-semibold text-zinc-100">
+                        #{cp.seq}
+                      </span>
+                      <span className="max-w-[160px] truncate">{cp.label}</span>
+                      <span
+                        className={`rounded border px-1 py-0.2 text-[10px] ${triggerMeta.cls}`}
+                      >
+                        {triggerMeta.label}
+                      </span>
+                      <span className="font-mono text-[10px] text-zinc-400">
+                        {cp.files_changed} 文件
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteCheckpoint(cp)}
+                      title={`删除快照 #${cp.seq}`}
+                      className="rounded p-0.5 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-rose-300 group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 主区域：左侧变更文件树 + 右侧代码 Diff */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左侧变更文件列表 */}
         <aside className="flex w-72 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-950/60">
           <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-2 text-[11px] font-medium text-zinc-400">
-            <span>变更文件 ({diffData?.files.length ?? 0})</span>
+            <span>
+              {selectedCheckpoint
+                ? `快照 #${selectedCheckpoint.seq} 差异 (${activeDiffData?.files.length ?? 0})`
+                : `变更文件 (${activeDiffData?.files.length ?? 0})`}
+            </span>
             <span className="font-mono text-[10px] text-zinc-500">
-              {annotations.length} 条批注
+              {selectedCheckpoint
+                ? loadingCheckpointDiff
+                  ? '对比中...'
+                  : shortHash(selectedCheckpoint.snapshot_oid)
+                : `${annotations.length} 条批注`}
             </span>
           </div>
           <div className="flex-1 space-y-1 overflow-y-auto p-2">
-            {(diffData?.files ?? []).map((file) => {
+            {(activeDiffData?.files ?? []).map((file) => {
               const badge = getFileStatusBadge(file.status);
               const isSelected = file.path === currentFile?.path;
-              const annCount = fileAnnotationCount.get(file.path) ?? 0;
+              const annCount = selectedCheckpoint
+                ? 0
+                : fileAnnotationCount.get(file.path) ?? 0;
 
               return (
                 <button
@@ -886,7 +1329,13 @@ export function DiffViewer({
         <main className="min-w-0 flex-1 overflow-auto bg-[#0b0b0e]">
           {!currentFile ? (
             <div className="flex h-full items-center justify-center text-xs text-zinc-500">
-              当前分支没有检测到文件变更
+              {selectedCheckpoint
+                ? loadingCheckpointDiff
+                  ? '正在对比轮次快照差异...'
+                  : checkpointCompareMode === 'vs_working'
+                    ? `快照 #${selectedCheckpoint.seq} 与当前工作区完全一致，无文件差异`
+                    : `快照 #${selectedCheckpoint.seq} 相对基准提交暂无改动`
+                : '当前分支没有检测到文件变更'}
             </div>
           ) : (
             <div className="pb-16">
@@ -905,7 +1354,9 @@ export function DiffViewer({
                   <span className="text-emerald-400">+{currentFile.additions}</span>
                   <span className="text-rose-400">-{currentFile.deletions}</span>
                   <span className="text-zinc-500">
-                    点击行号添加红笔批注（Shift 多选）
+                    {selectedCheckpoint
+                      ? `历史快照对比只读预览（#${selectedCheckpoint.seq}）`
+                      : '点击行号添加红笔批注（Shift 多选）'}
                   </span>
                 </div>
               </div>
@@ -1336,6 +1787,68 @@ export function DiffViewer({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* 时光倒流回滚二次确认弹窗 */}
+      {restoreConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-md rounded-2xl border border-amber-500/35 bg-zinc-950 p-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <RotateCcw className="h-4 w-4 text-amber-400" />
+                确认时光倒流回滚到轮次 #{restoreConfirmTarget.seq}
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestoreConfirmTarget(null)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 rounded-xl border border-zinc-800 bg-zinc-900/75 px-3 py-2.5 text-xs">
+              <div className="font-medium text-zinc-100">
+                #{restoreConfirmTarget.seq} · {restoreConfirmTarget.label}
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-zinc-400">
+                {restoreConfirmTarget.snapshot_ref} ·{' '}
+                {shortHash(restoreConfirmTarget.snapshot_oid)}
+              </div>
+            </div>
+
+            <ul className="mt-3 space-y-1.5 text-xs text-zinc-300">
+              <li>
+                • 回滚前将<strong className="text-amber-200">自动先打一份「回滚前自动备份」快照</strong>，可随时双向恢复当前进度；
+              </li>
+              <li>
+                • 精准还原该轮次的已修改与未跟踪文件，并清理此后多余文件；
+              </li>
+              <li>
+                • 绝不误删 <code className="font-mono text-[11px]">.gitignore</code> 忽略目录（如 <code className="font-mono text-[11px]">node_modules</code> / <code className="font-mono text-[11px]">.env</code>），且不改动分支 <code className="font-mono text-[11px]">git log</code>。
+              </li>
+            </ul>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRestoreConfirmTarget(null)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmRestoreCheckpoint()}
+                disabled={restoringCheckpoint}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/55 bg-amber-500/20 px-4 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {restoringCheckpoint ? '正在回滚...' : '确认回滚到此轮次'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

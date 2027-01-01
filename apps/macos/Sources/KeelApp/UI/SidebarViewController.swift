@@ -650,6 +650,7 @@ public final class SidebarViewController: NSViewController {
     public var onResumeSession: (@MainActor (WorktreeBundle) -> Void)?
     public var onArchiveWorktree: (@MainActor (WorktreeBundle) -> Void)?
     public var onOpenDiffReview: (@MainActor (WorktreeBundle) -> Void)?
+    public var onCreateCheckpoint: (@MainActor (WorktreeBundle) -> Void)?
     public var onSyncWorktreeBase: (@MainActor (WorktreeBundle, SyncStrategy) -> Void)?
     public var onOpenConflictRadar: (@MainActor () -> Void)?
     public var onOpenMcpBilling: (@MainActor () -> Void)?
@@ -1187,6 +1188,11 @@ public final class SidebarViewController: NSViewController {
         onOpenDiffReview?(bundle)
     }
 
+    @objc private func menuCreateCheckpoint(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onCreateCheckpoint?(bundle)
+    }
+
     @objc private func menuSyncWorktreeBase(_ sender: NSMenuItem) {
         guard let bundle = sender.representedObject as? WorktreeBundle else { return }
         onSyncWorktreeBase?(bundle, .rebase)
@@ -1362,6 +1368,15 @@ extension SidebarViewController: NSMenuDelegate {
             diffItem.target = self
             diffItem.representedObject = bundle
             menu.addItem(diffItem)
+
+            let checkpointItem = NSMenuItem(
+                title: "创建当前分支时光快照（Checkpoint）",
+                action: #selector(menuCreateCheckpoint(_:)),
+                keyEquivalent: ""
+            )
+            checkpointItem.target = self
+            checkpointItem.representedObject = bundle
+            menu.addItem(checkpointItem)
 
             let syncItem = NSMenuItem(title: "同步基准分支（Rebase）", action: #selector(menuSyncWorktreeBase(_:)), keyEquivalent: "")
             syncItem.target = self

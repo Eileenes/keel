@@ -1,16 +1,16 @@
 //! SQLite 持久化存储层（`rusqlite` bundled + WAL 模式）
 //!
-//! 管理全部 7 张核心表：`repos`、`worktrees`、`sessions`、
-//! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`，
-//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化及修复指令拼接能力。
+//! 管理全部 8 张核心表：`repos`、`worktrees`、`sessions`、
+//! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`、`worktree_checkpoints`，
+//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化、零污染轮次快照记录及修复指令拼接能力。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, DiffSide, QueuedPromptItem, QueuedPromptStatus,
-    RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session, TransportMode, VerifyStatus,
-    Worktree, WorktreeStatus,
+    AgentKind, AgentState, AnnotationStatus, CheckpointTrigger, DiffSide, QueuedPromptItem,
+    QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session,
+    TransportMode, VerifyStatus, Worktree, WorktreeCheckpoint, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -71,7 +71,7 @@ impl ReviewStore {
         Ok(store)
     }
 
-    /// 初始化 WAL 模式、外键约束及 7 张核心数据表（向后兼容已有数据库）
+    /// 初始化 WAL 模式、外键约束及 8 张核心数据表（向后兼容已有数据库）
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -167,11 +167,25 @@ impl ReviewStore {
                 dispatched_at INTEGER
             );
 
+            CREATE TABLE IF NOT EXISTS worktree_checkpoints (
+                id TEXT PRIMARY KEY,
+                worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                head_commit TEXT NOT NULL,
+                snapshot_oid TEXT NOT NULL,
+                snapshot_ref TEXT NOT NULL,
+                files_changed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_annotations_worktree ON review_annotations(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_race_groups_repo ON race_groups(repo_id);
             CREATE INDEX IF NOT EXISTS idx_prompt_queue_session_status_pos ON prompt_queue(session_id, status, position);
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_worktree_seq ON worktree_checkpoints(worktree_id, seq DESC);
             "#,
         )?;
         Ok(())
@@ -1130,6 +1144,92 @@ impl ReviewStore {
         )?;
         Ok(count.max(0) as usize)
     }
+
+    // ==================== Worktree 轮次快照 CRUD ====================
+
+    /// 获取指定 Worktree 下一个单调递增的快照轮次序号（从 1 开始）
+    pub fn next_checkpoint_seq(&self, worktree_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let max_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM worktree_checkpoints WHERE worktree_id = ?1",
+            params![worktree_id],
+            |row| row.get(0),
+        )?;
+        Ok((max_seq.max(0) as u32).saturating_add(1))
+    }
+
+    /// 插入一条新的 Worktree 轮次快照元数据记录
+    pub fn insert_checkpoint(&self, cp: &WorktreeCheckpoint) -> Result<(), StoreError> {
+        let trigger_str = enum_to_db(&cp.trigger)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO worktree_checkpoints
+             (id, worktree_id, seq, label, trigger, head_commit, snapshot_oid, snapshot_ref, files_changed, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                cp.id,
+                cp.worktree_id,
+                cp.seq as i64,
+                cp.label,
+                trigger_str,
+                cp.head_commit,
+                cp.snapshot_oid,
+                cp.snapshot_ref,
+                cp.files_changed as i64,
+                cp.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按快照 ID 查询单条快照记录
+    pub fn get_checkpoint(&self, id: &str) -> Result<Option<WorktreeCheckpoint>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let row_opt = conn
+            .query_row(
+                "SELECT id, worktree_id, seq, label, trigger, head_commit, snapshot_oid, snapshot_ref, files_changed, created_at
+                 FROM worktree_checkpoints WHERE id = ?1",
+                params![id],
+                extract_checkpoint_tuple,
+            )
+            .optional()?;
+        row_opt.map(row_to_checkpoint).transpose()
+    }
+
+    /// 列出指定 Worktree 的全部快照（按 `seq DESC` 倒序返回，最新快照在前）
+    pub fn list_checkpoints(&self, worktree_id: &str) -> Result<Vec<WorktreeCheckpoint>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT id, worktree_id, seq, label, trigger, head_commit, snapshot_oid, snapshot_ref, files_changed, created_at
+             FROM worktree_checkpoints
+             WHERE worktree_id = ?1
+             ORDER BY seq DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![worktree_id], extract_checkpoint_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_checkpoint(item?)?);
+        }
+        Ok(out)
+    }
+
+    /// 按快照 ID 删除快照记录
+    pub fn delete_checkpoint(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute("DELETE FROM worktree_checkpoints WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// 统计指定 Worktree 当前保存的快照总数
+    pub fn count_checkpoints(&self, worktree_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM worktree_checkpoints WHERE worktree_id = ?1",
+            params![worktree_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -1443,4 +1543,128 @@ fn row_to_queued_prompt(t: QueuedPromptTuple) -> Result<QueuedPromptItem, StoreE
         created_at: t.6,
         dispatched_at: t.7,
     })
+}
+
+type CheckpointTuple = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn extract_checkpoint_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn row_to_checkpoint(t: CheckpointTuple) -> Result<WorktreeCheckpoint, StoreError> {
+    Ok(WorktreeCheckpoint {
+        id: t.0,
+        worktree_id: t.1,
+        seq: t.2.max(0) as u32,
+        label: t.3,
+        trigger: db_to_enum::<CheckpointTrigger>(&t.4)?,
+        head_commit: t.5,
+        snapshot_oid: t.6,
+        snapshot_ref: t.7,
+        files_changed: t.8.max(0) as u32,
+        created_at: t.9,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_worktree_checkpoints_store_crud_and_cascade() {
+        let store = ReviewStore::open_in_memory().expect("初始化内存库失败");
+        let repo = Repo {
+            id: "repo-cp".to_string(),
+            name: "keel".to_string(),
+            root_path: "/tmp/keel-repo-cp".to_string(),
+            default_branch: "main".to_string(),
+            created_at: 1000,
+        };
+        store.insert_repo(&repo).expect("插入 Repo 失败");
+
+        let wt = Worktree {
+            id: "wt-cp".to_string(),
+            repo_id: repo.id.clone(),
+            name: "feat-cp".to_string(),
+            branch: "keel/feat-cp".to_string(),
+            base_ref: "main".to_string(),
+            worktree_path: "/tmp/keel-wt-cp".to_string(),
+            allocated_port: 14010,
+            status: WorktreeStatus::Active,
+            created_at: 1001,
+        };
+        store.insert_worktree(&wt).expect("插入 Worktree 失败");
+
+        assert_eq!(store.next_checkpoint_seq(&wt.id).unwrap(), 1);
+        assert_eq!(store.count_checkpoints(&wt.id).unwrap(), 0);
+
+        let cp1 = WorktreeCheckpoint {
+            id: "cp-1".to_string(),
+            worktree_id: wt.id.clone(),
+            seq: store.next_checkpoint_seq(&wt.id).unwrap(),
+            label: "Round 1".to_string(),
+            trigger: CheckpointTrigger::Manual,
+            head_commit: "head1".to_string(),
+            snapshot_oid: "oid1".to_string(),
+            snapshot_ref: "refs/keel/checkpoints/wt-cp/1".to_string(),
+            files_changed: 2,
+            created_at: 2000,
+        };
+        store.insert_checkpoint(&cp1).expect("插入快照 1 失败");
+
+        assert_eq!(store.next_checkpoint_seq(&wt.id).unwrap(), 2);
+        let cp2 = WorktreeCheckpoint {
+            id: "cp-2".to_string(),
+            worktree_id: wt.id.clone(),
+            seq: store.next_checkpoint_seq(&wt.id).unwrap(),
+            label: "派发前备份".to_string(),
+            trigger: CheckpointTrigger::BeforeDispatch,
+            head_commit: "head1".to_string(),
+            snapshot_oid: "oid2".to_string(),
+            snapshot_ref: "refs/keel/checkpoints/wt-cp/2".to_string(),
+            files_changed: 3,
+            created_at: 3000,
+        };
+        store.insert_checkpoint(&cp2).expect("插入快照 2 失败");
+
+        assert_eq!(store.count_checkpoints(&wt.id).unwrap(), 2);
+        assert_eq!(store.get_checkpoint("cp-1").unwrap(), Some(cp1.clone()));
+
+        // 按 seq DESC 倒序排列
+        let list = store.list_checkpoints(&wt.id).unwrap();
+        assert_eq!(list, vec![cp2.clone(), cp1.clone()]);
+
+        // 删除单条记录后 next_checkpoint_seq 仍保持单调递增
+        assert!(store.delete_checkpoint("cp-2").unwrap());
+        assert!(!store.delete_checkpoint("cp-2").unwrap());
+        assert_eq!(store.count_checkpoints(&wt.id).unwrap(), 1);
+        assert_eq!(store.next_checkpoint_seq(&wt.id).unwrap(), 2);
+
+        // 删除仓库触发 ON DELETE CASCADE 级联清理快照记录
+        assert!(store.delete_repo(&repo.id).unwrap());
+        assert_eq!(store.count_checkpoints(&wt.id).unwrap(), 0);
+        assert_eq!(store.get_checkpoint("cp-1").unwrap(), None);
+    }
 }
