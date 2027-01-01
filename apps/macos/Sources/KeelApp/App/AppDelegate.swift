@@ -104,6 +104,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "视图")
+        viewMenu.addItem(NSMenuItem(title: "打开命令面板...", action: #selector(menuOpenCommandPalette), keyEquivalent: "k"))
+        viewMenu.addItem(NSMenuItem(title: "跳到下一个待处理 Agent", action: #selector(menuJumpNextAttention), keyEquivalent: "j"))
+        viewMenu.addItem(.separator())
         viewMenu.addItem(NSMenuItem(title: "原生终端模式", action: #selector(menuSwitchTerminalMode), keyEquivalent: "1"))
         viewMenu.addItem(NSMenuItem(title: "Web 审阅 / 看板 / 赛马", action: #selector(menuSwitchWebMode), keyEquivalent: "2"))
         viewMenu.addItem(NSMenuItem(title: "左右双屏（终端 + Diff）", action: #selector(menuSwitchSplitMode), keyEquivalent: "3"))
@@ -114,6 +117,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(termMenuItem)
         let termMenu = NSMenu(title: "终端")
         termMenu.addItem(NSMenuItem(title: "聚焦当前终端", action: #selector(menuFocusTerminal), keyEquivalent: "t"))
+        let suspendAllItem = NSMenuItem(title: "一键安全休眠所有空闲 Agent", action: #selector(menuSuspendAllIdle), keyEquivalent: "S")
+        suspendAllItem.keyEquivalentModifierMask = [.command, .shift]
+        termMenu.addItem(suspendAllItem)
         termMenuItem.submenu = termMenu
 
         // 远程主机菜单
@@ -168,6 +174,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuSwitchSplitMode() {
         splitViewController?.switchDisplayMode(.split)
+    }
+
+    @objc private func menuOpenCommandPalette() {
+        splitViewController?.openCommandPalette()
+    }
+
+    @objc private func menuJumpNextAttention() {
+        splitViewController?.jumpToNextAttention()
+    }
+
+    @objc private func menuSuspendAllIdle() {
+        splitViewController?.suspendAllIdleSessions()
     }
 
     @objc private func menuFocusTerminal() {

@@ -1,11 +1,13 @@
 // Keel Web UI 主应用容器：顶部导航栏、安全/内存实时徽章、全局事件订阅与三视图路由
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  BellRing,
   Cpu,
   GitCompare,
   KanbanSquare,
   Layers,
+  Moon,
   ShieldCheck,
   Trophy,
 } from 'lucide-react';
@@ -44,6 +46,7 @@ export function App() {
   const [selectedRaceId, setSelectedRaceId] = useState<string>('');
   const [loadingBoard, setLoadingBoard] = useState(false);
   const [loadingRaces, setLoadingRaces] = useState(false);
+  const [suspendingIdle, setSuspendingIdle] = useState(false);
   const [toasts, setToasts] = useState<UiToastMessage[]>([]);
 
   const loadWorkspaceSnapshot = useCallback(async () => {
@@ -281,6 +284,112 @@ export function App() {
     memorySummary?.daemon_rss_bytes ?? daemonInfo?.daemon_rss_bytes ?? 0;
   const dupMcpCount = memorySummary?.duplicate_mcp_groups.length ?? 0;
 
+  // 统计「待处理」队列（waiting_permission > error > done）
+  const attentionItems = useMemo(() => {
+    const priorityOf = (state: AgentState): number => {
+      if (state === 'waiting_permission') return 100;
+      if (state === 'error') return 80;
+      if (state === 'done') return 50;
+      return 0;
+    };
+
+    return worktrees
+      .filter((item) => {
+        if (item.worktree.status !== 'active') return false;
+        const state = item.session?.state;
+        return state === 'waiting_permission' || state === 'error' || state === 'done';
+      })
+      .sort((a, b) => {
+        const pa = priorityOf(a.session!.state);
+        const pb = priorityOf(b.session!.state);
+        if (pa !== pb) return pb - pa;
+        return (b.session?.updated_at ?? 0) - (a.session?.updated_at ?? 0);
+      });
+  }, [worktrees]);
+
+  // 安全可休眠会话（idle 或 done 且无监听端口）
+  const idleSuspendSummary = useMemo(() => {
+    const candidates = worktrees.filter(
+      (item) =>
+        item.worktree.status === 'active' &&
+        item.session !== null &&
+        (item.session.state === 'idle' || item.session.state === 'done'),
+    );
+    const safeTargets = candidates.filter(
+      (item) => (item.metrics?.listening_ports.length ?? 0) === 0,
+    );
+    return {
+      safeTargets,
+      skippedPortCount: candidates.length - safeTargets.length,
+    };
+  }, [worktrees]);
+
+  const handleJumpAttention = () => {
+    const top = attentionItems[0];
+    if (top?.session?.state === 'done') {
+      setSelectedDiffWorktreeId(top.worktree.id);
+      setActiveTab('diff');
+      return;
+    }
+    setActiveTab('kanban');
+  };
+
+  const handleSuspendAllIdle = async () => {
+    if (suspendingIdle) return;
+    const { safeTargets, skippedPortCount } = idleSuspendSummary;
+    if (safeTargets.length === 0) {
+      keelBridge.notifyToast({
+        title:
+          skippedPortCount > 0
+            ? '未休眠任何会话（已跳过监听端口的 Dev Server）'
+            : '暂无可安全休眠的空闲会话',
+        detail:
+          skippedPortCount > 0
+            ? `已保护 ${skippedPortCount} 个存在监听端口的会话`
+            : undefined,
+        tone: 'info',
+      });
+      return;
+    }
+
+    setSuspendingIdle(true);
+    let suspendedCount = 0;
+    let blockedCount = skippedPortCount;
+    let failedCount = 0;
+
+    try {
+      for (const item of safeTargets) {
+        if (!item.session) continue;
+        try {
+          const res = await keelBridge.call<{ suspended?: boolean }>(
+            'session.suspend',
+            { session_id: item.session.id, force: false },
+          );
+          if (res.suspended === false) {
+            blockedCount += 1;
+          } else {
+            suspendedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+      await loadWorkspaceSnapshot();
+      keelBridge.notifyToast({
+        title: `已安全休眠 ${suspendedCount} 个空闲会话`,
+        detail:
+          blockedCount > 0
+            ? `已跳过 ${blockedCount} 个监听端口的 Dev Server 会话${failedCount > 0 ? ` · ${failedCount} 个失败` : ''}`
+            : failedCount > 0
+              ? `${failedCount} 个会话休眠失败`
+              : undefined,
+        tone: failedCount > 0 ? 'warning' : 'success',
+      });
+    } finally {
+      setSuspendingIdle(false);
+    }
+  };
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100">
       {/* 顶部紧凑工业风导航栏 */}
@@ -353,8 +462,39 @@ export function App() {
           </nav>
         </div>
 
-        {/* 右侧：演示模式徽章 + 实时安全与内存徽章 */}
+        {/* 右侧：待处理队列 + 一键休眠空闲 + 演示模式徽章 + 实时安全与内存徽章 */}
         <div className="flex flex-wrap items-center gap-2">
+          {/* 待处理 (N) 徽章按钮 */}
+          <button
+            type="button"
+            onClick={handleJumpAttention}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+              attentionItems.length > 0
+                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:text-zinc-200'
+            }`}
+            title="查看待审批 / 异常 / 已完成待审的工作区"
+          >
+            <BellRing
+              className={`h-3.5 w-3.5 ${
+                attentionItems.length > 0 ? 'text-amber-400' : 'text-zinc-500'
+              }`}
+            />
+            待处理 ({attentionItems.length})
+          </button>
+
+          {/* 一键安全休眠空闲按钮 */}
+          <button
+            type="button"
+            onClick={() => void handleSuspendAllIdle()}
+            disabled={suspendingIdle}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+            title="批量软休眠无监听端口的 idle / done 会话并释放内存"
+          >
+            <Moon className="h-3.5 w-3.5 text-sky-400" />
+            {suspendingIdle ? '休眠中...' : '休眠空闲'}
+          </button>
+
           {keelBridge.isMockMode && (
             <span
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200"

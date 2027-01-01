@@ -582,6 +582,7 @@ public final class SidebarViewController: NSViewController {
     private let daemonRssLabel = NSTextField(labelWithString: "Daemon: -- MB")
     private let connectionStatusLabel = NSTextField(labelWithString: "本机 UDS")
     private let duplicateMcpButton = NSButton(title: "", target: nil, action: nil)
+    private let attentionPillButton = NSButton(title: "", target: nil, action: nil)
 
     private let addRepoButton = NSButton(title: "+ 仓库", target: nil, action: nil)
     private let remoteHostButton = NSButton(title: "远程主机", target: nil, action: nil)
@@ -614,6 +615,7 @@ public final class SidebarViewController: NSViewController {
     public var onOpenMcpBilling: (@MainActor () -> Void)?
     public var onOpenRemoteHostSheet: (@MainActor () -> Void)?
     public var onRefreshRequested: (@MainActor () -> Void)?
+    public var onJumpNextAttention: (@MainActor () -> Void)?
 
     public override func loadView() {
         let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 680))
@@ -660,6 +662,19 @@ public final class SidebarViewController: NSViewController {
         duplicateMcpButton.action = #selector(handleDuplicateMcpClick)
         duplicateMcpButton.toolTip = "发现重复运行的 MCP Server，点击打开看板账单"
 
+        attentionPillButton.translatesAutoresizingMaskIntoConstraints = false
+        attentionPillButton.isHidden = true
+        attentionPillButton.bezelStyle = .recessed
+        attentionPillButton.controlSize = .small
+        attentionPillButton.wantsLayer = true
+        attentionPillButton.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.18).cgColor
+        attentionPillButton.layer?.cornerRadius = 10
+        attentionPillButton.contentTintColor = .systemOrange
+        attentionPillButton.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        attentionPillButton.target = self
+        attentionPillButton.action = #selector(handleAttentionPillClick)
+        attentionPillButton.toolTip = "跳转到下一个需要处理的 Agent 工作区 (⌘J)"
+
         addRepoButton.translatesAutoresizingMaskIntoConstraints = false
         addRepoButton.bezelStyle = .rounded
         addRepoButton.controlSize = .small
@@ -687,12 +702,18 @@ public final class SidebarViewController: NSViewController {
         actionRow.spacing = 6
         actionRow.distribution = .fillProportionally
 
+        let headerActionsStack = NSStackView(views: [attentionPillButton, duplicateMcpButton, actionRow])
+        headerActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        headerActionsStack.orientation = .vertical
+        headerActionsStack.alignment = .leading
+        headerActionsStack.spacing = 6
+        headerActionsStack.detachesHiddenViews = true
+
         headerContainer.addSubview(brandLabel)
         headerContainer.addSubview(zeroPortBadgeButton)
         headerContainer.addSubview(daemonRssLabel)
         headerContainer.addSubview(connectionStatusLabel)
-        headerContainer.addSubview(duplicateMcpButton)
-        headerContainer.addSubview(actionRow)
+        headerContainer.addSubview(headerActionsStack)
 
         let divider = NSBox()
         divider.translatesAutoresizingMaskIntoConstraints = false
@@ -740,14 +761,14 @@ public final class SidebarViewController: NSViewController {
             connectionStatusLabel.centerYAnchor.constraint(equalTo: daemonRssLabel.centerYAnchor),
             connectionStatusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: daemonRssLabel.trailingAnchor, constant: 6),
 
-            duplicateMcpButton.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
-            duplicateMcpButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
-            duplicateMcpButton.topAnchor.constraint(equalTo: daemonRssLabel.bottomAnchor, constant: 8),
+            headerActionsStack.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            headerActionsStack.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            headerActionsStack.topAnchor.constraint(equalTo: daemonRssLabel.bottomAnchor, constant: 8),
+            headerActionsStack.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor),
 
-            actionRow.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
-            actionRow.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
-            actionRow.topAnchor.constraint(equalTo: duplicateMcpButton.bottomAnchor, constant: 8),
-            actionRow.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+            attentionPillButton.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
+            duplicateMcpButton.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
+            actionRow.widthAnchor.constraint(equalTo: headerActionsStack.widthAnchor),
 
             divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -814,6 +835,17 @@ public final class SidebarViewController: NSViewController {
                 openAnnotationsCount: old.openAnnotationsCount
             )
             updateWorktreeNodeInPlace(worktreeId: event.worktreeId, with: bundles[idx])
+        }
+    }
+
+    /// 更新顶部「🔔 待处理 (N) · ⌘J」胶囊按钮（数量为 0 时自动隐藏）
+    public func updateAttentionCount(_ count: Int) {
+        if count > 0 {
+            attentionPillButton.title = "🔔 待处理 (\(count)) · ⌘J"
+            attentionPillButton.isHidden = false
+        } else {
+            attentionPillButton.title = ""
+            attentionPillButton.isHidden = true
         }
     }
 
@@ -973,6 +1005,10 @@ public final class SidebarViewController: NSViewController {
 
     @objc private func handleDuplicateMcpClick() {
         onOpenMcpBilling?()
+    }
+
+    @objc private func handleAttentionPillClick() {
+        onJumpNextAttention?()
     }
 
     @objc private func handleAddRepoClick() {

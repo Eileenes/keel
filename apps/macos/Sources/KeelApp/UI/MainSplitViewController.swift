@@ -21,6 +21,8 @@ public final class MainSplitViewController: NSSplitViewController {
     private let sidebarVC = SidebarViewController()
     private let workspaceVC = WorkspaceContainerViewController()
     private let webBridgeController: WebBridgeController
+    private let commandPalette = CommandPalettePanel()
+    private let notificationService = NotificationService()
 
     // 业务状态缓存
     private var repos: [Repo] = []
@@ -29,6 +31,7 @@ public final class MainSplitViewController: NSSplitViewController {
     private var surfacesByStreamId: [UInt32: any TerminalSurfaceView] = [:]
     /// 记录每个流尚待消费的历史回放字节数，用于精确边界切片路由至 `feedReplayBytes`
     private var remainingReplayBytesByStream: [UInt32: Int] = [:]
+    private var hasSeededNotificationStates = false
 
     // 权限审批弹窗排队队列（防并发叠加）
     private var permissionQueue: [PermissionRequest] = []
@@ -67,6 +70,7 @@ public final class MainSplitViewController: NSSplitViewController {
 
         workspaceVC.attachWebBridgeController(webBridgeController)
         wireCallbacks()
+        notificationService.requestAuthorizationIfNeeded()
         startUdsAndBootstrap()
     }
 
@@ -142,6 +146,109 @@ public final class MainSplitViewController: NSSplitViewController {
 
     public func focusActiveTerminal() {
         workspaceVC.focusTerminal()
+    }
+
+    /// 打开原生毛玻璃 `Cmd+K` 命令面板
+    public func openCommandPalette() {
+        let entries = buildCommandPaletteEntries()
+        commandPalette.present(in: view.window, entries: entries) { [weak self] selectedId in
+            self?.executePaletteCommand(id: selectedId)
+        }
+    }
+
+    /// `Cmd+J` 极速跳转到下一个待处理（Needs You）工作区
+    public func jumpToNextAttention() {
+        guard let target = TriageEngine.nextAttentionTarget(
+            bundles: bundles,
+            currentWorktreeId: selectedWorktreeId
+        ) else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "暂无待处理的 Agent 工作区"
+            alert.informativeText = "当前所有活跃工作区均未等待权限审批、异常或待审变更。"
+            if let window = view.window {
+                alert.beginSheetModal(for: window)
+            } else {
+                alert.runModal()
+            }
+            return
+        }
+
+        focusAttentionTarget(target)
+    }
+
+    /// `Shift+Cmd+S` 一键安全休眠所有空闲且无监听端口的 Agent 会话
+    public func suspendAllIdleSessions() {
+        let idleOrDoneActive = bundles.filter { bundle in
+            guard bundle.worktree.status == .active,
+                  let state = bundle.primarySession?.state
+            else { return false }
+            return state == .idle || state == .done
+        }
+
+        let safeTargets = TriageEngine.idleSuspendableBundles(bundles: bundles)
+        let skippedLocally = max(0, idleOrDoneActive.count - safeTargets.count)
+
+        guard !safeTargets.isEmpty else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            if skippedLocally > 0 {
+                alert.messageText = "未休眠任何会话（已安全跳过监听端口服务）"
+                alert.informativeText = "检测到 \(skippedLocally) 个空闲/已完成会话正在运行监听端口的 Dev Server，已自动跳过以避免中断本地调试。"
+            } else {
+                alert.messageText = "没有可安全休眠的空闲 Agent"
+                alert.informativeText = "仅支持对处于「空闲」或「已完成」且无监听端口的活跃工作区执行一键安全休眠。"
+            }
+            if let window = view.window {
+                alert.beginSheetModal(for: window)
+            } else {
+                alert.runModal()
+            }
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var suspendedCount = 0
+            var blockedByPortCount = skippedLocally
+            var failedCount = 0
+
+            for bundle in safeTargets {
+                guard let session = bundle.primarySession else { continue }
+                do {
+                    let result = try await self.udsClient.suspendSession(sessionId: session.id, force: false)
+                    if result.suspended {
+                        suspendedCount += 1
+                    } else {
+                        blockedByPortCount += 1
+                    }
+                } catch {
+                    failedCount += 1
+                }
+            }
+
+            await self.refreshAllFromDaemon()
+
+            let alert = NSAlert()
+            alert.alertStyle = failedCount > 0 ? .warning : .informational
+            alert.messageText = "一键安全休眠完成：已休眠 \(suspendedCount) 个会话"
+            var details: [String] = []
+            if blockedByPortCount > 0 {
+                details.append("已安全跳过 \(blockedByPortCount) 个正在监听端口的 Dev Server 会话")
+            }
+            if failedCount > 0 {
+                details.append("\(failedCount) 个会话休眠请求失败")
+            }
+            if details.isEmpty {
+                details.append("所有无监听端口的空闲会话均已软休眠并释放内存。")
+            }
+            alert.informativeText = details.joined(separator: "\n")
+            if let window = self.view.window {
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            } else {
+                alert.runModal()
+            }
+        }
     }
 
     // MARK: - 回调绑定与数据流连接
@@ -220,6 +327,9 @@ public final class MainSplitViewController: NSSplitViewController {
                 await self?.refreshAllFromDaemon()
             }
         }
+        sidebarVC.onJumpNextAttention = { [weak self] in
+            self?.jumpToNextAttention()
+        }
 
         // WebBridge 请求聚焦某个原生终端
         webBridgeController.onFocusTerminalRequest = { [weak self] worktreeId, sessionId, streamId in
@@ -295,6 +405,14 @@ public final class MainSplitViewController: NSSplitViewController {
             self.repos = fetchedRepos
             self.bundles = fetchedBundles
             sidebarVC.updateData(repos: fetchedRepos, bundles: fetchedBundles)
+            updateAttentionIndicators()
+
+            if !hasSeededNotificationStates {
+                hasSeededNotificationStates = true
+                notificationService.seedInitialStates(bundles: fetchedBundles)
+            } else {
+                notificationService.handleBundlesRefreshed(fetchedBundles)
+            }
 
             if let summary = try? await summaryTask {
                 sidebarVC.updateMemorySummary(summary)
@@ -422,8 +540,15 @@ public final class MainSplitViewController: NSSplitViewController {
                         if selectedWorktreeId == event.worktreeId {
                             workspaceVC.updateSelectedBundle(bundles[idx])
                         }
+                        notificationService.notifyAgentStateTransitionIfNeeded(
+                            worktreeId: old.worktree.id,
+                            branchName: old.worktree.branch,
+                            sessionId: s.id,
+                            newState: event.state
+                        )
                     }
                 }
+                updateAttentionIndicators()
             }
 
         case RpcConstants.Event.processMetrics:
@@ -461,6 +586,37 @@ public final class MainSplitViewController: NSSplitViewController {
         case RpcConstants.Event.permissionRequested:
             if let req = try? notification.params?.decode(PermissionRequest.self) {
                 enqueuePermissionRequest(req)
+                let matchedBundle = bundles.first(where: { $0.worktree.id == req.worktreeId })
+                notificationService.notifyPermissionRequest(req, branchName: matchedBundle?.worktree.branch)
+                if let idx = bundles.firstIndex(where: { $0.worktree.id == req.worktreeId }),
+                   let s = bundles[idx].primarySession,
+                   s.state != .waitingPermission
+                {
+                    let old = bundles[idx]
+                    let updatedSession = Session(
+                        id: s.id,
+                        streamId: s.streamId,
+                        worktreeId: s.worktreeId,
+                        agentKind: s.agentKind,
+                        transportMode: s.transportMode,
+                        state: .waitingPermission,
+                        pgid: s.pgid,
+                        resumeToken: s.resumeToken,
+                        lastRssBytes: s.lastRssBytes,
+                        peakRssBytes: s.peakRssBytes,
+                        updatedAt: req.createdAt
+                    )
+                    bundles[idx] = WorktreeBundle(
+                        worktree: old.worktree,
+                        session: updatedSession,
+                        sessions: old.sessions,
+                        metrics: old.metrics,
+                        dirtyFilesCount: old.dirtyFilesCount,
+                        openAnnotationsCount: old.openAnnotationsCount
+                    )
+                    sidebarVC.updateData(repos: repos, bundles: bundles)
+                }
+                updateAttentionIndicators()
             }
 
         default:
@@ -484,6 +640,7 @@ public final class MainSplitViewController: NSSplitViewController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 try? await self.udsClient.respondPermission(requestId: next.requestId, decision: decision)
+                await self.refreshAllFromDaemon()
                 self.presentNextPermissionIfNeeded()
             }
         }
@@ -794,6 +951,258 @@ public final class MainSplitViewController: NSSplitViewController {
                 } catch {
                     self.presentErrorAlert(title: "归档 Worktree 失败", error: error)
                 }
+            }
+        }
+    }
+
+    // MARK: - 待处理分诊、命令面板与批量休眠辅助
+
+    private func updateAttentionIndicators() {
+        let attentionItems = TriageEngine.rankedNeedsAttention(bundles: bundles)
+        sidebarVC.updateAttentionCount(attentionItems.count)
+        notificationService.updateDockBadge(attentionCount: attentionItems.count)
+    }
+
+    private func focusAttentionTarget(_ item: AttentionItem) {
+        let bundle = item.bundle
+        sidebarVC.selectWorktree(id: bundle.worktree.id)
+        selectAndAttachWorktree(bundle)
+
+        switch item.reason {
+        case .doneWithChanges, .openAnnotations:
+            if workspaceVC.currentMode == .terminal {
+                workspaceVC.setDisplayMode(.split)
+            }
+            webBridgeController.navigateTo(view: "diff", worktreeId: bundle.worktree.id)
+        case .waitingPermission, .error, .done:
+            if workspaceVC.currentMode == .web {
+                workspaceVC.setDisplayMode(.split)
+            }
+            workspaceVC.focusTerminal()
+        }
+    }
+
+    private func buildCommandPaletteEntries() -> [CommandPaletteEntry] {
+        var entries: [CommandPaletteEntry] = []
+
+        let attentionItems = TriageEngine.rankedNeedsAttention(bundles: bundles)
+        if let first = attentionItems.first {
+            entries.append(
+                CommandPaletteEntry(
+                    id: "action:jump-next-attention",
+                    title: "跳到下一个待处理 Agent（\(attentionItems.count) 项）",
+                    subtitle: "优先：\(first.bundle.worktree.branch) · \(first.summary)",
+                    category: "待处理",
+                    shortcutHint: "⌘J",
+                    keywords: ["needs you", "triage", "attention", "next", "待处理", "跳转"]
+                )
+            )
+        }
+
+        for item in attentionItems {
+            let agentName = item.bundle.primarySession?.agentKind.displayName ?? "工作区"
+            entries.append(
+                CommandPaletteEntry(
+                    id: "attention:\(item.bundle.worktree.id)",
+                    title: "[\(item.reason.displayLabel)] \(item.bundle.worktree.branch)",
+                    subtitle: "\(agentName) · \(item.summary)",
+                    category: "待处理",
+                    keywords: [item.bundle.worktree.name, item.bundle.worktree.branch, item.reason.displayLabel, "attention"]
+                )
+            )
+        }
+
+        let suspendableCount = TriageEngine.idleSuspendableBundles(bundles: bundles).count
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:suspend-all-idle",
+                title: "一键安全休眠所有空闲 Agent",
+                subtitle: suspendableCount > 0
+                    ? "当前有 \(suspendableCount) 个无监听端口的空闲/已完成会话可安全休眠"
+                    : "自动跳过运行着 Dev Server 监听端口的会话",
+                category: "节能",
+                shortcutHint: "⇧⌘S",
+                keywords: ["suspend", "sleep", "idle", "sigstop", "休眠", "空闲", "内存"]
+            )
+        )
+
+        entries.append(contentsOf: [
+            CommandPaletteEntry(
+                id: "mode:terminal",
+                title: "切换到原生终端模式",
+                subtitle: "全屏聚焦当前 Worktree 的原生终端流",
+                category: "视图",
+                shortcutHint: "⌘1",
+                keywords: ["terminal", "ghostty", "pty", "终端"]
+            ),
+            CommandPaletteEntry(
+                id: "mode:web",
+                title: "切换到 Web 审阅 / 看板 / 赛马",
+                subtitle: "全屏查看看板、红笔 Diff 审阅与多模型赛马",
+                category: "视图",
+                shortcutHint: "⌘2",
+                keywords: ["web", "kanban", "diff", "race", "看板", "审阅", "赛马"]
+            ),
+            CommandPaletteEntry(
+                id: "mode:split",
+                title: "切换到左右双屏（终端 + Diff）",
+                subtitle: "左侧原生终端，右侧实时红笔 Diff 与看板",
+                category: "视图",
+                shortcutHint: "⌘3",
+                keywords: ["split", "diff", "双屏"]
+            ),
+            CommandPaletteEntry(
+                id: "web:kanban",
+                title: "打开工作区看板",
+                subtitle: "查看全局 Agent 状态列、权限请求与 MCP 重复账单",
+                category: "导航",
+                keywords: ["kanban", "mcp", "看板"]
+            ),
+            CommandPaletteEntry(
+                id: "web:diff",
+                title: "打开红笔 Diff 审阅",
+                subtitle: "查看当前 Worktree 的 Git 变更与行级批注",
+                category: "导航",
+                keywords: ["diff", "review", "annotation", "审阅", "批注"]
+            ),
+            CommandPaletteEntry(
+                id: "web:race",
+                title: "打开多 Agent 赛马评审台",
+                subtitle: "对比多模型并行结果并选择优胜分支合并",
+                category: "导航",
+                keywords: ["race", "compare", "赛马", "对比"]
+            ),
+            CommandPaletteEntry(
+                id: "action:create-worktree",
+                title: "新建隔离 Worktree...",
+                subtitle: "创建 Git 分支、分配独立 WORKTREE_PORT 并克隆依赖",
+                category: "工作区",
+                shortcutHint: "⌘N",
+                keywords: ["worktree", "branch", "new", "新建"]
+            ),
+            CommandPaletteEntry(
+                id: "action:add-repo",
+                title: "添加 Git 仓库...",
+                subtitle: "将本地 Git 仓库纳入 Keel 托管",
+                category: "工作区",
+                shortcutHint: "⌘O",
+                keywords: ["repo", "git", "add", "仓库"]
+            ),
+            CommandPaletteEntry(
+                id: "action:focus-terminal",
+                title: "聚焦当前终端",
+                subtitle: "将键盘焦点切回当前选中的终端面板",
+                category: "终端",
+                shortcutHint: "⌘T",
+                keywords: ["focus", "terminal", "聚焦"]
+            ),
+            CommandPaletteEntry(
+                id: "action:remote-host",
+                title: "配置 SSH 远程 Daemon 隧道...",
+                subtitle: "通过 AF_UNIX over SSH 挂载远端服务器上的 keel-daemon",
+                category: "连接",
+                shortcutHint: "⇧⌘R",
+                keywords: ["ssh", "remote", "tunnel", "远程"]
+            ),
+            CommandPaletteEntry(
+                id: "action:refresh",
+                title: "刷新仓库与 Worktree 状态",
+                subtitle: "立即向 keel-daemon 同步最新状态与进程树内存",
+                category: "系统",
+                keywords: ["refresh", "sync", "刷新"]
+            ),
+        ])
+
+        for bundle in bundles where bundle.worktree.status == .active {
+            let stateText = bundle.primarySession?.state.displayName ?? "待启动"
+            let rssBytes = bundle.metrics?.totalRssBytes ?? bundle.primarySession?.lastRssBytes ?? 0
+            entries.append(
+                CommandPaletteEntry(
+                    id: "worktree:\(bundle.worktree.id)",
+                    title: "切换到 \(bundle.worktree.branch)",
+                    subtitle: "\(bundle.worktree.name) · :\(bundle.worktree.allocatedPort) · \(stateText) · \(formatBytesMB(rssBytes))",
+                    category: "Worktree",
+                    keywords: [bundle.worktree.name, bundle.worktree.branch, String(bundle.worktree.allocatedPort)]
+                )
+            )
+        }
+
+        return entries
+    }
+
+    private func executePaletteCommand(id: String) {
+        if id == "action:jump-next-attention" {
+            jumpToNextAttention()
+            return
+        }
+        if id == "action:suspend-all-idle" {
+            suspendAllIdleSessions()
+            return
+        }
+        if id == "mode:terminal" {
+            switchDisplayMode(.terminal)
+            return
+        }
+        if id == "mode:web" {
+            switchDisplayMode(.web)
+            return
+        }
+        if id == "mode:split" {
+            switchDisplayMode(.split)
+            return
+        }
+        if id == "web:kanban" {
+            switchDisplayMode(.web)
+            webBridgeController.navigateTo(view: "kanban", worktreeId: nil)
+            return
+        }
+        if id == "web:diff" {
+            if workspaceVC.currentMode == .terminal {
+                switchDisplayMode(.split)
+            }
+            webBridgeController.navigateTo(view: "diff", worktreeId: selectedWorktreeId)
+            return
+        }
+        if id == "web:race" {
+            switchDisplayMode(.web)
+            webBridgeController.navigateTo(view: "race", worktreeId: nil)
+            return
+        }
+        if id == "action:create-worktree" {
+            promptCreateWorktreeForCurrentRepo()
+            return
+        }
+        if id == "action:add-repo" {
+            promptAddRepo()
+            return
+        }
+        if id == "action:focus-terminal" {
+            focusActiveTerminal()
+            return
+        }
+        if id == "action:remote-host" {
+            openRemoteHostSheet()
+            return
+        }
+        if id == "action:refresh" {
+            Task { @MainActor [weak self] in
+                await self?.refreshAllFromDaemon()
+            }
+            return
+        }
+        if id.hasPrefix("attention:") {
+            let wtId = String(id.dropFirst("attention:".count))
+            let items = TriageEngine.rankedNeedsAttention(bundles: bundles)
+            if let matched = items.first(where: { $0.bundle.worktree.id == wtId }) {
+                focusAttentionTarget(matched)
+            }
+            return
+        }
+        if id.hasPrefix("worktree:") {
+            let wtId = String(id.dropFirst("worktree:".count))
+            if let bundle = bundles.first(where: { $0.worktree.id == wtId }) {
+                sidebarVC.selectWorktree(id: wtId)
+                selectAndAttachWorktree(bundle)
             }
         }
     }
