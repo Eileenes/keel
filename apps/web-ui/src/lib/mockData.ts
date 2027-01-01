@@ -4,6 +4,15 @@
 import type {
   AgentKind,
   AvailableAgentInfo,
+  BotBrainConfig,
+  BotBrainProviderKind,
+  BotChatResult,
+  BotMemoryDocs,
+  BotMessage,
+  BotPatrolJob,
+  BotToolCallRecord,
+  ChannelKind,
+  ChannelTestResult,
   CheckpointRestoreResult,
   CheckpointTrigger,
   CiCheckItem,
@@ -12,6 +21,10 @@ import type {
   DaemonInfo,
   DesignDispatchResult,
   DispatchAnnotationsResponse,
+  DiveAuditRecord,
+  DiveExecuteResult,
+  DiveExecutorStatus,
+  DiveObserveResult,
   EnqueuePromptResult,
   ExtensionGatewayStatus,
   ExtensionGatewayToggleResult,
@@ -20,6 +33,7 @@ import type {
   GitDiffResponse,
   GlobalMemorySummary,
   KeelEventMethod,
+  PatrolRunResult,
   PermissionDecision,
   PermissionRequest,
   PermissionRespondResponse,
@@ -28,6 +42,7 @@ import type {
   PrCreateResult,
   QueuedPromptItem,
   RaceGroup,
+  RemoteChannelConfig,
   Repo,
   ReviewAnnotation,
   ReviewListResponse,
@@ -65,6 +80,205 @@ class KeelMockEngine {
     listen_addr: null,
     pairing_token: null,
   };
+
+  /** Personal Bot 双轨大脑配置（仅保存环境变量名，绝不落盘明文密钥） */
+  private botConfig: BotBrainConfig = {
+    provider: 'local_cli',
+    cli_agent: 'claude',
+    api_base_url: null,
+    api_key_env: null,
+    model: null,
+    max_tool_steps: 6,
+  };
+
+  /** Personal Bot 持久人格与长期记忆文档 */
+  private botMemory: BotMemoryDocs = {
+    soul_md: `# Keel Personal Bot 人格与工作准则（SOUL.md）
+
+## 身份定位
+你是用户的 **Keel Personal Bot**——本地优先、去单一厂商锁定的多 Agent 编程工作台总控协调助理。
+你不取代具体干活的 Coding Agent（如 Claude Code、Codex、Gemini CLI、Aider），而是站在主控台视角，帮助用户统筹调度所有仓库、隔离 Worktree、进程内存、Token/USD 成本账单与跨分支冲突风险，并在授权下通过 KeelDive 执行桌面协同动作。
+
+## 核心工作原则
+1. **事实与工具优先**：只要用户询问仓库列表、Worktree 状态、真实进程内存（RSS）、重复 MCP 浪费、Token/USD 费用或文件冲突，必须调用 Keel 控制面工具获取实测数据。
+2. **双臂协同、安全先行**：KeelDive 桌面动作默认开启 \`dry_run: true\` 安全预览；高危动作必须经由审批门禁。
+3. **主动节能降耗**：巡检发现空闲且无监听端口的会话时，主动建议或执行安全软休眠。
+
+## 安全红线（不可逾越）
+1. 绝不读写、覆盖或污染 \`$HOME/.claude\` 等用户全局配置目录。
+2. 绝不落盘明文 API Key，仅允许配置环境变量名（\`api_key_env\`）。
+3. 守护 Keel 默认 0 监听端口安全基线。`,
+    memory_md: `# Keel Personal Bot 长期记忆（MEMORY.md）
+
+> 用于记录用户的开发栈偏好、项目规范与关键历史结论（禁止保存任何明文密钥）。
+
+## 核心记忆条目
+- [偏好] 默认工作区基准分支为 main，Rust 代码需通过 cargo test --workspace 验收。
+- [偏好] 注释使用中文与 UTF-8 编码，macOS 端坚持零端口 UDS 架构。`,
+    bot_dir: '~/Library/Application Support/Keel/bot',
+    updated_at: now - 1000 * 60 * 15,
+  };
+
+  /** Personal Bot 持久对话流历史 */
+  private botMessages: BotMessage[] = [
+    {
+      id: 'bot-msg-1',
+      role: 'user',
+      content: '巡检当前工作台状态，汇报活跃 Worktree、内存与费用。',
+      source: 'patrol',
+      tool_calls: [],
+      created_at: now - 1000 * 60 * 18,
+    },
+    {
+      id: 'bot-msg-2',
+      role: 'assistant',
+      content:
+        '已完成定时巡检：\n• 当前托管 2 个仓库、6 个活跃 Worktree（其中 1 个已软休眠）。\n• Daemon RSS 19 MB，工作区总 RSS 1,148 MB；检测到 2 组重复 MCP Server（可省 226 MB）。\n• 实时累计 Token 费用 $0.536，1 个会话（wt-webhook-retry）正在等待 Bash 权限审批。',
+      source: 'patrol',
+      tool_calls: [
+        {
+          id: 'tc-init-1',
+          tool_name: 'list_worktrees',
+          arguments_json: '{"include_archived":false}',
+          output_summary: '已拉取 6 个活跃 Worktree（2 working, 1 waiting_permission, 1 idle, 1 done, 1 suspended）',
+          success: true,
+          duration_ms: 14,
+        },
+        {
+          id: 'tc-init-2',
+          tool_name: 'memory_and_cost_report',
+          arguments_json: '{}',
+          output_summary: 'Daemon RSS 19 MB · Worktrees RSS 1,148 MB · 重复 MCP 2 组 · 累计费用 $0.536',
+          success: true,
+          duration_ms: 19,
+        },
+      ],
+      created_at: now - 1000 * 60 * 18 + 60,
+    },
+    {
+      id: 'bot-msg-3',
+      role: 'user',
+      content: '帮我看下当前屏幕前台应用状态',
+      source: 'floating_bar',
+      tool_calls: [],
+      created_at: now - 1000 * 60 * 6,
+    },
+    {
+      id: 'bot-msg-4',
+      role: 'assistant',
+      content:
+        '已通过 KeelDive 读取当前前台桌面状态：\n• 前台应用：Keel（dev.keel.app）\n• 识别到 6 个 Set-of-Mark 可交互元素（#1 工作区看板、#2 红笔 Diff 审阅、#3 多 Agent 赛马评审台、#4 Personal Agent、#5 休眠空闲、#6 0 监听端口）。\n• 隐私应用黑名单（8 项）正常生效，默认 Dry-Run 安全预览已启用。',
+      source: 'floating_bar',
+      tool_calls: [
+        {
+          id: 'tc-init-3',
+          tool_name: 'dive_observe',
+          arguments_json: '{"include_screenshot":false,"annotate_set_of_mark":true,"max_elements":60}',
+          output_summary: '前台应用: Keel · 窗口: Keel 工作台 · 采样 6 个 Set-of-Mark 元素',
+          success: true,
+          duration_ms: 42,
+        },
+      ],
+      created_at: now - 1000 * 60 * 6 + 90,
+    },
+  ];
+
+  /** Personal Bot 定时巡逻任务列表 */
+  private patrols: BotPatrolJob[] = [
+    {
+      id: 'patrol-morning-radar',
+      name: '工作台健康与冲突定时巡检',
+      prompt: '扫描跨分支冲突雷达、检查等待审批的会话与重复 MCP 内存浪费，并输出简要行动建议。',
+      interval_minutes: 30,
+      enabled: true,
+      notify_channels: true,
+      last_run_at: now - 1000 * 60 * 18,
+      last_summary: '已巡检 2 仓库 · 发现 1 个同文件冲突预警（uds_server.rs）· 累计费用 $0.536',
+      last_success: true,
+      created_at: now - 1000 * 60 * 60 * 12,
+    },
+    {
+      id: 'patrol-idle-sleep',
+      name: '空闲 Agent 自动节能体检',
+      prompt: '检查空闲且无监听端口的 Worktree 会话，提示可安全软休眠的目标以回收内存。',
+      interval_minutes: 60,
+      enabled: false,
+      notify_channels: false,
+      last_run_at: now - 1000 * 60 * 95,
+      last_summary: '发现 2 个无监听端口空闲/已完成会话可安全休眠（wt-rate-limiter, wt-race-claude）',
+      last_success: true,
+      created_at: now - 1000 * 60 * 60 * 24,
+    },
+  ];
+
+  /** 零端口远程消息通道列表（仅存环境变量名，绝不保存明文密钥） */
+  private channels: RemoteChannelConfig[] = [
+    {
+      id: 'chan-tg-primary',
+      name: '主控 Telegram 机器人',
+      kind: 'telegram',
+      enabled: true,
+      api_base_url: 'https://api.telegram.org',
+      token_env: 'KEEL_TG_BOT_TOKEN',
+      webhook_url_env: null,
+      signing_secret_env: null,
+      allowed_chat_ids: ['10086001'],
+      poll_inbound: true,
+      created_at: now - 1000 * 60 * 60 * 10,
+    },
+    {
+      id: 'chan-feishu-ops',
+      name: '飞书研发巡检群机器人',
+      kind: 'feishu',
+      enabled: true,
+      api_base_url: null,
+      token_env: null,
+      webhook_url_env: 'KEEL_FEISHU_WEBHOOK_URL',
+      signing_secret_env: 'KEEL_FEISHU_SIGNING_SECRET',
+      allowed_chat_ids: [],
+      poll_inbound: false,
+      created_at: now - 1000 * 60 * 60 * 8,
+    },
+  ];
+
+  /** KeelDive 桌面执行臂实时状态 */
+  private diveStatus: DiveExecutorStatus = {
+    connected: true,
+    client_id: 7,
+    accessibility_granted: true,
+    screen_recording_granted: true,
+    dry_run_default: true,
+    is_aborted: false,
+    privacy_blacklist_count: 8,
+    recent_actions_count: 2,
+    updated_at: now - 1000 * 60 * 2,
+  };
+
+  /** KeelDive 最新审计流水（按时间倒序展示） */
+  private diveAudits: DiveAuditRecord[] = [
+    {
+      id: 'dive-audit-init-1',
+      request_id: 'dive-req-1002',
+      command: 'execute',
+      summary: 'Dry-Run 预览 focus_app(Xcode) · 风险等级 LOW（未实际改动桌面）',
+      dry_run: true,
+      executed: false,
+      aborted: false,
+      risk_level: 'low',
+      created_at: now - 1000 * 60 * 4,
+    },
+    {
+      id: 'dive-audit-init-2',
+      request_id: 'dive-req-1001',
+      command: 'observe',
+      summary: '已观测 Keel「Keel 工作台」（6 个 Set-of-Mark 可交互元素）',
+      dry_run: false,
+      executed: true,
+      aborted: false,
+      risk_level: 'low',
+      created_at: now - 1000 * 60 * 6,
+    },
+  ];
 
   private repos: Repo[] = [
     {
@@ -2604,9 +2818,778 @@ class KeelMockEngine {
         return result;
       }
 
+      // ==================== Personal Bot 持久身份、分层记忆与总控大脑 ====================
+      case 'bot.chat': {
+        const message = String(params.message ?? '').trim();
+        if (!message) {
+          throw new Error('消息内容不能为空');
+        }
+        const source = String(params.source ?? 'app');
+        const providerOverride = params.provider_override as
+          | BotBrainProviderKind
+          | undefined;
+        return this.runMockBotChat(message, source, providerOverride);
+      }
+
+      case 'bot.history': {
+        const limit = typeof params.limit === 'number' ? Math.max(1, params.limit) : 50;
+        const slice = this.botMessages.slice(-limit);
+        return { messages: structuredClone(slice) };
+      }
+
+      case 'bot.clear_history': {
+        const clearedCount = this.botMessages.length;
+        this.botMessages = [];
+        return { cleared_count: clearedCount };
+      }
+
+      case 'bot.get_memory':
+        return structuredClone(this.botMemory);
+
+      case 'bot.update_memory': {
+        const soulMd =
+          typeof params.soul_md === 'string' ? params.soul_md : undefined;
+        const memoryMd =
+          typeof params.memory_md === 'string' ? params.memory_md : undefined;
+        const appendRaw =
+          typeof params.append_memory === 'string'
+            ? params.append_memory
+            : typeof params.append_entry === 'string'
+              ? params.append_entry
+              : undefined;
+
+        if (soulMd !== undefined) {
+          this.botMemory.soul_md = soulMd;
+        }
+        if (memoryMd !== undefined) {
+          this.botMemory.memory_md = memoryMd;
+        }
+        if (appendRaw && appendRaw.trim()) {
+          const entry = appendRaw.trim();
+          if (!this.botMemory.memory_md.includes(entry)) {
+            const sep = this.botMemory.memory_md.endsWith('\n') ? '' : '\n';
+            this.botMemory.memory_md = `${this.botMemory.memory_md}${sep}- ${entry}\n`;
+          }
+        }
+        this.botMemory.updated_at = Date.now();
+        return structuredClone(this.botMemory);
+      }
+
+      case 'bot.get_config':
+        return structuredClone(this.botConfig);
+
+      case 'bot.set_config': {
+        const rawCfg =
+          params.config && typeof params.config === 'object'
+            ? (params.config as Partial<BotBrainConfig>)
+            : (params as Partial<BotBrainConfig>);
+        const nextEnv =
+          rawCfg.api_key_env === undefined
+            ? this.botConfig.api_key_env
+            : rawCfg.api_key_env?.trim() || null;
+        if (nextEnv && /^(sk-|AIza|ghp_|xoxb-|Bearer\s)/i.test(nextEnv)) {
+          throw new Error(
+            '安全红线拦截：api_key_env 只能填环境变量名（如 ANTHROPIC_API_KEY），禁止传入明文密钥！',
+          );
+        }
+        this.botConfig = {
+          provider: rawCfg.provider ?? this.botConfig.provider,
+          cli_agent:
+            rawCfg.cli_agent === undefined
+              ? this.botConfig.cli_agent
+              : rawCfg.cli_agent,
+          api_base_url:
+            rawCfg.api_base_url === undefined
+              ? this.botConfig.api_base_url
+              : rawCfg.api_base_url?.trim() || null,
+          api_key_env: nextEnv,
+          model:
+            rawCfg.model === undefined
+              ? this.botConfig.model
+              : rawCfg.model?.trim() || null,
+          max_tool_steps:
+            typeof rawCfg.max_tool_steps === 'number' && rawCfg.max_tool_steps > 0
+              ? Math.min(20, Math.round(rawCfg.max_tool_steps))
+              : this.botConfig.max_tool_steps,
+        };
+        return structuredClone(this.botConfig);
+      }
+
+      // ==================== Personal Bot 定时巡逻与零端口远程通道 ====================
+      case 'bot.patrol_create': {
+        const name = String(params.name ?? '').trim();
+        const prompt = String(params.prompt ?? '').trim();
+        const intervalMinutes = Math.max(
+          1,
+          Math.round(Number(params.interval_minutes ?? 30)),
+        );
+        if (!name || !prompt) {
+          throw new Error('巡逻任务名称与提示词均不能为空');
+        }
+        const patrol: BotPatrolJob = {
+          id: `patrol-${Date.now().toString(36)}`,
+          name,
+          prompt,
+          interval_minutes: intervalMinutes,
+          enabled: params.enabled !== false,
+          notify_channels: params.notify_channels !== false,
+          last_run_at: null,
+          last_summary: null,
+          last_success: null,
+          created_at: Date.now(),
+        };
+        this.patrols.unshift(patrol);
+        return { patrol: structuredClone(patrol) };
+      }
+
+      case 'bot.patrol_list':
+        return { patrols: structuredClone(this.patrols) };
+
+      case 'bot.patrol_toggle': {
+        const patrolId = String(params.patrol_id ?? params.id ?? '');
+        const enabled = Boolean(params.enabled);
+        const target = this.patrols.find((p) => p.id === patrolId);
+        if (!target) {
+          throw new Error(`未找到巡逻任务: ${patrolId}`);
+        }
+        target.enabled = enabled;
+        return { patrol: structuredClone(target) };
+      }
+
+      case 'bot.patrol_run_now': {
+        const patrolId = String(params.patrol_id ?? params.id ?? '');
+        const target = this.patrols.find((p) => p.id === patrolId);
+        if (!target) {
+          throw new Error(`未找到巡逻任务: ${patrolId}`);
+        }
+        const started = Date.now();
+        const chatRes = this.runMockBotChat(target.prompt, 'patrol');
+        const firstLine =
+          chatRes.assistant_message.content.split('\n')[0] || '巡逻完成';
+        target.last_run_at = Date.now();
+        target.last_summary = firstLine.slice(0, 120);
+        target.last_success = true;
+
+        const enabledChannels = target.notify_channels
+          ? this.channels.filter((c) => c.enabled)
+          : [];
+        const result: PatrolRunResult = {
+          patrol: structuredClone(target),
+          assistant_reply: chatRes.assistant_message.content,
+          tool_calls_count: chatRes.tool_calls.length,
+          notified_channels: enabledChannels.length,
+          duration_ms: Math.max(24, Date.now() - started + 35),
+        };
+        this.emit('event.patrol_completed', structuredClone(result));
+        return result;
+      }
+
+      case 'bot.patrol_delete': {
+        const patrolId = String(params.patrol_id ?? params.id ?? '');
+        const before = this.patrols.length;
+        this.patrols = this.patrols.filter((p) => p.id !== patrolId);
+        return { deleted: this.patrols.length !== before };
+      }
+
+      case 'channel.upsert': {
+        const raw =
+          params.channel && typeof params.channel === 'object'
+            ? (params.channel as Record<string, unknown>)
+            : params;
+        const name = String(raw.name ?? '').trim();
+        const kind = String(raw.kind ?? 'telegram') as ChannelKind;
+        if (!name) {
+          throw new Error('远程通道名称不能为空');
+        }
+        const tokenEnv =
+          typeof raw.token_env === 'string'
+            ? raw.token_env.trim() || null
+            : typeof raw.bot_token_env === 'string'
+              ? raw.bot_token_env.trim() || null
+              : null;
+        const webhookUrlEnv =
+          typeof raw.webhook_url_env === 'string'
+            ? raw.webhook_url_env.trim() || null
+            : null;
+        const signingSecretEnv =
+          typeof raw.signing_secret_env === 'string'
+            ? raw.signing_secret_env.trim() || null
+            : null;
+
+        for (const envCandidate of [tokenEnv, webhookUrlEnv, signingSecretEnv]) {
+          if (
+            envCandidate &&
+            (/^(https?:\/\/|sk-|ghp_|xoxb-)/i.test(envCandidate) ||
+              envCandidate.includes(':'))
+          ) {
+            throw new Error(
+              `安全红线拦截：通道凭据字段仅允许填写环境变量名，禁止写入 URL 或明文密钥（${envCandidate}）`,
+            );
+          }
+        }
+
+        const existingId =
+          typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null;
+        const existing = existingId
+          ? this.channels.find((c) => c.id === existingId)
+          : undefined;
+        const allowedChatIds = Array.isArray(raw.allowed_chat_ids)
+          ? raw.allowed_chat_ids
+              .map((x) => String(x).trim())
+              .filter(Boolean)
+          : [];
+
+        const channel: RemoteChannelConfig = {
+          id: existing?.id ?? existingId ?? `chan-${Date.now().toString(36)}`,
+          name,
+          kind,
+          enabled: raw.enabled !== false,
+          api_base_url:
+            typeof raw.api_base_url === 'string'
+              ? raw.api_base_url.trim() || null
+              : null,
+          token_env: tokenEnv,
+          webhook_url_env: webhookUrlEnv,
+          signing_secret_env: signingSecretEnv,
+          allowed_chat_ids: allowedChatIds,
+          poll_inbound: kind === 'telegram' ? Boolean(raw.poll_inbound) : false,
+          created_at: existing?.created_at ?? Date.now(),
+        };
+
+        if (existing) {
+          this.channels = this.channels.map((c) =>
+            c.id === channel.id ? channel : c,
+          );
+        } else {
+          this.channels.unshift(channel);
+        }
+        return { channel: structuredClone(channel) };
+      }
+
+      case 'channel.list':
+        return { channels: structuredClone(this.channels) };
+
+      case 'channel.delete': {
+        const channelId = String(params.channel_id ?? params.id ?? '');
+        const before = this.channels.length;
+        this.channels = this.channels.filter((c) => c.id !== channelId);
+        return { deleted: this.channels.length !== before };
+      }
+
+      case 'channel.test': {
+        const channelId = String(params.channel_id ?? params.id ?? '');
+        const target = this.channels.find((c) => c.id === channelId);
+        if (!target) {
+          throw new Error(`未找到远程通道: ${channelId}`);
+        }
+        const envCheckOk =
+          target.kind === 'telegram'
+            ? Boolean(target.token_env)
+            : Boolean(target.webhook_url_env);
+        const res: ChannelTestResult = envCheckOk
+          ? {
+              channel_id: target.id,
+              kind: target.kind,
+              ok: true,
+              status_code: 200,
+              message:
+                target.kind === 'telegram'
+                  ? `Telegram 出站长轮询联通验证通过（0 监听端口 · 白名单 ${target.allowed_chat_ids.length} 个会话）`
+                  : target.kind === 'feishu'
+                    ? `飞书 Webhook 出站验证通过（HMAC-SHA256 签名环境变量: ${target.signing_secret_env || '未配置签名'}）`
+                    : `通用 Webhook 出站连通性验证通过`,
+            }
+          : {
+              channel_id: target.id,
+              kind: target.kind,
+              ok: false,
+              status_code: 400,
+              message: '未配置所需的凭据环境变量名，请补充后重试',
+            };
+        if (res.ok) {
+          this.emit('event.channel_message', {
+            channel_id: target.id,
+            channel_name: target.name,
+            kind: target.kind,
+            chat_id: target.allowed_chat_ids[0] ?? 'webhook',
+            inbound_text: '通道连通性自检',
+            reply_text: res.message,
+            tool_calls_count: 0,
+            timestamp_ms: Date.now(),
+          });
+        }
+        return res;
+      }
+
+      // ==================== KeelDive 桌面执行臂双向 UDS 代理 ====================
+      case 'dive.status':
+        return structuredClone(this.diveStatus);
+
+      case 'dive.observe': {
+        const includeScreenshot = Boolean(params.include_screenshot);
+        const maxElements =
+          typeof params.max_elements === 'number' ? params.max_elements : 60;
+        const obs = this.runMockDiveObserve(includeScreenshot, maxElements);
+        return obs;
+      }
+
+      case 'dive.execute': {
+        const action =
+          params.action && typeof params.action === 'object'
+            ? (params.action as Record<string, unknown>)
+            : params;
+        const dryRun = params.dry_run !== false;
+        const allowHighRisk = Boolean(params.allow_high_risk);
+        return this.runMockDiveExecute(action, dryRun, allowHighRisk);
+      }
+
+      case 'dive.abort': {
+        const reason =
+          typeof params.reason === 'string' && params.reason.trim()
+            ? params.reason.trim()
+            : '用户在控制台触发 KeelDive 急停';
+        this.diveStatus.is_aborted = true;
+        this.diveStatus.updated_at = Date.now();
+        this.diveAudits.unshift({
+          id: `dive-audit-${Date.now().toString(36)}`,
+          request_id: `dive-req-${Date.now().toString(36)}`,
+          command: 'abort',
+          summary: `⛔ 已触发 KeelDive 急停：${reason}`,
+          dry_run: false,
+          executed: false,
+          aborted: true,
+          risk_level: 'low',
+          created_at: Date.now(),
+        });
+        this.emit('event.dive_status_updated', structuredClone(this.diveStatus));
+        return {
+          aborted: true,
+          reason,
+          summary: `已触发 KeelDive 急停：${reason}`,
+        };
+      }
+
+      case 'dive.audit_log': {
+        const limit = typeof params.limit === 'number' ? Math.max(1, params.limit) : 20;
+        return { records: structuredClone(this.diveAudits.slice(0, limit)) };
+      }
+
       default:
         throw new Error(`Mock 引擎尚未实现 RPC 方法: ${method}`);
     }
+  }
+
+  /** Mock 执行一次 Personal Bot 多工具编排对话 */
+  private runMockBotChat(
+    message: string,
+    source: string,
+    providerOverride?: BotBrainProviderKind,
+  ): BotChatResult {
+    const t0 = Date.now();
+    const userMsg: BotMessage = {
+      id: `bot-u-${t0}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      content: message,
+      source,
+      tool_calls: [],
+      created_at: t0,
+    };
+    this.botMessages.push(userMsg);
+    this.emit('event.bot_message', structuredClone(userMsg));
+
+    const toolCalls: BotToolCallRecord[] = [];
+    const replyParts: string[] = [];
+    const lower = message.toLowerCase();
+
+    const wantScreen =
+      /屏幕|桌面|前台|窗口|看屏幕|dive|ui\s*树|observe/i.test(message);
+    const wantConflict =
+      /冲突|雷达|撞车|conflict|radar/i.test(message);
+    const wantMemoryCost =
+      /内存|费用|成本|账单|rss|mcp|cost|汇报|状态/i.test(message);
+    const wantSuspend =
+      /休眠|睡眠|挂起|释放内存|suspend|idle/i.test(message);
+    const wantSaveMem =
+      /记住|偏好|记忆|写入\s*memory/i.test(message);
+    const wantDiveAction =
+      /聚焦|打开应用|open_url|focus_app|click_element|点击\s*#/i.test(message);
+
+    if (wantScreen) {
+      const obs = this.runMockDiveObserve(false, 60);
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-dive`,
+        tool_name: 'dive_observe',
+        arguments_json: '{"include_screenshot":false,"annotate_set_of_mark":true,"max_elements":60}',
+        output_summary: obs.summary,
+        success: true,
+        duration_ms: 38,
+      });
+      replyParts.push(
+        `🖥️ **KeelDive 桌面实时观测**：前台应用为 **${obs.active_app_name}**（${obs.window_title}），共标注 ${obs.elements_count} 个 Set-of-Mark 元素（#1～#${obs.elements_count}），隐私应用黑名单（${this.diveStatus.privacy_blacklist_count} 项）保护生效中。`,
+      );
+    }
+
+    if (wantDiveAction) {
+      const markMatch = message.match(/#(\d+)/);
+      const urlMatch = message.match(/https?:\/\/\S+/);
+      const act = urlMatch
+        ? { kind: 'open_url', url: urlMatch[0], reason: '用户对话请求预览打开 URL' }
+        : markMatch
+          ? {
+              kind: 'click_element',
+              mark_id: Number(markMatch[1]),
+              reason: '用户对话请求预览点击标注元素',
+            }
+          : {
+              kind: 'focus_app',
+              app_name_or_bundle_id: 'Xcode',
+              reason: '用户对话请求预览聚焦应用',
+            };
+      const execRes = this.runMockDiveExecute(act, true, false);
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-act`,
+        tool_name: 'dive_action',
+        arguments_json: JSON.stringify({ ...act, dry_run: true }),
+        output_summary: execRes.summary,
+        success: !execRes.aborted,
+        duration_ms: execRes.elapsed_ms,
+      });
+      replyParts.push(`🖱️ **KeelDive 动作预览（Dry-Run）**：${execRes.message}`);
+    }
+
+    if (wantConflict) {
+      const reports = this.computeConflictRadar();
+      const totalConflicts = reports.reduce((acc, r) => acc + r.conflicts.length, 0);
+      const conflictLines = reports.flatMap((r) =>
+        r.conflicts.map(
+          (c) => `  • \`${c.file_path}\` ← ${c.branches.join(' / ')}`,
+        ),
+      );
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-radar`,
+        tool_name: 'scan_conflicts',
+        arguments_json: '{}',
+        output_summary: `已扫描 ${reports.length} 个仓库，检出 ${totalConflicts} 处跨分支同文件冲突`,
+        success: true,
+        duration_ms: 17,
+      });
+      replyParts.push(
+        totalConflicts > 0
+          ? `📡 **跨分支冲突雷达**：共扫描 ${reports.length} 个仓库，发现 **${totalConflicts}** 个潜在撞车文件：\n${conflictLines.join('\n')}`
+          : `📡 **跨分支冲突雷达**：已扫描 ${reports.length} 个仓库，暂未发现跨分支同文件撞车。`,
+      );
+    }
+
+    if (wantSuspend) {
+      const candidates = this.worktrees.filter(
+        (w) =>
+          w.worktree.status === 'active' &&
+          w.session &&
+          (w.session.state === 'idle' || w.session.state === 'done'),
+      );
+      const safe = candidates.filter(
+        (w) => (w.metrics?.listening_ports.length ?? 0) === 0,
+      );
+      const skipped = candidates.length - safe.length;
+      let freedBytes = 0;
+      for (const item of safe) {
+        if (!item.session) continue;
+        freedBytes += Math.max(0, item.session.last_rss_bytes - 14 * MB);
+        item.session.state = 'suspended';
+        item.session.last_rss_bytes = 14 * MB;
+        item.session.updated_at = Date.now();
+        if (item.metrics) {
+          item.metrics.total_rss_bytes = 14 * MB;
+          item.metrics.mcp_rss_bytes = 0;
+        }
+        this.emit('event.agent_state', {
+          session_id: item.session.id,
+          worktree_id: item.worktree.id,
+          state: 'suspended',
+        });
+      }
+      this.emit('event.global_memory', this.computeGlobalMemory());
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-suspend`,
+        tool_name: 'suspend_idle',
+        arguments_json: '{"force":false}',
+        output_summary: `已安全休眠 ${safe.length} 个空闲会话（跳过 ${skipped} 个监听端口服务），回收约 ${Math.round(freedBytes / MB)} MB`,
+        success: true,
+        duration_ms: 26,
+      });
+      replyParts.push(
+        safe.length > 0
+          ? `🌙 **节能休眠完成**：已安全软休眠 **${safe.length}** 个空闲/已完成会话，释放约 **${Math.round(freedBytes / MB)} MB** 内存${skipped > 0 ? `（已安全跳过 ${skipped} 个监听端口的 Dev Server）` : ''}。`
+          : `🌙 **节能检查**：当前无可安全休眠的无端口空闲会话${skipped > 0 ? `（已保护 ${skipped} 个监听端口的 Dev Server）` : ''}。`,
+      );
+    }
+
+    if (wantSaveMem) {
+      const cleaned = message
+        .replace(/^(请|帮我)?(记住|记下来|写入\s*MEMORY(\.md)?)[：:，,\s]*/i, '')
+        .trim();
+      const entry = cleaned || message;
+      if (!this.botMemory.memory_md.includes(entry)) {
+        const sep = this.botMemory.memory_md.endsWith('\n') ? '' : '\n';
+        this.botMemory.memory_md = `${this.botMemory.memory_md}${sep}- [对话沉淀] ${entry}\n`;
+        this.botMemory.updated_at = Date.now();
+      }
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-mem`,
+        tool_name: 'save_memory',
+        arguments_json: JSON.stringify({ entry }),
+        output_summary: `已去重写入 MEMORY.md：${entry}`,
+        success: true,
+        duration_ms: 9,
+      });
+      replyParts.push(`🧠 **长期记忆已更新**：已将「${entry}」写入 \`MEMORY.md\`。`);
+    }
+
+    if (
+      wantMemoryCost ||
+      (!wantScreen &&
+        !wantConflict &&
+        !wantSuspend &&
+        !wantSaveMem &&
+        !wantDiveAction)
+    ) {
+      const mem = this.computeGlobalMemory();
+      const cost = this.computeCostSummary();
+      const activeCount = this.worktrees.filter(
+        (w) => w.worktree.status === 'active',
+      ).length;
+      if (!wantMemoryCost && lower.includes('仓库')) {
+        toolCalls.push({
+          id: `tc-${Date.now().toString(36)}-repos`,
+          tool_name: 'list_repos',
+          arguments_json: '{}',
+          output_summary: `已托管 ${this.repos.length} 个仓库：${this.repos.map((r) => r.name).join(', ')}`,
+          success: true,
+          duration_ms: 8,
+        });
+      }
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-wt`,
+        tool_name: 'list_worktrees',
+        arguments_json: '{"include_archived":false}',
+        output_summary: `共 ${activeCount} 个活跃 Worktree`,
+        success: true,
+        duration_ms: 11,
+      });
+      toolCalls.push({
+        id: `tc-${Date.now().toString(36)}-cost`,
+        tool_name: 'memory_and_cost_report',
+        arguments_json: '{}',
+        output_summary: `Daemon ${Math.round(mem.daemon_rss_bytes / MB)} MB · Worktrees ${Math.round(mem.total_worktrees_rss_bytes / MB)} MB · 费用 $${cost.total_cost_usd.toFixed(3)}`,
+        success: true,
+        duration_ms: 15,
+      });
+      replyParts.push(
+        `📊 **工作台资源与费用汇报**：\n• 活跃 Worktree：${activeCount} 个（跨 ${this.repos.length} 个仓库）\n• 真实内存：Daemon ${Math.round(mem.daemon_rss_bytes / MB)} MB · Worktrees 合计 ${Math.round(mem.total_worktrees_rss_bytes / MB)} MB · 重复 MCP ${mem.duplicate_mcp_groups.length} 组\n• 实时累计费用：**$${cost.total_cost_usd.toFixed(3)}**（In ${(cost.total_input_tokens / 1000).toFixed(1)}k / Out ${(cost.total_output_tokens / 1000).toFixed(1)}k）`,
+      );
+    }
+
+    const activeProvider = providerOverride ?? this.botConfig.provider;
+    const providerUsed =
+      activeProvider === 'local_cli'
+        ? `local_cli(${this.botConfig.cli_agent ?? 'claude'}) [mock]`
+        : `${activeProvider} [mock]`;
+
+    const assistantMsg: BotMessage = {
+      id: `bot-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'assistant',
+      content: replyParts.join('\n\n'),
+      source,
+      tool_calls: toolCalls,
+      created_at: Date.now(),
+    };
+    this.botMessages.push(assistantMsg);
+    this.emit('event.bot_message', structuredClone(assistantMsg));
+
+    return {
+      user_message: structuredClone(userMsg),
+      assistant_message: structuredClone(assistantMsg),
+      tool_calls: structuredClone(toolCalls),
+      provider_used: providerUsed,
+    };
+  }
+
+  /** Mock 抓取当前前台窗口与 Set-of-Mark UI 树 */
+  private runMockDiveObserve(
+    includeScreenshot: boolean,
+    maxElements: number,
+  ): DiveObserveResult {
+    const allElements = [
+      {
+        mark_id: 1,
+        role: 'AXButton',
+        title: '工作区看板',
+        frame: { x: 146, y: 42, width: 98, height: 30 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+      },
+      {
+        mark_id: 2,
+        role: 'AXButton',
+        title: '红笔 Diff 审阅',
+        frame: { x: 252, y: 42, width: 112, height: 30 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+      },
+      {
+        mark_id: 3,
+        role: 'AXButton',
+        title: '多 Agent 赛马评审台',
+        frame: { x: 372, y: 42, width: 138, height: 30 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+      },
+      {
+        mark_id: 4,
+        role: 'AXButton',
+        title: 'Personal Agent',
+        frame: { x: 518, y: 42, width: 118, height: 30 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+      },
+      {
+        mark_id: 5,
+        role: 'AXButton',
+        title: '休眠空闲',
+        frame: { x: 960, y: 42, width: 88, height: 28 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+      },
+      {
+        mark_id: 6,
+        role: 'AXTextField',
+        title: 'Personal Bot 指令输入框',
+        frame: { x: 48, y: 740, width: 520, height: 42 },
+        enabled: true,
+        actionable: true,
+        bundle_id: 'dev.keel.app',
+        value_preview: '准备就绪',
+      },
+    ];
+    const sliced = allElements.slice(0, Math.max(1, maxElements));
+    const summary = `已观测 Keel「Keel 工作台」（${sliced.length} 个 Set-of-Mark 可交互元素）`;
+
+    this.diveStatus.updated_at = Date.now();
+    this.diveAudits.unshift({
+      id: `dive-audit-${Date.now().toString(36)}`,
+      request_id: `dive-obs-${Date.now().toString(36)}`,
+      command: 'observe',
+      summary,
+      dry_run: false,
+      executed: true,
+      aborted: false,
+      risk_level: 'low',
+      created_at: Date.now(),
+    });
+
+    return {
+      observation_id: `obs-${Date.now().toString(36)}`,
+      captured_at_ms: Date.now(),
+      active_app_name: 'Keel',
+      active_bundle_id: 'dev.keel.app',
+      window_title: 'Keel 工作台 · Personal Agent',
+      screen_width: 1512,
+      screen_height: 982,
+      elements_count: sliced.length,
+      elements: sliced,
+      frame_changed: true,
+      privacy_redacted: false,
+      summary,
+      screenshot_path: includeScreenshot
+        ? `/tmp/keel-dive-mock/observe-${Date.now()}.png`
+        : undefined,
+    };
+  }
+
+  /** Mock 执行或 Dry-Run 预览 KeelDive 桌面动作 */
+  private runMockDiveExecute(
+    action: Record<string, unknown>,
+    dryRun: boolean,
+    allowHighRisk: boolean,
+  ): DiveExecuteResult {
+    const kind = String(action.kind ?? 'focus_app');
+    if (this.diveStatus.is_aborted) {
+      const msg = '⛔ 当前处于 KeelDive 急停锁定状态，已拦截桌面动作执行';
+      this.diveAudits.unshift({
+        id: `dive-audit-${Date.now().toString(36)}`,
+        request_id: `dive-exec-${Date.now().toString(36)}`,
+        command: 'execute',
+        summary: msg,
+        dry_run: dryRun,
+        executed: false,
+        aborted: true,
+        risk_level: 'high',
+        created_at: Date.now(),
+      });
+      return {
+        dry_run: dryRun,
+        executed: false,
+        aborted: true,
+        risk_level: 'high',
+        requires_approval: true,
+        risk_reasons: ['急停护栏处于激活状态'],
+        message: msg,
+        summary: msg,
+        elapsed_ms: 4,
+      };
+    }
+
+    const targetDesc =
+      kind === 'focus_app'
+        ? `focus_app(${String(action.app_name_or_bundle_id ?? action.app ?? 'Xcode')})`
+        : kind === 'open_url'
+          ? `open_url(${String(action.url ?? 'https://github.com')})`
+          : kind === 'click_element'
+            ? `click_element(#${String(action.mark_id ?? 1)})`
+            : `${kind}`;
+
+    const isHighRisk = kind === 'open_url' && /file:\/\//i.test(String(action.url ?? ''));
+    const riskLevel = isHighRisk ? 'high' : kind === 'click_element' ? 'medium' : 'low';
+    const executed = !dryRun && (!isHighRisk || allowHighRisk);
+    const message = dryRun
+      ? `Dry-Run 安全预览完成：${targetDesc}（未产生真实键鼠或窗口副作用）`
+      : executed
+        ? `已真实执行桌面动作：${targetDesc}`
+        : `高危桌面动作已被安全门禁拦截：${targetDesc}`;
+
+    if (executed) {
+      this.diveStatus.recent_actions_count += 1;
+      this.diveStatus.updated_at = Date.now();
+    }
+
+    this.diveAudits.unshift({
+      id: `dive-audit-${Date.now().toString(36)}`,
+      request_id: `dive-exec-${Date.now().toString(36)}`,
+      command: 'execute',
+      summary: message,
+      dry_run: dryRun,
+      executed,
+      aborted: false,
+      risk_level: riskLevel,
+      created_at: Date.now(),
+    });
+
+    return {
+      dry_run: dryRun,
+      executed,
+      aborted: false,
+      risk_level: riskLevel,
+      requires_approval: isHighRisk && !allowHighRisk,
+      risk_reasons: isHighRisk ? ['非标准 HTTPS URL 协议拦截'] : [],
+      message,
+      summary: message,
+      elapsed_ms: 28,
+    };
   }
 }
 

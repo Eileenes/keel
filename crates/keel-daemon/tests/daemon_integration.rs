@@ -1468,10 +1468,29 @@ async fn test_10_extension_gateway_default_off_and_pairing_token() {
     let info_off = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
     assert_eq!(info_off["listening_tcp_ports"], json!(0));
 
-    // 关闭后端口应当已拒绝 TCP 连接
+    // 关闭后原网关应当已释放端口且不再接受原 Token 握手（即使内核瞬间将同临时端口复用给并发测试也不会通过鉴权）
+    let mut still_reachable_by_old_token = true;
+    for _ in 0..10 {
+        if tokio::net::TcpStream::connect(&addr).await.is_err() {
+            still_reachable_by_old_token = false;
+            break;
+        }
+        let mut retry_req = format!("ws://{addr}/").into_client_request().unwrap();
+        retry_req
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        retry_req
+            .headers_mut()
+            .insert("Origin", "chrome-extension://abcdef".parse().unwrap());
+        if tokio_tungstenite::connect_async(retry_req).await.is_err() {
+            still_reachable_by_old_token = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
-        tokio::net::TcpStream::connect(&addr).await.is_err(),
-        "关闭网关后不应再监听原端口 {addr}"
+        !still_reachable_by_old_token,
+        "关闭网关后不应再监听原端口或接受旧 Token 握手 {addr}"
     );
 
     inst.shutdown().await;

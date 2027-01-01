@@ -2,9 +2,9 @@
 
 # Keel
 
-**极轻、零端口、进程树可观测的多 Agent 编程工作台**
+**极轻、零端口、进程树可观测的 Personal Agent 与多 Agent 编程工作台**
 
-*跨平台 Rust 常驻控制面 · macOS 原生 Swift/AppKit + `libghostty` 纯流式终端 · 带自动验收门禁的多 Agent 赛马与红笔 Diff 审阅*
+*跨平台 Rust 常驻控制面 · macOS 原生 Swift/AppKit + `libghostty` 外壳 · Personal Bot 记忆大脑 · 去 OpenAI 依赖的 `KeelDive` 桌面执行臂*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
@@ -48,6 +48,8 @@
 | `Cmd+K` 命令面板 + `Cmd+J` 待处理跳转 | 是 | 部分 | 否 | **是（原生浮动面板 + Dock 角标通知）** |
 | 进程树真实 RSS、重复 MCP & Token/USD 成本账单 | 否 | 否 | 否 | **是（macOS `libproc` + 流式成本解析）** |
 | 零常驻内存 Chrome Design Mode 伴侣扩展 | 内嵌 Chromium | 内嵌 WebView | 否 | **是（MV3 扩展 + 按需 32B Token 网关）** |
+| Personal Bot 持久记忆（`SOUL`/`MEMORY`）与巡逻 | 部分（Orca Bot） | 否 | 否 | **是（双轨大脑 + 零端口 Telegram/飞书）** |
+| 去 OpenAI 依赖原生桌面接管（`KeelDive`） | 否（Skydive 闭源） | 否 | 否 | **是（Swift 6 AX 编号树 + ScreenCaptureKit）** |
 | 赛马自动验收门禁（`verify_cmd` 成绩单） | 否 | 否 | 否 | **是（自动跑测 + 成本/内存对比）** |
 | 默认零监听 TCP/UDP 端口 | 否 | 不一 | 是 | **是（严格 `0o600` AF_UNIX）** |
 
@@ -94,6 +96,15 @@
   - 零正则开销剥离 PTY 输出中的 ANSI 颜色转义（并兼容 Hook/ACP JSON），实时提取 Claude Code / Codex / Gemini / Aider 的 `Input / Output / Cache` Token 与 USD 花费，直通「真实内存 × Token 成本」双维度账单与赛马成绩单（`keel cost`）。
 - **零常驻浏览器内存 Chrome Design Mode 伴侣扩展（`extensions/chrome-design-mode/`）**
   - 不在桌面壳里塞 Chromium：在日常 Chrome 加载零依赖 Manifest V3 伴侣扩展，仅在需要可视化调 UI 时按需开启扩展网关（`127.0.0.1:<port>` + 32 字节随机配对 Token），点击任意页面元素即可把 CSS 选择器、计算样式、脱敏 HTML 与视口截图（落盘 `/tmp/keel-design-*` 零仓库污染）喂给对应 Agent；用完一键关闭立即回归 **0 监听端口**。
+- **Personal Bot 总控大脑（`SOUL.md`/`MEMORY.md` + 双轨制模型 + 定时巡逻 + 零端口远程通道）**
+  - **持久身份与分层记忆**：在 `~/Library/Application Support/Keel/bot/` 自动维护人类可读可编辑的 `SOUL.md` 与 `MEMORY.md`，并在 SQLite 完整记录对话与双臂工具调用轨迹。
+  - **双轨制、完全模型中立（绝不绑定 OpenAI）**：既可免 Key 复用本机已装 CLI（`claude` / `gemini` / `codex`），也可按需接入 Anthropic Messages API、Google Gemini API、本地 Ollama 或自定义 HTTP 端点，仅保存环境变量名 `api_key_env`，绝不落盘明文密钥。
+  - **12 大双臂工具编排**：同一轮对话中自动协同 **Coding Workers**（建 Worktree、排队指令、发起赛马、冲突雷达、内存与费用报告、打快照、安全休眠、写记忆）与 **KeelDive 桌面臂**（观察屏幕与执行 GUI 动作）。
+  - **定时巡逻与零端口远程触达**：内置 `PatrolScheduler` 定时巡检；支持 **Telegram 出站长轮询**（严格 `allowed_chat_ids` 白名单，**0 监听端口**）、**飞书 HMAC-SHA256 签名 Webhook** 与 **通用 Webhook** 双向联动。
+- **全新去 OpenAI 依赖原生桌面执行臂（`KeelDive`）与全局语音浮动栏（`Option+Space`）**
+  - 独立 Swift 6 严格并发模块：结合有界 `AXUIElement` **Set-of-Mark（`#1, #2...`）语义编号 UI 树**与 `ScreenCaptureKit` 隐私剔除抓屏（自动屏蔽 1Password、钥匙串、Apple Passwords、Bitwarden）及 `FrameChangeGate` 静止帧去重，让 Claude / Gemini / 本地 Ollama 或本机 CLI 都能精准读屏与操作 macOS。
+  - **三重刹车护栏**：鼠标穿透透明全屏 `DiveOverlayWindow`（Dry-Run 预览目标脉冲圈）、`PhysicalTakeoverGuard`（按 `Esc` 或人工移动鼠标瞬间夺权急停）与 `DiveSafetyPolicy` 高危动作审批门禁 + SQLite 审计日志。
+  - 任意应用按 **`Option+Space`**（或 `⇧⌘L`）全局唤起毛玻璃浮动栏，内置 **Apple 原生 `SFSpeechRecognizer` 语音转文字**（零 Whisper / OpenAI 依赖）。
 - **远端 Linux 算力卸载**
   内置 `SshTunnelManager` 与原生远端主机配置弹窗，通过 `ssh -N -L <本地.sock>:<远端.sock>` 将重型多 Worktree 任务卸载到高配 Linux 开发机，本地 MacBook 保持冰凉安静。
 
@@ -250,6 +261,19 @@ pnpm dev
 ./target/release/keel design on
 ./target/release/keel design off
 
+# 与 Personal Bot 对话、编辑长期记忆、配置定时巡逻与零端口远程通道
+./target/release/keel bot chat "看下当前屏幕状态，并汇总冲突雷达、内存与费用账单"
+./target/release/keel bot soul
+./target/release/keel bot memory --append "偏好简洁的 Rust + Swift 极简架构与中文注释"
+./target/release/keel bot patrol create morning-audit --prompt "巡检跨分支冲突与重复 MCP 内存浪费" --interval 60 --notify
+./target/release/keel channel add my-tg --kind telegram --token-env KEEL_TG_TOKEN --chat-ids 123456789 --poll
+
+# 通过 KeelDive 观察与 Dry-Run 操控 macOS 桌面（复用 UDS，零新增端口）
+./target/release/keel dive status
+./target/release/keel dive observe --screenshot
+./target/release/keel dive run --kind focus_app --app Safari
+./target/release/keel dive abort
+
 # 查看全局真实进程树 RSS、重复 MCP 内存账单与 Token/USD 成本账单
 ./target/release/keel memory
 ./target/release/keel cost
@@ -293,7 +317,7 @@ pre_merge = ""
 ## 测试与验收
 
 ```bash
-# 一键运行全量测试（Rust 52 项 + Web 类型检查/构建 + Swift 26 项 + Chrome 扩展 4 项，共 82 项自动化测试）
+# 一键运行全量测试（Rust 79 项 + Web 类型检查/构建 + Swift 35 项 + Chrome 扩展 4 项，共 118 项自动化测试）
 make test
 
 # Rust 严格静态检查

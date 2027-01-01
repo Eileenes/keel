@@ -93,6 +93,12 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Keel 使用 macOS 原生语音识别将全局浮动栏中的语音指令本地转写为开发与桌面控制命令。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Keel 需要访问麦克风以支持全局浮动栏中的按住或切换语音输入功能。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Keel 需要使用 Apple Events 协同调度受信任的桌面应用与终端工作区（受 KeelDive 隐私黑名单与急停护栏保护）。</string>
 </dict>
 </plist>
 EOF

@@ -2,9 +2,9 @@
 
 # Keel
 
-**Lightweight, Zero-Port, Process-Tree-Aware Multi-Agent Coding Workbench**
+**Lightweight, Zero-Port, Process-Tree-Aware Personal Agent & Multi-Agent Coding Workbench**
 
-*Persistent Rust Control-Plane Daemon · Native Swift/AppKit + `libghostty` Streaming Shell · Verified Multi-Agent Race & Red-Pen Diff Review*
+*Persistent Rust Control-Plane Daemon · Native Swift/AppKit + `libghostty` Shell · Personal Bot (`SOUL.md`/`MEMORY.md`) · Vendor-Agnostic `KeelDive` Desktop Arm*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
@@ -48,6 +48,8 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
 | `Cmd+K` Palette + `Cmd+J` Needs-You Triage | Yes | Partial | No | **Yes (Native macOS panel + Dock badge)** |
 | Real Process-Tree RSS, MCP & Token/USD Ledger | No | No | No | **Yes (macOS `libproc` + streaming parser)** |
 | Zero-RAM Chrome Design Mode Companion | Embedded Chromium | Embedded WebView | No | **Yes (MV3 ext + opt-in 32B token gateway)** |
+| Personal Bot (`SOUL.md`/`MEMORY.md`) & Patrols | Partial (Orca Bot) | No | No | **Yes (Dual-track brain + zero-port Telegram/Feishu)** |
+| Vendor-Agnostic Desktop Computer-Use (`KeelDive`) | No (OpenAI Skydive is closed) | No | No | **Yes (Swift 6 AX Set-of-Mark + ScreenCaptureKit)** |
 | Automated Verification Gate in Multi-Agent Race | No | No | No | **Yes (`verify_cmd` + Cost/RSS Scorecard)** |
 | Zero listening TCP/UDP ports by default | No | Varies | Yes | **Yes (`0o600` AF_UNIX only)** |
 
@@ -94,6 +96,15 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
   - Strips ANSI escapes from PTY streams (plus Hook/ACP JSON) to extract real `input / output / cache` tokens and USD spend across Claude Code, Codex, Gemini CLI, and Aider, feeding directly into the **Memory × Cost Dual Ledger** and side-by-side Race Scorecard (`keel cost`).
 - **Zero-RAM Chrome Design Mode Companion Extension (`extensions/chrome-design-mode/`)**
   - Instead of bundling Chromium inside Electron, load the zero-dependency Manifest V3 Chrome extension into your regular Chrome, toggle Keel's opt-in gateway ON (`127.0.0.1:<port>` + 32-byte random pairing token), click any DOM element to beam its CSS selector, computed styles, sanitized HTML, and screenshot (saved to `/tmp/keel-design-*` with 0 git pollution) straight to your agent — then toggle OFF to return immediately to **0 listening ports**.
+- **Personal Bot Coordinator (`SOUL.md` / `MEMORY.md` + Dual-Track Brain + Patrols + Zero-Port Remote Channels)**
+  - **Durable Identity & Memory**: Human-editable `SOUL.md` and `MEMORY.md` in `~/Library/Application Support/Keel/bot/` (plus SQLite conversation & tool trace history).
+  - **Dual-Track, Zero-OpenAI-Lock-In Brain**: Run zero-key via locally installed CLIs (`claude`, `gemini`, `codex`) **or** connect Anthropic Messages API, Google Gemini API, local Ollama, OpenRouter/custom HTTP — storing only `api_key_env` variable names, never plaintext secrets.
+  - **12 Built-In Coordinator Tools**: Autonomously orchestrates both **Coding Workers** (`list_repos`, `create_worktree`, `queue_prompt`, `create_race`, `scan_conflicts`, `memory_and_cost_report`, `create_checkpoint`, `suspend_idle`, `save_memory`) and the **Desktop Arm** (`dive_observe`, `dive_action`).
+  - **Patrol Scheduler & Zero-Port Remote Channels**: Schedule automated patrols and interact from your phone via **Telegram Outbound Long-Polling** (strict `allowed_chat_ids` whitelist, **0 listening ports**), **Feishu/Lark HMAC-SHA256 Webhook**, or **Generic Signed Webhooks**.
+- **Vendor-Agnostic Native macOS Desktop Arm (`KeelDive`) & Global Voice Floating Bar (`Option+Space`)**
+  - Built from scratch in Swift 6 with **zero OpenAI dependency**: combines bounded `AXUIElement` **Set-of-Mark (`#1, #2...`)** semantic UI trees with `ScreenCaptureKit` privacy-filtered capture (automatically excluding 1Password, Keychain, Apple Passwords, Bitwarden) and `FrameChangeGate` MAD diffing so *any* model (Claude, Gemini, Ollama, or local CLI) can observe and act on macOS accurately.
+  - **Triple Safety Guardrails**: Dry-Run preview ring via click-through `DiveOverlayWindow`, `PhysicalTakeoverGuard` (`Esc` or physical mouse motion immediately aborts AI control), and `DiveSafetyPolicy` high-risk approval gating + SQLite `dive_audit_logs`.
+  - Press **`Option+Space`** (or `⇧⌘L`) from any app to summon the Spotlight-style floating bar with **Apple-native `SFSpeechRecognizer` voice input** (zero Whisper/OpenAI dependency).
 - **Remote Linux Offload via SSH UDS Tunnel**
   Run `keel-daemon` on a 64 GB Linux workstation and connect from your MacBook over `ssh -N -L <local.sock>:<remote.sock>` using the built-in `RemoteHostSheet`.
 
@@ -252,6 +263,19 @@ When opened outside `WKWebView`, the UI automatically enters an interactive demo
 ./target/release/keel design on
 ./target/release/keel design off
 
+# Chat with your Personal Bot, inspect memory, schedule patrols, and test remote channels
+./target/release/keel bot chat "Check screen state, conflicts, memory and cost summary"
+./target/release/keel bot soul
+./target/release/keel bot memory --append "Prefer concise Rust modules with Chinese comments"
+./target/release/keel bot patrol create morning-audit --prompt "Scan conflicts and duplicate MCP waste" --interval 60 --notify
+./target/release/keel channel add my-tg --kind telegram --token-env KEEL_TG_TOKEN --chat-ids 123456789 --poll
+
+# Inspect or Dry-Run macOS desktop automation via KeelDive (0 extra ports, rides on UDS)
+./target/release/keel dive status
+./target/release/keel dive observe --screenshot
+./target/release/keel dive run --kind focus_app --app Safari
+./target/release/keel dive abort
+
 # Inspect real process-tree RSS, duplicate MCP memory waste, and Token/USD costs
 ./target/release/keel memory
 ./target/release/keel cost
@@ -305,8 +329,8 @@ keel/
 │   ├── keel-daemon/           # Rust control plane (UDS, PTY, libproc, gix/APFS, tracker, SQLite, race)
 │   └── keel-cli/              # Companion CLI (`keel`) with raw TTY attach & security audit
 ├── apps/
-│   ├── macos/                 # Swift 6 / AppKit hybrid shell (`KeelCore` + `KeelApp` + `KeelAppTests`)
-│   └── web-ui/                # Lightweight React 19 + TS + Vite + Tailwind v4 offline UI
+│   ├── macos/                 # Swift 6 / AppKit shell (`KeelCore` + `KeelDive` + `KeelApp` + `KeelAppTests`)
+│   └── web-ui/                # Lightweight React 19 + TS + Vite + Tailwind v4 offline UI (Kanban · Diff · Race · Personal Agent)
 └── extensions/
     └── chrome-design-mode/    # Zero-dependency MV3 Chrome companion extension + node:test suite
 ```
@@ -316,7 +340,7 @@ keel/
 ## Testing & Verification
 
 ```bash
-# Run full test suite (Rust 52 tests + Web typecheck/build + Swift 26 tests + Chrome ext 4 tests = 82 automated tests)
+# Run full test suite (Rust 79 tests + Web typecheck/build + Swift 35 tests + Chrome ext 4 tests = 118 automated tests)
 make test
 
 # Strict Rust lint check

@@ -650,6 +650,7 @@ public final class SidebarViewController: NSViewController {
 
     private let addRepoButton = NSButton(title: "+ 仓库", target: nil, action: nil)
     private let remoteHostButton = NSButton(title: "远程主机", target: nil, action: nil)
+    private let agentConsoleButton = NSButton(title: "Agent", target: nil, action: nil)
     private let refreshButton = NSButton(title: "刷新", target: nil, action: nil)
 
     private let outlineView = NSOutlineView()
@@ -691,6 +692,7 @@ public final class SidebarViewController: NSViewController {
     public var onToggleExtensionGateway: (@MainActor (Bool) -> Void)?
     public var onRefreshRequested: (@MainActor () -> Void)?
     public var onJumpNextAttention: (@MainActor () -> Void)?
+    public var onOpenPersonalAgent: (@MainActor () -> Void)?
 
     public override func loadView() {
         let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 680))
@@ -787,6 +789,15 @@ public final class SidebarViewController: NSViewController {
         remoteHostButton.target = self
         remoteHostButton.action = #selector(handleRemoteHostClick)
 
+        agentConsoleButton.translatesAutoresizingMaskIntoConstraints = false
+        agentConsoleButton.bezelStyle = .rounded
+        agentConsoleButton.controlSize = .small
+        agentConsoleButton.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Personal Agent")
+        agentConsoleButton.imagePosition = .imageLeading
+        agentConsoleButton.toolTip = "打开 Personal Agent 控制台（记忆 / 巡逻 / 远程通道 / Dive）"
+        agentConsoleButton.target = self
+        agentConsoleButton.action = #selector(handleAgentConsoleClick)
+
         refreshButton.translatesAutoresizingMaskIntoConstraints = false
         refreshButton.bezelStyle = .rounded
         refreshButton.controlSize = .small
@@ -796,7 +807,7 @@ public final class SidebarViewController: NSViewController {
         refreshButton.target = self
         refreshButton.action = #selector(handleRefreshClick)
 
-        let actionRow = NSStackView(views: [addRepoButton, remoteHostButton, refreshButton])
+        let actionRow = NSStackView(views: [addRepoButton, remoteHostButton, agentConsoleButton, refreshButton])
         actionRow.translatesAutoresizingMaskIntoConstraints = false
         actionRow.orientation = .horizontal
         actionRow.spacing = 6
@@ -1324,6 +1335,10 @@ public final class SidebarViewController: NSViewController {
 
     @objc private func handleRemoteHostClick() {
         onOpenRemoteHostSheet?()
+    }
+
+    @objc private func handleAgentConsoleClick() {
+        onOpenPersonalAgent?()
     }
 
     @objc private func handleRefreshClick() {

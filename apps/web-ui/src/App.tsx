@@ -1,8 +1,9 @@
-// Keel Web UI 主应用容器：顶部导航栏、安全/内存实时徽章、全局事件订阅与三视图路由
+// Keel Web UI 主应用容器：顶部导航栏、安全/内存实时徽章、全局事件订阅与四视图路由
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BellRing,
+  Bot,
   Check,
   Chrome,
   Coins,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
+import { PersonalAgentView } from './features/personal-agent/PersonalAgentView';
 import { RaceCompareBoard } from './features/race-compare/RaceCompareBoard';
 import { keelBridge, type UiToastMessage } from './lib/bridge';
 import {
@@ -32,12 +34,16 @@ import {
 import type {
   AgentKind,
   AgentState,
+  BotMessage,
+  ChannelMessageEvent,
   ConflictRadarReport,
   CostSummary,
   DaemonInfo,
+  DiveExecutorStatus,
   ExtensionGatewayStatus,
   ExtensionGatewayToggleResult,
   GlobalMemorySummary,
+  PatrolRunResult,
   PermissionDecision,
   PermissionRequest,
   PickWinnerResponse,
@@ -70,6 +76,9 @@ export function App() {
   const [loadingRaces, setLoadingRaces] = useState(false);
   const [suspendingIdle, setSuspendingIdle] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
+  const [agentEventVersion, setAgentEventVersion] = useState(0);
+  const [latestDiveStatus, setLatestDiveStatus] =
+    useState<DiveExecutorStatus | null>(null);
   const [toasts, setToasts] = useState<UiToastMessage[]>([]);
 
   // Chrome Design Mode 按需网关状态与配对面板
@@ -302,6 +311,66 @@ export function App() {
             title: '已注入 Chrome Design Mode 页面上下文',
             detail: `${selector}${wtId ? ` → ${wtId}` : ''}`,
             tone: 'success',
+          });
+          break;
+        }
+        case 'event.bot_message': {
+          const botMsg = params as BotMessage;
+          setAgentEventVersion((v) => v + 1);
+          if (botMsg.role === 'assistant') {
+            const sourceLabel =
+              botMsg.source === 'floating_bar'
+                ? '浮动栏'
+                : botMsg.source === 'telegram'
+                  ? 'Telegram'
+                  : botMsg.source === 'feishu'
+                    ? '飞书'
+                    : botMsg.source === 'patrol'
+                      ? '定时巡逻'
+                      : botMsg.source === 'cli'
+                        ? 'CLI'
+                        : '应用';
+            const preview = botMsg.content.split('\n')[0]?.slice(0, 48) ?? '';
+            keelBridge.notifyToast({
+              title: `Personal Bot 新回复（${sourceLabel}）`,
+              detail: preview || undefined,
+              tone: 'info',
+            });
+          }
+          break;
+        }
+        case 'event.patrol_completed': {
+          const patrolRes = params as PatrolRunResult;
+          setAgentEventVersion((v) => v + 1);
+          keelBridge.notifyToast({
+            title: `定时巡逻完成：${patrolRes.patrol?.name ?? '巡检任务'}`,
+            detail: `调用 ${patrolRes.tool_calls_count ?? 0} 个工具 · 通知 ${patrolRes.notified_channels ?? 0} 个通道`,
+            tone: 'success',
+          });
+          break;
+        }
+        case 'event.channel_message': {
+          const chanEvent = params as ChannelMessageEvent;
+          setAgentEventVersion((v) => v + 1);
+          keelBridge.notifyToast({
+            title: `远程通道消息：${chanEvent.channel_name || chanEvent.kind}`,
+            detail: chanEvent.inbound_text?.slice(0, 48) || undefined,
+            tone: 'info',
+          });
+          break;
+        }
+        case 'event.dive_status_updated': {
+          const diveSt = params as DiveExecutorStatus;
+          setLatestDiveStatus(diveSt);
+          setAgentEventVersion((v) => v + 1);
+          keelBridge.notifyToast({
+            title: diveSt.is_aborted
+              ? '⛔ KeelDive 已进入急停锁定状态'
+              : diveSt.connected
+                ? 'KeelDive 桌面执行端状态已更新'
+                : 'KeelDive 桌面执行端已离线',
+            detail: `AX ${diveSt.accessibility_granted ? '已授权' : '未授权'} · 隐私黑名单 ${diveSt.privacy_blacklist_count} 项`,
+            tone: diveSt.is_aborted ? 'error' : diveSt.connected ? 'success' : 'warning',
           });
           break;
         }
@@ -652,7 +721,7 @@ export function App() {
             </div>
           </div>
 
-          {/* 三个核心视图 Tab */}
+          {/* 四个核心视图 Tab */}
           <nav className="flex items-center rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-0.5">
             <button
               type="button"
@@ -696,6 +765,19 @@ export function App() {
             >
               <Trophy className="h-3.5 w-3.5 text-amber-400" />
               多 Agent 赛马评审台
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('agent')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === 'agent'
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Bot className="h-3.5 w-3.5 text-sky-400" />
+              Personal Agent
             </button>
           </nav>
         </div>
@@ -862,6 +944,14 @@ export function App() {
             onPickWinner={handlePickWinner}
             onOpenDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}
+          />
+        )}
+
+        {activeTab === 'agent' && (
+          <PersonalAgentView
+            eventVersion={agentEventVersion}
+            latestDiveStatus={latestDiveStatus}
+            onWorkspaceMutated={() => void loadWorkspaceSnapshot()}
           />
         )}
       </main>

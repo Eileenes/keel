@@ -492,8 +492,204 @@ export interface DesignDispatchResult {
   prompt_sent: string;
 }
 
+/** Personal Bot 大脑推理提供方类型（双轨制、完全模型中立，绝不绑定 OpenAI） */
+export type BotBrainProviderKind =
+  | 'local_cli'
+  | 'anthropic'
+  | 'gemini'
+  | 'ollama'
+  | 'custom_http'
+  | 'deterministic';
+
+/** Personal Bot 大脑配置（仅保存 api_key_env 环境变量名，绝不落盘明文密钥） */
+export interface BotBrainConfig {
+  provider: BotBrainProviderKind;
+  cli_agent: AgentKind | null;
+  api_base_url: string | null;
+  api_key_env: string | null;
+  model: string | null;
+  max_tool_steps: number;
+}
+
+/** Personal Bot 持久身份与分层记忆文档（SOUL.md + MEMORY.md） */
+export interface BotMemoryDocs {
+  soul_md: string;
+  memory_md: string;
+  bot_dir: string;
+  updated_at: number;
+}
+
+/** Personal Bot 对话消息角色 */
+export type BotMessageRole = 'user' | 'assistant' | 'tool' | 'system';
+
+/** Personal Bot 单次工具调用执行明细记录 */
+export interface BotToolCallRecord {
+  id: string;
+  tool_name: string;
+  arguments_json: string;
+  output_summary: string;
+  success: boolean;
+  duration_ms: number;
+}
+
+/** Personal Bot 单条持久对话消息 */
+export interface BotMessage {
+  id: string;
+  role: BotMessageRole;
+  content: string;
+  source: string;
+  tool_calls: BotToolCallRecord[];
+  created_at: number;
+}
+
+/** bot.chat RPC 返回结果 */
+export interface BotChatResult {
+  user_message: BotMessage;
+  assistant_message: BotMessage;
+  tool_calls: BotToolCallRecord[];
+  provider_used: string;
+}
+
+/** Personal Bot 定时巡逻任务配置与最近一次执行状态 */
+export interface BotPatrolJob {
+  id: string;
+  name: string;
+  prompt: string;
+  interval_minutes: number;
+  enabled: boolean;
+  notify_channels: boolean;
+  last_run_at: number | null;
+  last_summary: string | null;
+  last_success: boolean | null;
+  created_at: number;
+}
+
+/** 单次巡逻任务执行结果（bot.patrol_run_now 与 event.patrol_completed 载荷） */
+export interface PatrolRunResult {
+  patrol: BotPatrolJob;
+  assistant_reply: string;
+  tool_calls_count: number;
+  notified_channels: number;
+  duration_ms: number;
+}
+
+/** 零端口远程消息通道类型 */
+export type ChannelKind = 'telegram' | 'feishu' | 'generic_webhook';
+
+/** 远程消息通道配置（严禁存放明文密钥，凭据仅保存环境变量名） */
+export interface RemoteChannelConfig {
+  id: string;
+  name: string;
+  kind: ChannelKind;
+  enabled: boolean;
+  api_base_url: string | null;
+  token_env: string | null;
+  webhook_url_env: string | null;
+  signing_secret_env: string | null;
+  allowed_chat_ids: string[];
+  poll_inbound: boolean;
+  created_at: number;
+}
+
+/** 远程通道连通性测试结果（channel.test） */
+export interface ChannelTestResult {
+  channel_id: string;
+  kind: ChannelKind;
+  ok: boolean;
+  status_code: number | null;
+  message: string;
+}
+
+/** 远程通道入站与回复推送事件载荷（event.channel_message） */
+export interface ChannelMessageEvent {
+  channel_id: string;
+  channel_name: string;
+  kind: ChannelKind;
+  chat_id?: string;
+  inbound_text: string;
+  reply_text: string;
+  tool_calls_count: number;
+  timestamp_ms: number;
+}
+
+/** macOS KeelDive 执行端连接与权限状态（dive.status） */
+export interface DiveExecutorStatus {
+  connected: boolean;
+  client_id: number | null;
+  accessibility_granted: boolean;
+  screen_recording_granted: boolean;
+  dry_run_default: boolean;
+  is_aborted: boolean;
+  privacy_blacklist_count: number;
+  recent_actions_count: number;
+  updated_at: number;
+}
+
+/** 通过 UDS 下发给 macOS KeelDive 执行端的指令类型 */
+export type DiveCommandKind = 'observe' | 'execute' | 'abort';
+
+/** 持久化落库至 SQLite dive_audit_logs 的桌面动作审计记录 */
+export interface DiveAuditRecord {
+  id: string;
+  request_id: string;
+  command: DiveCommandKind;
+  summary: string;
+  dry_run: boolean;
+  executed: boolean;
+  aborted: boolean;
+  risk_level: string;
+  created_at: number;
+}
+
+/** KeelDive Set-of-Mark UI 树元素条目 */
+export interface DiveMarkElement {
+  mark_id: number;
+  role: string;
+  title: string;
+  frame: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+  enabled: boolean;
+  actionable: boolean;
+  bundle_id: string;
+  value_preview?: string;
+}
+
+/** dive.observe 返回结果 */
+export interface DiveObserveResult {
+  observation_id: string;
+  captured_at_ms: number;
+  active_app_name: string;
+  active_bundle_id: string;
+  window_title: string;
+  screen_width: number;
+  screen_height: number;
+  elements_count: number;
+  elements: DiveMarkElement[];
+  frame_changed: boolean;
+  privacy_redacted: boolean;
+  summary: string;
+  screenshot_path?: string;
+}
+
+/** dive.execute 返回结果 */
+export interface DiveExecuteResult {
+  dry_run: boolean;
+  executed: boolean;
+  aborted: boolean;
+  risk_level: string;
+  requires_approval: boolean;
+  risk_reasons: string[];
+  message: string;
+  summary: string;
+  elapsed_ms: number;
+}
+
 /** 前端主导航视图标识 */
-export type ViewTab = 'kanban' | 'diff' | 'race';
+export type ViewTab = 'kanban' | 'diff' | 'race' | 'agent';
 
 /** 原生 Swift 壳下发的页面导航消息 */
 export interface NativeNavigateMessage {
@@ -515,7 +711,11 @@ export type KeelEventMethod =
   | 'event.queue_updated'
   | 'event.checkpoint_created'
   | 'event.cost_updated'
-  | 'event.design_context_received';
+  | 'event.design_context_received'
+  | 'event.bot_message'
+  | 'event.patrol_completed'
+  | 'event.channel_message'
+  | 'event.dive_status_updated';
 
 /** JSON-RPC 2.0 错误对象 */
 export interface RpcErrorPayload {

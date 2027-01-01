@@ -454,6 +454,10 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarVC.onJumpNextAttention = { [weak self] in
             self?.jumpToNextAttention()
         }
+        sidebarVC.onOpenPersonalAgent = { [weak self] in
+            self?.workspaceVC.setDisplayMode(.web)
+            self?.webBridgeController.navigateTo(view: "agent", worktreeId: nil)
+        }
 
         // WebBridge 请求聚焦某个原生终端
         webBridgeController.onFocusTerminalRequest = { [weak self] worktreeId, sessionId, streamId in
@@ -1632,6 +1636,13 @@ public final class MainSplitViewController: NSSplitViewController {
                 keywords: ["race", "compare", "赛马", "对比"]
             ),
             CommandPaletteEntry(
+                id: "web:agent",
+                title: "打开 Personal Agent 控制台（记忆 / 巡逻 / 远程通道 / Dive）",
+                subtitle: "查看总控对话流、SOUL/MEMORY 记忆编辑、双轨大脑、定时巡逻与 KeelDive 审计",
+                category: "Personal Bot",
+                keywords: ["agent", "bot", "personal", "soul", "memory", "patrol", "channel", "telegram", "feishu", "dive", "控制台", "记忆", "巡逻", "通道"]
+            ),
+            CommandPaletteEntry(
                 id: "action:create-worktree",
                 title: "新建隔离 Worktree...",
                 subtitle: "创建 Git 分支、分配独立 WORKTREE_PORT 并克隆依赖",
@@ -1674,11 +1685,11 @@ public final class MainSplitViewController: NSSplitViewController {
             ),
             CommandPaletteEntry(
                 id: "action:toggle-floating-bar",
-                title: "唤起 Personal Agent 浮动栏",
-                subtitle: "打开居中毛玻璃 Spotlight 控制面板，联动 Coding Workers 与 KeelDive",
+                title: "唤起全局语音浮动栏（Option+Space）",
+                subtitle: "打开居中毛玻璃 Spotlight 控制面板，支持语音输入并联动 Coding Workers 与 KeelDive",
                 category: "Personal Bot",
-                shortcutHint: "⇧⌘L",
-                keywords: ["bot", "personal", "agent", "floating", "dive", "voice", "浮动栏", "语音"]
+                shortcutHint: "⌥Space",
+                keywords: ["bot", "personal", "agent", "floating", "dive", "voice", "option", "space", "浮动栏", "语音"]
             ),
             CommandPaletteEntry(
                 id: "action:abort-dive",
@@ -1783,6 +1794,11 @@ public final class MainSplitViewController: NSSplitViewController {
         if id == "web:race" {
             switchDisplayMode(.web)
             webBridgeController.navigateTo(view: "race", worktreeId: nil)
+            return
+        }
+        if id == "web:agent" {
+            switchDisplayMode(.web)
+            webBridgeController.navigateTo(view: "agent", worktreeId: nil)
             return
         }
         if id == "action:create-worktree" {
