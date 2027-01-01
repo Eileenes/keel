@@ -43,9 +43,12 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
 | Window-close agent persistence | Partial | Usually local-bound | Yes | **Yes (Rust Daemon + 2 MiB ring replay)** |
 | Graphical Red-Pen Diff, PR & CI-Fix Loop | Yes | Partial | No | **Yes (single `WKWebView`, `keel-ui://`)** |
 | Cross-Worktree Conflict Radar & Safe Sync | Partial (Mira) | No | No | **Yes (Pre-merge radar + auto-`--abort`)** |
+| Steering Queue & Multi-CLI Discovery | Partial (Mira) | No | No | **Yes (Auto-dispatch on Idle/Done + 7 CLIs)** |
+| Zero-Pollution Round Checkpoints / Time-Travel | No | No | No | **Yes (Hidden Git refs + auto backup)** |
 | `Cmd+K` Palette + `Cmd+J` Needs-You Triage | Yes | Partial | No | **Yes (Native macOS panel + Dock badge)** |
-| Real Process-Tree RSS & Duplicate MCP Ledger | No | No | No | **Yes (macOS `libproc` / Linux `/proc`)** |
-| Automated Verification Gate in Multi-Agent Race | No | No | No | **Yes (`verify_cmd` + Scorecard)** |
+| Real Process-Tree RSS, MCP & Token/USD Ledger | No | No | No | **Yes (macOS `libproc` + streaming parser)** |
+| Zero-RAM Chrome Design Mode Companion | Embedded Chromium | Embedded WebView | No | **Yes (MV3 ext + opt-in 32B token gateway)** |
+| Automated Verification Gate in Multi-Agent Race | No | No | No | **Yes (`verify_cmd` + Cost/RSS Scorecard)** |
 | Zero listening TCP/UDP ports by default | No | Varies | Yes | **Yes (`0o600` AF_UNIX only)** |
 
 ---
@@ -81,6 +84,16 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
 - **End-to-End Commit, PR & CI-Failure-to-Agent Loop**
   - Commit, safe `--force-with-lease` push, and create GitHub Draft/Ready PRs directly from the Diff view, `Cmd+K` palette, or `keel pr create`.
   - Inspect GitHub PR checks (`keel pr checks`) and pipe failed CI check logs straight back into the branch's active agent session (`keel pr fix-ci`) for autonomous fixing.
+- **Steering Queue & Multi-CLI Agent Aggregation**
+  - **Steering Queue (`session.queue_prompt`)**: Queue follow-up instructions while an agent is `Working` without interrupting its stream; as soon as the 3-layer tracker detects `Idle` or `Done`, the daemon pops and injects the next prompt automatically (with promote/remove/clear controls in the macOS terminal bar, Web Kanban drawer, and `keel queue`).
+  - **Multi-CLI Auto-Discovery (`daemon.available_agents`)**: Supports `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Aider`, `ACP`, `Shell`, plus custom `.keel.toml` `[[agents.presets]]`.
+- **Zero-Pollution Agent Round Checkpoints & Time-Travel**
+  - Uses an isolated temp `GIT_INDEX_FILE` to snapshot tracked + untracked changes into hidden `refs/keel/checkpoints/<wt_id>/<seq>` refs — **never polluting `git log`, `git stash list`, or your real index**.
+  - Automatically snapshots before red-pen dispatches, Steering Queue auto-dispatches, base syncs, and Design Mode edits; one-click **Time-Travel Restore** takes an automatic `BeforeRestore` backup first so rollbacks are always reversible.
+- **Streaming Token / USD Cost Parser & Dual Ledger**
+  - Strips ANSI escapes from PTY streams (plus Hook/ACP JSON) to extract real `input / output / cache` tokens and USD spend across Claude Code, Codex, Gemini CLI, and Aider, feeding directly into the **Memory × Cost Dual Ledger** and side-by-side Race Scorecard (`keel cost`).
+- **Zero-RAM Chrome Design Mode Companion Extension (`extensions/chrome-design-mode/`)**
+  - Instead of bundling Chromium inside Electron, load the zero-dependency Manifest V3 Chrome extension into your regular Chrome, toggle Keel's opt-in gateway ON (`127.0.0.1:<port>` + 32-byte random pairing token), click any DOM element to beam its CSS selector, computed styles, sanitized HTML, and screenshot (saved to `/tmp/keel-design-*` with 0 git pollution) straight to your agent — then toggle OFF to return immediately to **0 listening ports**.
 - **Remote Linux Offload via SSH UDS Tunnel**
   Run `keel-daemon` on a 64 GB Linux workstation and connect from your MacBook over `ssh -N -L <local.sock>:<remote.sock>` using the built-in `RemoteHostSheet`.
 
@@ -225,8 +238,23 @@ When opened outside `WKWebView`, the UI automatically enters an interactive demo
 ./target/release/keel pr checks <wt_id>
 ./target/release/keel pr fix-ci <wt_id>
 
-# Inspect real process-tree RSS and duplicate MCP memory waste
+# Discover installed CLI agents and queue follow-up steering prompts
+./target/release/keel agents
+./target/release/keel queue add <session_id> "Add edge-case unit tests and run clippy"
+./target/release/keel queue ls <session_id>
+
+# Zero-pollution round checkpoints & time-travel restore
+./target/release/keel checkpoint create <wt_id> --label "before refactor"
+./target/release/keel checkpoint ls <wt_id>
+./target/release/keel checkpoint restore <checkpoint_id>
+
+# Toggle opt-in Chrome Design Mode gateway (0 ports when off)
+./target/release/keel design on
+./target/release/keel design off
+
+# Inspect real process-tree RSS, duplicate MCP memory waste, and Token/USD costs
 ./target/release/keel memory
+./target/release/keel cost
 
 # Cleanly archive a worktree and kill its entire PGID process tree
 ./target/release/keel wt archive <wt_id>
@@ -276,9 +304,11 @@ keel/
 │   ├── keel-protocol/         # Shared 9B binary frame codec, JSON-RPC 2.0, ACP, domain models
 │   ├── keel-daemon/           # Rust control plane (UDS, PTY, libproc, gix/APFS, tracker, SQLite, race)
 │   └── keel-cli/              # Companion CLI (`keel`) with raw TTY attach & security audit
-└── apps/
-    ├── macos/                 # Swift 6 / AppKit hybrid shell (`KeelCore` + `KeelApp` + `KeelAppTests`)
-    └── web-ui/                # Lightweight React 19 + TS + Vite + Tailwind v4 offline UI
+├── apps/
+│   ├── macos/                 # Swift 6 / AppKit hybrid shell (`KeelCore` + `KeelApp` + `KeelAppTests`)
+│   └── web-ui/                # Lightweight React 19 + TS + Vite + Tailwind v4 offline UI
+└── extensions/
+    └── chrome-design-mode/    # Zero-dependency MV3 Chrome companion extension + node:test suite
 ```
 
 ---
@@ -286,7 +316,7 @@ keel/
 ## Testing & Verification
 
 ```bash
-# Run full test suite (Rust 30 tests + Web typecheck/build + Swift 22 tests = 52 automated tests)
+# Run full test suite (Rust 52 tests + Web typecheck/build + Swift 26 tests + Chrome ext 4 tests = 82 automated tests)
 make test
 
 # Strict Rust lint check

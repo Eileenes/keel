@@ -43,9 +43,12 @@
 | 关窗后台保活与断线秒恢复 | 部分 | 通常绑定本机窗口 | 是 | **是（Rust Daemon + 2 MiB 回放）** |
 | 图形化红笔 Diff、一键 PR 与 CI 回灌 | 是 | 部分 | 否 | **是（单实例 `WKWebView` / `keel-ui://`）** |
 | 跨 Worktree 冲突雷达 & 主分支安全同步 | 部分（Mira） | 否 | 否 | **是（合并前撞车预警 + 自动 `--abort`）** |
+| 运行中指令排队（Steering Queue）与多 CLI 聚合 | 部分（Mira） | 否 | 否 | **是（Idle/Done 自动派发 + 7 类 CLI）** |
+| 零污染 Agent 轮次快照（Checkpoint / 时光回滚） | 否 | 否 | 否 | **是（隐藏 Git ref + 回滚前自动备份）** |
 | `Cmd+K` 命令面板 + `Cmd+J` 待处理跳转 | 是 | 部分 | 否 | **是（原生浮动面板 + Dock 角标通知）** |
-| 进程树真实 RSS & 重复 MCP 内存账单 | 否 | 否 | 否 | **是（macOS `libproc` / Linux `/proc`）** |
-| 赛马自动验收门禁（`verify_cmd` 成绩单） | 否 | 否 | 否 | **是（自动跑测 + 耗时/内存对比）** |
+| 进程树真实 RSS、重复 MCP & Token/USD 成本账单 | 否 | 否 | 否 | **是（macOS `libproc` + 流式成本解析）** |
+| 零常驻内存 Chrome Design Mode 伴侣扩展 | 内嵌 Chromium | 内嵌 WebView | 否 | **是（MV3 扩展 + 按需 32B Token 网关）** |
+| 赛马自动验收门禁（`verify_cmd` 成绩单） | 否 | 否 | 否 | **是（自动跑测 + 成本/内存对比）** |
 | 默认零监听 TCP/UDP 端口 | 否 | 不一 | 是 | **是（严格 `0o600` AF_UNIX）** |
 
 ---
@@ -81,6 +84,16 @@
 - **一键 Commit / GitHub PR 与 CI 失败回灌闭环**
   - 在 Diff 视图、`Cmd+K` 面板或 `keel pr create` 直接提交、安全 `--force-with-lease` 推送并创建 Draft/正式 PR。
   - 拉取 PR 的 GitHub Actions 检查状态（`keel pr checks`），一键把失败 CI 日志结构化回灌给对应分支的活跃 Agent 自动修复（`keel pr fix-ci`）。
+- **运行中指令排队队列（Steering Queue）与全生态 CLI 聚合**
+  - **Steering Queue（`session.queue_prompt`）**：Agent 正在推理（`Working`）时可直接向队列追加后续指令而不打断现场；状态机检测到进入 `Idle` 或 `Done` 后自动按序弹出并注入，支持在 macOS 终端底部条、Web 看板卡片与 `keel queue` 中置顶、删除与清空。
+  - **全生态 CLI 自动探测（`daemon.available_agents`）**：原生聚合 `Claude Code`、`Codex`、`Gemini CLI`、`OpenCode`、`Aider`、`ACP`、`Shell` 以及 `.keel.toml` 自定义 `[[agents.presets]]`。
+- **零污染 Agent 轮次快照（Checkpoint / 时光倒流回滚）**
+  - 使用独立临时 `GIT_INDEX_FILE` 将已跟踪与未跟踪改动写入隐藏引用 `refs/keel/checkpoints/<wt_id>/<seq>`——**绝不污染 `git log`、`git stash list` 或真实暂存区**。
+  - 在红笔批注派发、Steering Queue 自动派发、基准同步与 Design Mode 修改前自动打快照；一键时光倒流回滚前会自动生成 `BeforeRestore` 备份快照，支持双向可逆回退。
+- **真实 Token / USD 成本流式解析与双维度账单**
+  - 零正则开销剥离 PTY 输出中的 ANSI 颜色转义（并兼容 Hook/ACP JSON），实时提取 Claude Code / Codex / Gemini / Aider 的 `Input / Output / Cache` Token 与 USD 花费，直通「真实内存 × Token 成本」双维度账单与赛马成绩单（`keel cost`）。
+- **零常驻浏览器内存 Chrome Design Mode 伴侣扩展（`extensions/chrome-design-mode/`）**
+  - 不在桌面壳里塞 Chromium：在日常 Chrome 加载零依赖 Manifest V3 伴侣扩展，仅在需要可视化调 UI 时按需开启扩展网关（`127.0.0.1:<port>` + 32 字节随机配对 Token），点击任意页面元素即可把 CSS 选择器、计算样式、脱敏 HTML 与视口截图（落盘 `/tmp/keel-design-*` 零仓库污染）喂给对应 Agent；用完一键关闭立即回归 **0 监听端口**。
 - **远端 Linux 算力卸载**
   内置 `SshTunnelManager` 与原生远端主机配置弹窗，通过 `ssh -N -L <本地.sock>:<远端.sock>` 将重型多 Worktree 任务卸载到高配 Linux 开发机，本地 MacBook 保持冰凉安静。
 
@@ -223,8 +236,23 @@ pnpm dev
 ./target/release/keel pr checks <wt_id>
 ./target/release/keel pr fix-ci <wt_id>
 
-# 查看全局真实进程树 RSS 与重复 MCP 浪费内存账单
+# 探测本机已装 CLI Agent & 向运行中的会话排队追加指令
+./target/release/keel agents
+./target/release/keel queue add <session_id> "补齐边界单元测试并运行 clippy"
+./target/release/keel queue ls <session_id>
+
+# 零污染 Agent 轮次快照与一键时光倒流回滚
+./target/release/keel checkpoint create <wt_id> --label "重构前快照"
+./target/release/keel checkpoint ls <wt_id>
+./target/release/keel checkpoint restore <checkpoint_id>
+
+# 按需启停 Chrome Design Mode 配对网关（关闭立即归零端口）
+./target/release/keel design on
+./target/release/keel design off
+
+# 查看全局真实进程树 RSS、重复 MCP 内存账单与 Token/USD 成本账单
 ./target/release/keel memory
+./target/release/keel cost
 
 # 归档 Worktree 并按 PGID 彻底清理整棵进程树
 ./target/release/keel wt archive <wt_id>
@@ -265,7 +293,7 @@ pre_merge = ""
 ## 测试与验收
 
 ```bash
-# 一键运行全量测试（Rust 30 个单元/集成测试 + Web 类型检查/构建 + Swift 22 个测试，共 52 项自动化测试）
+# 一键运行全量测试（Rust 52 项 + Web 类型检查/构建 + Swift 26 项 + Chrome 扩展 4 项，共 82 项自动化测试）
 make test
 
 # Rust 严格静态检查

@@ -31,3 +31,10 @@ timeout_sec = 120
 post_create = ""
 pre_archive = ""
 pre_merge = ""
+
+# 可选：自定义 CLI Agent 预设（通过 daemon.available_agents 与 keel agents 自动展示）
+# [[agents.presets]]
+# id = "my-custom-agent"
+# display_name = "My Custom Agent"
+# command = ["my-agent-cli", "--interactive"]
+# resume_arg = "--resume"

@@ -32,6 +32,10 @@ test:
 		echo "==> 运行 macOS Swift 测试"; \
 		cd apps/macos && swift test; \
 	fi
+	@if [ -f "extensions/chrome-design-mode/test/inspector.test.mjs" ]; then \
+		echo "==> 运行 Chrome Design Mode 扩展单元测试"; \
+		node --test extensions/chrome-design-mode/test/inspector.test.mjs; \
+	fi
 
 ## 安全基线检查：确认运行中的 keel 进程监听端口数为 0，且 UDS socket 文件权限严格为 600
 check-security:
