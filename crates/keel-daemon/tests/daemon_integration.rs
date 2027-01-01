@@ -1,4 +1,4 @@
-//! Keel Daemon 核心能力全栈自动化集成测试（覆盖全部 10 项必跑验收场景）
+//! Keel Daemon 核心能力全栈自动化集成测试（覆盖全部 12 项必跑验收场景）
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,8 +22,8 @@ use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, ConflictRadarReport, DiffSide, RaceStatus,
-    SyncStrategy, VerifyStatus, WorktreeSyncResult,
+    AgentKind, AgentState, AnnotationStatus, ConflictRadarReport, DiffSide, FeedCiResult,
+    RaceStatus, SyncStrategy, VerifyStatus, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -1712,6 +1712,148 @@ async fn test_11_conflict_radar_and_safe_sync_base() {
         )
         .await;
     }
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 12：一键 Commit / 创建 PR 安全护栏与 CI 失败日志回灌 Agent 集成测试
+// =========================================================================
+#[tokio::test]
+async fn test_12_commit_pr_guardrails_and_feed_ci_to_agent() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("pr-ci.sock");
+    let db_path = dir.path().join("pr-ci.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 启动 Shell 会话模拟 Agent 接收标准输入，并将写入 PTY 的指令落盘以便精确断言
+    let captured_path = dir.path().join("captured_ci_prompt.txt");
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-pr-ci",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", format!("cat >> {}; sleep 1", captured_path.to_string_lossy())],
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_id = wt_res["session"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(wt_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    // 1) 在 Worktree 修改文件并调用 git.commit 成功生成提交
+    fs::write(wt_path.join("ci_fix.rs"), "pub fn broken() -> i32 { 42 }\n").unwrap();
+    let commit_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_COMMIT,
+        Some(json!({
+            "worktree_id": wt_id,
+            "message": "feat: add ci_fix module",
+            "stage_all": true,
+        })),
+    )
+    .await;
+    let commit_hash = commit_res["commit_hash"].as_str().unwrap_or("");
+    assert!(!commit_hash.is_empty(), "git.commit 应当返回有效的 commit_hash");
+
+    let status_after_commit = rpc_call_once(
+        &sock_path,
+        methods::GIT_STATUS,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert_eq!(
+        status_after_commit["files"].as_array().unwrap().len(),
+        0,
+        "提交后工作区应当保持干净"
+    );
+
+    // 2) 调用 git.feed_ci_to_agent（带模拟失败日志与失败 check 名称）
+    let sim_log = "error[E0308]: mismatched types\n  --> src/lib.rs:18:5\n中文CI失败日志定位测试";
+    let feed_val = rpc_call_once(
+        &sock_path,
+        methods::GIT_FEED_CI_TO_AGENT,
+        Some(json!({
+            "worktree_id": wt_id,
+            "custom_failure_log": sim_log,
+            "failed_check_names": ["cargo-test", "clippy-lint"],
+        })),
+    )
+    .await;
+    let feed_res: FeedCiResult =
+        serde_json::from_value(feed_val).expect("反序列化 FeedCiResult 失败");
+    assert_eq!(feed_res.worktree_id, wt_id);
+    assert_eq!(feed_res.session_id, sess_id);
+    assert_eq!(
+        feed_res.failed_checks,
+        vec!["cargo-test".to_string(), "clippy-lint".to_string()]
+    );
+    assert!(feed_res.prompt_sent.contains("cargo-test"));
+    assert!(feed_res.prompt_sent.contains("clippy-lint"));
+    assert!(feed_res.prompt_sent.contains("error[E0308]"));
+    assert!(feed_res.prompt_sent.contains("中文CI失败日志定位测试"));
+
+    // 验证模拟 Agent 的 PTY stdin 真实收到了该注入指令
+    let mut received_in_pty = String::new();
+    for _ in 0..30 {
+        if let Ok(content) = fs::read_to_string(&captured_path) {
+            if content.contains("中文CI失败日志定位测试") {
+                received_in_pty = content;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        received_in_pty.contains("cargo-test")
+            && received_in_pty.contains("error[E0308]")
+            && received_in_pty.contains("中文CI失败日志定位测试"),
+        "Agent 会话 PTY stdin 必须真实收到 CI 修复指令，实际内容: {received_in_pty}"
+    );
+
+    // 3) 在无远端仓库上调用 git.create_pr（push_first: true）断言返回清晰可读错误而非 panic
+    let pr_err = rpc_call_expect_err(
+        &sock_path,
+        methods::GIT_CREATE_PR,
+        Some(json!({
+            "worktree_id": wt_id,
+            "title": "feat: test pr without remote",
+            "draft": true,
+            "push_first": true,
+        })),
+    )
+    .await;
+    assert!(
+        !pr_err.message.trim().is_empty()
+            && (pr_err.message.contains("推送") || pr_err.message.contains("失败")),
+        "无远端调用 git.create_pr 应返回清晰中文报错，实际: {}",
+        pr_err.message
+    );
+
+    // 确认错误路径未影响 Daemon 稳定性
+    let ping = rpc_call_once(&sock_path, methods::DAEMON_PING, None).await;
+    assert_eq!(ping["pong"], json!(true));
+
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
     inst.shutdown().await;
 }
 

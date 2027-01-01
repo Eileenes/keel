@@ -1166,6 +1166,36 @@ public final class MainSplitViewController: NSSplitViewController {
                 keywords: ["sync", "rebase", "base", "同步", "基准", "主分支"]
             )
         )
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:create-draft-pr",
+                title: "创建当前分支 GitHub PR（Draft）",
+                subtitle: selectedBundle.map { "安全推送 \($0.worktree.branch) 并创建指向 \($0.worktree.baseRef) 的草稿 PR" }
+                    ?? "请先选择需要创建 PR 的活跃 Worktree",
+                category: "交付",
+                keywords: ["pr", "pull request", "draft", "github", "创建", "草稿"]
+            )
+        )
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:check-pr-ci",
+                title: "查询当前分支 CI 检查状态",
+                subtitle: selectedBundle.map { "检查 \($0.worktree.branch) 关联 PR 的 GitHub Actions 检查状态" }
+                    ?? "请先选择一个活跃 Worktree",
+                category: "CI",
+                keywords: ["ci", "checks", "gh", "actions", "检查", "状态"]
+            )
+        )
+        entries.append(
+            CommandPaletteEntry(
+                id: "action:feed-ci-to-agent",
+                title: "拉取 CI 失败并回灌给当前 Agent 修复",
+                subtitle: selectedBundle.map { "提取 \($0.worktree.branch) 失败日志并自动注入当前会话终端" }
+                    ?? "请先选择一个活跃 Worktree",
+                category: "CI",
+                keywords: ["ci", "fix", "feed", "agent", "失败", "回灌", "修复"]
+            )
+        )
 
         entries.append(contentsOf: [
             CommandPaletteEntry(
@@ -1285,20 +1315,26 @@ public final class MainSplitViewController: NSSplitViewController {
             return
         }
         if id == "action:sync-current-base" {
-            if let wtId = selectedWorktreeId,
-               let bundle = bundles.first(where: { $0.worktree.id == wtId && $0.worktree.status == .active })
-            {
+            if let bundle = requireSelectedActiveBundle(actionName: "同步基准分支") {
                 syncWorktreeBase(bundle, strategy: .rebase)
-            } else {
-                let alert = NSAlert()
-                alert.alertStyle = .informational
-                alert.messageText = "请先选择一个活跃 Worktree"
-                alert.informativeText = "在左侧边栏选中要同步基准分支的 Worktree 后再执行同步。"
-                if let window = view.window {
-                    alert.beginSheetModal(for: window, completionHandler: nil)
-                } else {
-                    alert.runModal()
-                }
+            }
+            return
+        }
+        if id == "action:create-draft-pr" {
+            if let bundle = requireSelectedActiveBundle(actionName: "创建 GitHub PR（Draft）") {
+                createDraftPullRequest(for: bundle)
+            }
+            return
+        }
+        if id == "action:check-pr-ci" {
+            if let bundle = requireSelectedActiveBundle(actionName: "查询 CI 检查状态") {
+                inspectPrChecks(for: bundle)
+            }
+            return
+        }
+        if id == "action:feed-ci-to-agent" {
+            if let bundle = requireSelectedActiveBundle(actionName: "回灌 CI 失败给 Agent 修复") {
+                feedCiFailureToAgent(for: bundle)
             }
             return
         }
@@ -1366,6 +1402,135 @@ public final class MainSplitViewController: NSSplitViewController {
             if let bundle = bundles.first(where: { $0.worktree.id == wtId }) {
                 sidebarVC.selectWorktree(id: wtId)
                 selectAndAttachWorktree(bundle)
+            }
+        }
+    }
+
+    private func requireSelectedActiveBundle(actionName: String) -> WorktreeBundle? {
+        if let wtId = selectedWorktreeId,
+           let bundle = bundles.first(where: { $0.worktree.id == wtId && $0.worktree.status == .active })
+        {
+            return bundle
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "请先选择一个活跃 Worktree"
+        alert.informativeText = "在左侧边栏选中目标 Worktree 后再执行「\(actionName)」。"
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+        return nil
+    }
+
+    private func createDraftPullRequest(for bundle: WorktreeBundle) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.udsClient.createPullRequest(
+                    worktreeId: bundle.worktree.id,
+                    draft: true,
+                    pushFirst: true
+                )
+                await self.refreshAllFromDaemon()
+
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = result.draft ? "已创建 GitHub Draft PR" : "已创建 GitHub PR"
+                alert.informativeText = "标题：\(result.title)\n分支：\(result.branch) → \(result.baseRef)\n链接：\(result.prUrl)"
+                alert.addButton(withTitle: "在浏览器打开 PR")
+                alert.addButton(withTitle: "关闭")
+
+                let handleResp: (NSApplication.ModalResponse) -> Void = { resp in
+                    guard resp == .alertFirstButtonReturn, let url = URL(string: result.prUrl) else { return }
+                    NSWorkspace.shared.open(url)
+                }
+                if let window = self.view.window {
+                    alert.beginSheetModal(for: window, completionHandler: handleResp)
+                } else {
+                    handleResp(alert.runModal())
+                }
+            } catch {
+                self.presentErrorAlert(title: "创建 GitHub PR 失败", error: error)
+            }
+        }
+    }
+
+    private func inspectPrChecks(for bundle: WorktreeBundle) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.udsClient.prChecks(worktreeId: bundle.worktree.id)
+                let alert = NSAlert()
+                alert.alertStyle = result.failedCount > 0 ? .warning : .informational
+                alert.messageText = "CI 检查状态（\(bundle.worktree.branch)）"
+
+                var lines: [String] = [result.summary]
+                if let prUrl = result.prUrl {
+                    lines.append("PR：\(prUrl)")
+                }
+                if !result.checks.isEmpty {
+                    lines.append("")
+                    for item in result.checks.prefix(10) {
+                        let bucketLower = item.bucket.lowercased()
+                        let icon = bucketLower == "fail" ? "✗" : (bucketLower == "pass" ? "✓" : "⋯")
+                        lines.append("\(icon) \(item.name) [\(item.state)]")
+                    }
+                }
+                alert.informativeText = lines.joined(separator: "\n")
+
+                if result.failedCount > 0 {
+                    alert.addButton(withTitle: "回灌 CI 失败给 Agent")
+                    alert.addButton(withTitle: "关闭")
+                    let handleResp: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                        guard resp == .alertFirstButtonReturn else { return }
+                        self?.feedCiFailureToAgent(for: bundle)
+                    }
+                    if let window = self.view.window {
+                        alert.beginSheetModal(for: window, completionHandler: handleResp)
+                    } else {
+                        handleResp(alert.runModal())
+                    }
+                } else {
+                    alert.addButton(withTitle: "好的")
+                    if let window = self.view.window {
+                        alert.beginSheetModal(for: window, completionHandler: nil)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            } catch {
+                self.presentErrorAlert(title: "查询 CI 检查状态失败", error: error)
+            }
+        }
+    }
+
+    private func feedCiFailureToAgent(for bundle: WorktreeBundle) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.udsClient.feedCiToAgent(worktreeId: bundle.worktree.id)
+                if self.workspaceVC.currentMode == .web {
+                    self.workspaceVC.setDisplayMode(.split)
+                }
+                self.workspaceVC.focusTerminal()
+                await self.refreshAllFromDaemon()
+
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "已将 CI 失败日志回灌给 Agent"
+                let checksDesc = result.failedChecks.isEmpty
+                    ? "已注入结构化 CI 修复指令"
+                    : "失败检查项：\(result.failedChecks.joined(separator: ", "))"
+                alert.informativeText = "\(checksDesc)\n目标会话：\(result.sessionId)\n指令已写入终端输入，Agent 正在定位并修复问题。"
+                if let window = self.view.window {
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                } else {
+                    alert.runModal()
+                }
+            } catch {
+                self.presentErrorAlert(title: "回灌 CI 失败给 Agent 失败", error: error)
             }
         }
     }

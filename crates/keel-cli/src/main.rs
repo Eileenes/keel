@@ -16,7 +16,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
-use keel_protocol::{AgentKind, ConflictRadarReport, SyncStrategy, WorktreeSyncResult};
+use keel_protocol::{
+    AgentKind, ConflictRadarReport, FeedCiResult, PrChecksResult, PrCreateResult, SyncStrategy,
+    WorktreeSyncResult,
+};
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
@@ -78,6 +81,11 @@ enum Commands {
     Wt {
         #[command(subcommand)]
         action: WtAction,
+    },
+    /// 管理 GitHub PR 与 CI 失败回灌闭环（create / checks / fix-ci）
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
     },
     /// 实时附着到指定会话的 PTY 交互终端（按 Ctrl+] 脱离）
     Attach {
@@ -218,6 +226,41 @@ enum WtAction {
         /// 同步策略（rebase 或 merge）
         #[arg(long, value_enum, default_value_t = CliSyncStrategy::Rebase)]
         strategy: CliSyncStrategy,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrAction {
+    /// 一键安全推送分支并创建 GitHub Pull Request
+    Create {
+        /// 目标 Worktree ID
+        wt_id: String,
+        /// PR 标题（省略时自动使用最近提交标题或分支名）
+        #[arg(long)]
+        title: Option<String>,
+        /// PR 正文说明（省略时自动根据变更文件生成）
+        #[arg(long)]
+        body: Option<String>,
+        /// 以 Draft 草稿状态创建 PR
+        #[arg(long)]
+        draft: bool,
+        /// 跳过安全推送（默认先执行 git push --force-with-lease）
+        #[arg(long)]
+        no_push: bool,
+    },
+    /// 查询关联 PR 的 GitHub Actions / CI 检查状态
+    Checks {
+        /// 目标 Worktree ID
+        wt_id: String,
+    },
+    /// 将 CI 失败日志回灌给当前 Worktree 活跃 Agent 自动修复
+    #[command(name = "fix-ci")]
+    FixCi {
+        /// 目标 Worktree ID
+        wt_id: String,
+        /// 可选自定义 CI 失败日志文本（省略时自动通过 gh 拉取）
+        #[arg(long)]
+        log: Option<String>,
     },
 }
 
@@ -561,6 +604,97 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
                         }
                     }
                 }
+                Ok(())
+            }
+        },
+        Commands::Pr { action } => match action {
+            PrAction::Create {
+                wt_id,
+                title,
+                body,
+                draft,
+                no_push,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::GIT_CREATE_PR,
+                    Some(json!({
+                        "worktree_id": wt_id,
+                        "title": title,
+                        "body": body,
+                        "draft": draft,
+                        "push_first": !no_push,
+                    })),
+                )
+                .await?;
+                let pr: PrCreateResult =
+                    serde_json::from_value(res).map_err(|e| format!("解析 PR 结果失败: {e}"))?;
+                println!(
+                    "已创建{} GitHub PR:\n  url    : {}\n  title  : {}\n  branch : {} -> {}\n  wt_id  : {}",
+                    if pr.draft { " Draft" } else { "" },
+                    pr.pr_url,
+                    pr.title,
+                    pr.branch,
+                    pr.base_ref,
+                    pr.worktree_id
+                );
+                Ok(())
+            }
+            PrAction::Checks { wt_id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::GIT_PR_CHECKS,
+                    Some(json!({ "worktree_id": wt_id })),
+                )
+                .await?;
+                let checks_res: PrChecksResult = serde_json::from_value(res)
+                    .map_err(|e| format!("解析 CI 检查结果失败: {e}"))?;
+                println!(
+                    "=== CI 检查状态 | wt={} | 分支={} ===",
+                    checks_res.worktree_id, checks_res.branch
+                );
+                if let Some(url) = &checks_res.pr_url {
+                    println!("  PR 链接 : {url}");
+                }
+                println!("  摘要    : {}", checks_res.summary);
+                if !checks_res.checks.is_empty() {
+                    println!("  明细    :");
+                    for c in &checks_res.checks {
+                        let wf = c
+                            .workflow
+                            .as_deref()
+                            .map(|w| format!(" [{w}]"))
+                            .unwrap_or_default();
+                        let link = c
+                            .link
+                            .as_deref()
+                            .map(|l| format!(" -> {l}"))
+                            .unwrap_or_default();
+                        println!(
+                            "    - {} | state={} | bucket={}{}{}",
+                            c.name, c.state, c.bucket, wf, link
+                        );
+                    }
+                }
+                Ok(())
+            }
+            PrAction::FixCi { wt_id, log } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::GIT_FEED_CI_TO_AGENT,
+                    Some(json!({
+                        "worktree_id": wt_id,
+                        "custom_failure_log": log,
+                    })),
+                )
+                .await?;
+                let feed: FeedCiResult = serde_json::from_value(res)
+                    .map_err(|e| format!("解析回灌结果失败: {e}"))?;
+                println!(
+                    "已将 CI 失败日志回灌给 Agent:\n  wt_id         : {}\n  session_id    : {}\n  failed_checks : {:?}",
+                    feed.worktree_id, feed.session_id, feed.failed_checks
+                );
+                println!("--- 已注入修复提示词 ---\n{}", feed.prompt_sent);
                 Ok(())
             }
         },

@@ -2,23 +2,35 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
+  Clock3,
   Columns2,
+  ExternalLink,
   FileCode2,
   GitBranch,
+  GitCommitHorizontal,
+  GitPullRequest,
   MessageSquare,
   RefreshCw,
   Rows3,
   Send,
+  ShieldAlert,
   Terminal,
+  X,
+  XCircle,
 } from 'lucide-react';
 import { keelBridge } from '../../lib/bridge';
 import { shortHash } from '../../lib/format';
 import type {
   DiffSide,
   DispatchAnnotationsResponse,
+  FeedCiResult,
+  GitCommitResult,
   GitDiffFile,
   GitDiffLine,
   GitDiffResponse,
+  PrChecksResult,
+  PrCreateResult,
   ReviewAnnotation,
   ReviewListResponse,
   WorktreeListItem,
@@ -162,6 +174,25 @@ export function DiffViewer({
   const [savingAnnotation, setSavingAnnotation] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
+  // 交付与 CI 闭环状态
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState('');
+  const [commitStageAll, setCommitStageAll] = useState(true);
+  const [committing, setCommitting] = useState(false);
+
+  const [prModalOpen, setPrModalOpen] = useState(false);
+  const [prTitle, setPrTitle] = useState('');
+  const [prBody, setPrBody] = useState('');
+  const [prDraft, setPrDraft] = useState(false);
+  const [prPushFirst, setPrPushFirst] = useState(true);
+  const [creatingPr, setCreatingPr] = useState(false);
+  const [createdPr, setCreatedPr] = useState<PrCreateResult | null>(null);
+
+  const [checkingCi, setCheckingCi] = useState(false);
+  const [prChecks, setPrChecks] = useState<PrChecksResult | null>(null);
+  const [ciPanelOpen, setCiPanelOpen] = useState(false);
+  const [feedingCi, setFeedingCi] = useState(false);
+
   const loadDiffAndReview = useCallback(async (wtId: string) => {
     if (!wtId) return;
     setLoading(true);
@@ -191,6 +222,12 @@ export function DiffViewer({
   }, []);
 
   useEffect(() => {
+    setCommitModalOpen(false);
+    setCommitMessage('');
+    setPrModalOpen(false);
+    setCreatedPr(null);
+    setPrChecks(null);
+    setCiPanelOpen(false);
     if (effectiveWorktreeId) {
       void loadDiffAndReview(effectiveWorktreeId);
     }
@@ -360,6 +397,127 @@ export function DiffViewer({
     return res;
   };
 
+  /** 提交当前 Worktree 更改 */
+  const handleSubmitCommit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const msg = commitMessage.trim();
+    if (!effectiveWorktreeId || !msg) return;
+    setCommitting(true);
+    try {
+      const res = await keelBridge.call<GitCommitResult>('git.commit', {
+        worktree_id: effectiveWorktreeId,
+        message: msg,
+        stage_all: commitStageAll,
+      });
+      setCommitModalOpen(false);
+      setCommitMessage('');
+      await loadDiffAndReview(effectiveWorktreeId);
+      keelBridge.notifyToast({
+        title: '已提交 Commit',
+        detail: `HEAD ${shortHash(res.commit_hash)} · ${msg}`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '提交 Commit 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  /** 打开创建 PR 弹窗并预填标题 */
+  const handleOpenPrModal = () => {
+    const wtName = currentWorktreeItem?.worktree.name ?? '';
+    setPrTitle((prev) => prev || (wtName ? `feat: ${wtName}` : ''));
+    setPrModalOpen(true);
+  };
+
+  /** 一键安全推送并创建 GitHub PR */
+  const handleSubmitCreatePr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveWorktreeId) return;
+    setCreatingPr(true);
+    try {
+      const res = await keelBridge.call<PrCreateResult>('git.create_pr', {
+        worktree_id: effectiveWorktreeId,
+        title: prTitle.trim() || undefined,
+        body: prBody.trim() || undefined,
+        draft: prDraft,
+        push_first: prPushFirst,
+      });
+      setCreatedPr(res);
+      setPrModalOpen(false);
+      keelBridge.notifyToast({
+        title: res.draft ? '已创建 GitHub Draft PR' : '已创建 GitHub PR',
+        detail: res.pr_url,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '创建 PR 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setCreatingPr(false);
+    }
+  };
+
+  /** 查询当前分支 PR 的 CI 检查状态 */
+  const handleCheckPrCi = async (togglePanel = true) => {
+    if (!effectiveWorktreeId) return;
+    setCheckingCi(true);
+    try {
+      const res = await keelBridge.call<PrChecksResult>('git.pr_checks', {
+        worktree_id: effectiveWorktreeId,
+      });
+      setPrChecks(res);
+      if (togglePanel) {
+        setCiPanelOpen((prev) => (prChecks === null ? true : !prev));
+      } else {
+        setCiPanelOpen(true);
+      }
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '查询 CI 检查失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setCheckingCi(false);
+    }
+  };
+
+  /** 一键将 CI 失败日志回灌给当前 Agent 修复 */
+  const handleFeedCiToAgent = async () => {
+    if (!effectiveWorktreeId) return;
+    setFeedingCi(true);
+    try {
+      const res = await keelBridge.call<FeedCiResult>('git.feed_ci_to_agent', {
+        worktree_id: effectiveWorktreeId,
+      });
+      keelBridge.notifyToast({
+        title: '已将 CI 失败日志回灌给 Agent 自动修复',
+        detail:
+          res.failed_checks.length > 0
+            ? `失败检查项: ${res.failed_checks.join(', ')}`
+            : `目标会话: ${res.session_id}`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '回灌 CI 失败给 Agent 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setFeedingCi(false);
+    }
+  };
+
   /** 判断某批注是否应渲染在当前行下方 */
   const getAnnotationsAnchoredAt = (
     side: DiffSide,
@@ -490,8 +648,183 @@ export function DiffViewer({
               {openAnnotationCount}
             </span>
           </button>
+
+          {/* 交付与 CI 闭环操作条 */}
+          <div className="flex flex-wrap items-center gap-1.5 border-l border-zinc-800 pl-2">
+            <button
+              type="button"
+              onClick={() => setCommitModalOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/90 bg-zinc-900/90 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+            >
+              <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-400" />
+              提交 Commit
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenPrModal}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+            >
+              <GitPullRequest className="h-3.5 w-3.5 text-sky-400" />
+              创建 PR
+            </button>
+
+            {createdPr && (
+              <a
+                href={createdPr.pr_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-1.5 font-mono text-[11px] text-emerald-200 transition hover:bg-emerald-500/20"
+                title={createdPr.pr_url}
+              >
+                <span>{createdPr.draft ? 'Draft PR' : 'PR'}</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleCheckPrCi(true)}
+              disabled={checkingCi}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                prChecks && prChecks.failed_count > 0
+                  ? 'border-rose-500/45 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                  : prChecks && prChecks.passed_count > 0 && prChecks.pending_count === 0
+                    ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                    : 'border-zinc-700/90 bg-zinc-900/90 text-zinc-200 hover:bg-zinc-800'
+              }`}
+              title="查询 GitHub PR CI 检查项状态"
+            >
+              <RefreshCw className={`h-3 w-3 ${checkingCi ? 'animate-spin' : ''}`} />
+              CI 检查
+              {prChecks && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                  <span className="text-emerald-300">✓{prChecks.passed_count}</span>
+                  {prChecks.failed_count > 0 && (
+                    <span className="text-rose-300">✗{prChecks.failed_count}</span>
+                  )}
+                  {prChecks.pending_count > 0 && (
+                    <span className="text-amber-300">⋯{prChecks.pending_count}</span>
+                  )}
+                </span>
+              )}
+            </button>
+
+            {prChecks && prChecks.failed_count > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleFeedCiToAgent()}
+                disabled={feedingCi}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/70 bg-rose-600/30 px-3 py-1.5 text-xs font-semibold text-rose-100 shadow-sm shadow-rose-950/50 transition hover:bg-rose-600/45 disabled:opacity-50"
+              >
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-300" />
+                {feedingCi ? '回灌中...' : '回灌 CI 失败给 Agent'}
+              </button>
+            )}
+          </div>
         </div>
       </div>
+
+      {/* 可展开的 CI 检查明细条 */}
+      {ciPanelOpen && prChecks && (
+        <div className="border-b border-zinc-800/90 bg-zinc-950/90 px-5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <span className="font-medium text-zinc-200">{prChecks.summary}</span>
+              {prChecks.pr_url && (
+                <a
+                  href={prChecks.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-[11px] text-sky-300 hover:underline"
+                >
+                  {prChecks.pr_url}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCheckPrCi(false)}
+                disabled={checkingCi}
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+              >
+                <RefreshCw className={`h-3 w-3 ${checkingCi ? 'animate-spin' : ''}`} />
+                重新检查
+              </button>
+              <button
+                type="button"
+                onClick={() => setCiPanelOpen(false)}
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                title="收起 CI 检查面板"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {prChecks.checks.length > 0 && (
+            <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+              {prChecks.checks.map((item, idx) => {
+                const bucketLower = item.bucket.toLowerCase();
+                const isFail =
+                  bucketLower === 'fail' ||
+                  item.state.toUpperCase().includes('FAIL') ||
+                  item.state.toUpperCase().includes('ERROR');
+                const isPass =
+                  !isFail &&
+                  (bucketLower === 'pass' ||
+                    item.state.toUpperCase().includes('PASS') ||
+                    item.state.toUpperCase() === 'SUCCESS');
+
+                return (
+                  <div
+                    key={`${item.name}-${idx}`}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                      isFail
+                        ? 'border-rose-500/40 bg-rose-950/30 text-rose-100'
+                        : isPass
+                          ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-100'
+                          : 'border-amber-500/30 bg-amber-950/20 text-amber-100'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isFail ? (
+                        <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                      ) : isPass ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      ) : (
+                        <Clock3 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[11px] font-medium">
+                          {item.name}
+                        </div>
+                        <div className="truncate text-[10px] opacity-75">
+                          {item.workflow ? `${item.workflow} · ` : ''}
+                          {item.state}
+                        </div>
+                      </div>
+                    </div>
+                    {item.link && (
+                      <a
+                        href={item.link}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="shrink-0 rounded p-1 text-zinc-300 hover:bg-white/10"
+                        title="打开检查详情"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 主区域：左侧变更文件树 + 右侧代码 Diff */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -837,6 +1170,174 @@ export function DiffViewer({
         onDispatch={handleDispatch}
         onFocusTerminal={onFocusTerminal}
       />
+
+      {/* 提交 Commit 轻量化弹窗 */}
+      {commitModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]">
+          <form
+            onSubmit={(e) => void handleSubmitCommit(e)}
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <GitCommitHorizontal className="h-4 w-4 text-emerald-400" />
+                提交 Commit（{currentWorktreeItem?.worktree.branch}）
+              </div>
+              <button
+                type="button"
+                onClick={() => setCommitModalOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1.5 block text-xs text-zinc-400">
+                  Commit Message
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={commitMessage}
+                  onChange={(e) => setCommitMessage(e.target.value)}
+                  placeholder="例如：feat: 完善 UDS 权限校验与单元测试"
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={commitStageAll}
+                  onChange={(e) => setCommitStageAll(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+                />
+                暂存所有未跟踪与工作区改动（<code className="font-mono text-[11px]">git add -A</code>）
+              </label>
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCommitModalOpen(false)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={committing || !commitMessage.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-4 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+              >
+                <GitCommitHorizontal className="h-3.5 w-3.5" />
+                {committing ? '提交中...' : '确认提交'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 创建 GitHub PR 轻量化弹窗 */}
+      {prModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]">
+          <form
+            onSubmit={(e) => void handleSubmitCreatePr(e)}
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <GitPullRequest className="h-4 w-4 text-sky-400" />
+                创建 GitHub Pull Request
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrModalOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-1 font-mono text-[11px] text-zinc-400">
+              {currentWorktreeItem?.worktree.branch} →{' '}
+              {currentWorktreeItem?.worktree.base_ref}
+            </p>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1.5 block text-xs text-zinc-400">
+                  PR 标题
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={prTitle}
+                  onChange={(e) => setPrTitle(e.target.value)}
+                  placeholder="留空将自动取最近一次提交标题"
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-500/60"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs text-zinc-400">
+                  PR 说明（可选）
+                </label>
+                <textarea
+                  rows={4}
+                  value={prBody}
+                  onChange={(e) => setPrBody(e.target.value)}
+                  placeholder="留空将根据本分支变更文件自动生成 Markdown 描述..."
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-500/60"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={prDraft}
+                    onChange={(e) => setPrDraft(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+                  />
+                  以 Draft 草稿 PR 创建
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={prPushFirst}
+                    onChange={(e) => setPrPushFirst(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+                  />
+                  创建前先安全推送分支（仅使用{' '}
+                  <code className="font-mono text-[11px]">--force-with-lease</code>）
+                </label>
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPrModalOpen(false)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={creatingPr}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/20 px-4 py-1.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+              >
+                <GitPullRequest className="h-3.5 w-3.5" />
+                {creatingPr ? '创建中...' : '创建 PR'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

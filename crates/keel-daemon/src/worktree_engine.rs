@@ -17,9 +17,9 @@ use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::Item as StatusIterItem;
 use gix::status::UntrackedFiles;
 use keel_protocol::{
-    ConflictRadarReport, GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffResponse,
-    GitFileStatus, KeelConfig, PortsConfig, SyncStrategy, Worktree, WorktreeFileConflict,
-    WorktreeStatus, WorktreeSyncResult,
+    CiCheckItem, ConflictRadarReport, GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind,
+    GitDiffResponse, GitFileStatus, KeelConfig, PortsConfig, PrChecksResult, PrCreateResult,
+    SyncStrategy, Worktree, WorktreeFileConflict, WorktreeStatus, WorktreeSyncResult,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -1605,5 +1605,700 @@ impl WorktreeWatcher {
         if let Ok(mut w) = self.watcher.lock() {
             let _ = w.unwatch(&canonical);
         }
+    }
+}
+
+// ==================== GitHub PR 与 CI 失败回灌闭环 ====================
+
+/// CI 失败日志在修复提示词中保留的最大字符数（按 Unicode 字符边界截断）
+const MAX_CI_LOG_CHARS: usize = 4000;
+
+/// 判断单个 CI 检查项是否处于失败或错误状态
+pub fn is_ci_check_failed(item: &CiCheckItem) -> bool {
+    let bucket = item.bucket.trim();
+    let state_upper = item.state.trim().to_ascii_uppercase();
+    bucket.eq_ignore_ascii_case("fail")
+        || state_upper.contains("FAIL")
+        || state_upper.contains("ERROR")
+}
+
+/// 按 Unicode 字符边界安全截取最多 `max_chars` 个字符，严禁对 UTF-8 字节直接切片引发 panic
+fn truncate_chars_prefix(s: &str, max_chars: usize) -> (&str, bool) {
+    if max_chars == 0 {
+        return ("", !s.is_empty());
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&s[..byte_idx], true),
+        None => (s, false),
+    }
+}
+
+/// 按 Unicode 字符边界安全保留末尾最多 `max_chars` 个字符，用于提取失败日志核心报错尾部
+fn truncate_chars_tail(s: &str, max_chars: usize) -> (&str, bool) {
+    if max_chars == 0 {
+        return ("", !s.is_empty());
+    }
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars {
+        return (s, false);
+    }
+    let skip_chars = total_chars - max_chars;
+    match s.char_indices().nth(skip_chars) {
+        Some((byte_idx, _)) => (&s[byte_idx..], true),
+        None => (s, false),
+    }
+}
+
+/// `gh pr checks --json name,state,bucket,workflow,link` 原始条目反序列化辅助结构
+#[derive(Deserialize)]
+struct GhCheckRaw {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    bucket: String,
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default)]
+    link: Option<String>,
+}
+
+/// 解析 `gh pr checks --json name,state,bucket,workflow,link` 输出，统计通过/失败/进行中数量及摘要
+pub fn parse_gh_checks_json(
+    worktree_id: &str,
+    branch: &str,
+    pr_url: Option<String>,
+    raw_json: &str,
+) -> Result<PrChecksResult, WorktreeError> {
+    let raw_items: Vec<GhCheckRaw> = serde_json::from_str(raw_json.trim())
+        .map_err(|e| WorktreeError::Git(format!("解析 gh pr checks JSON 失败: {e}")))?;
+
+    let mut checks = Vec::with_capacity(raw_items.len());
+    let mut failed_count = 0usize;
+    let mut passed_count = 0usize;
+    let mut pending_count = 0usize;
+    let mut failed_names = Vec::new();
+
+    for raw in raw_items {
+        let item = CiCheckItem {
+            name: raw.name,
+            state: raw.state,
+            bucket: raw.bucket,
+            workflow: raw.workflow.filter(|s| !s.trim().is_empty()),
+            link: raw.link.filter(|s| !s.trim().is_empty()),
+        };
+
+        if is_ci_check_failed(&item) {
+            failed_count += 1;
+            if !item.name.trim().is_empty() {
+                failed_names.push(item.name.clone());
+            }
+        } else {
+            let bucket = item.bucket.trim();
+            let state_upper = item.state.trim().to_ascii_uppercase();
+            if bucket.eq_ignore_ascii_case("pass")
+                || state_upper.contains("PASS")
+                || state_upper == "SUCCESS"
+            {
+                passed_count += 1;
+            } else if bucket.eq_ignore_ascii_case("pending")
+                || state_upper.contains("PENDING")
+                || state_upper.contains("PROGRESS")
+                || state_upper.contains("QUEUED")
+            {
+                pending_count += 1;
+            }
+        }
+
+        checks.push(item);
+    }
+
+    let summary = if checks.is_empty() {
+        "当前 PR 暂无 CI 检查项".to_string()
+    } else if failed_names.is_empty() {
+        format!(
+            "共 {} 项检查：{} 通过 / {} 失败 / {} 进行中",
+            checks.len(),
+            passed_count,
+            failed_count,
+            pending_count
+        )
+    } else {
+        format!(
+            "共 {} 项检查：{} 通过 / {} 失败 / {} 进行中（失败项：{}）",
+            checks.len(),
+            passed_count,
+            failed_count,
+            pending_count,
+            failed_names.join(", ")
+        )
+    };
+
+    Ok(PrChecksResult {
+        worktree_id: worktree_id.to_string(),
+        branch: branch.to_string(),
+        pr_url,
+        checks,
+        failed_count,
+        passed_count,
+        pending_count,
+        summary,
+    })
+}
+
+/// 根据 Worktree 信息与变更文件状态构建默认 Markdown PR 描述正文
+pub fn build_default_pr_body(worktree: &Worktree, files: &[GitFileStatus]) -> String {
+    let mut lines = Vec::new();
+    lines.push("## 变更概览".to_string());
+    lines.push(format!("- 工作区: `{}` (`{}`)", worktree.name, worktree.id));
+    lines.push(format!(
+        "- 源分支: `{}` -> 目标基准分支: `{}`",
+        worktree.branch, worktree.base_ref
+    ));
+    lines.push(String::new());
+    lines.push(format!("## 变更文件清单 ({})", files.len()));
+    if files.is_empty() {
+        lines.push(format!(
+            "- 分支 `{}` 改动已全部随提交记录保存，暂无未提交工作区变更",
+            worktree.branch
+        ));
+    } else {
+        for f in files {
+            lines.push(format!(
+                "- `{}` [{}] (+{} / -{})",
+                f.path, f.status_code, f.additions, f.deletions
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// 构建回灌给 Agent 的结构化 CI 失败修复提示词（自动按 UTF-8 字符边界安全截断超长日志至最多 4000 字符）
+pub fn build_ci_fix_prompt(
+    branch: &str,
+    pr_url: Option<&str>,
+    failed_checks: &[CiCheckItem],
+    log_excerpt: &str,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("## Keel CI 失败自动修复指令\n\n");
+    prompt.push_str(&format!("- 目标分支: `{branch}`\n"));
+    if let Some(url) = pr_url.map(str::trim).filter(|u| !u.is_empty()) {
+        prompt.push_str(&format!("- 关联 PR: {url}\n"));
+    }
+    prompt.push('\n');
+
+    prompt.push_str("### 失败检查项\n");
+    if failed_checks.is_empty() {
+        prompt.push_str("- （本次基于自定义/本地传入的 CI 失败日志进行回灌）\n");
+    } else {
+        for (idx, item) in failed_checks.iter().enumerate() {
+            let wf = item
+                .workflow
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" | Workflow: {s}"))
+                .unwrap_or_default();
+            let link = item
+                .link
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" | 详情: {s}"))
+                .unwrap_or_default();
+            prompt.push_str(&format!(
+                "{}. `{}` (state={}, bucket={}{}{})\n",
+                idx + 1,
+                item.name,
+                item.state,
+                item.bucket,
+                wf,
+                link
+            ));
+        }
+    }
+    prompt.push('\n');
+
+    let trimmed_log = log_excerpt.trim();
+    prompt.push_str("### 失败日志摘录\n");
+    if trimmed_log.is_empty() {
+        prompt.push_str("（暂无详细日志摘录，请依据上方失败检查项在当前 Worktree 复现定位）\n\n");
+    } else {
+        let (safe_excerpt, was_truncated) = truncate_chars_prefix(trimmed_log, MAX_CI_LOG_CHARS);
+        prompt.push_str("```text\n");
+        prompt.push_str(safe_excerpt);
+        if !safe_excerpt.ends_with('\n') {
+            prompt.push('\n');
+        }
+        prompt.push_str("```\n");
+        if was_truncated {
+            prompt.push_str("（注：原始 CI 失败日志超长，已按字符边界安全截断至最多 4000 字符）\n");
+        }
+        prompt.push('\n');
+    }
+
+    prompt.push_str(
+        "请分析上述 CI 失败原因并在当前 Worktree 中直接修改代码，完成后运行相关测试验证全部通过。\n",
+    );
+    prompt
+}
+
+/// 在指定 Worktree 目录执行 `gh` CLI 命令，统一处理未安装场景
+fn run_gh_command(wt_path: &Path, args: &[&str]) -> Result<std::process::Output, WorktreeError> {
+    Command::new("gh")
+        .args(args)
+        .current_dir(wt_path)
+        .output()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                WorktreeError::Git(
+                    "未检测到 GitHub CLI (`gh`)，请先安装（例如 `brew install gh`）并执行 `gh auth login` 登录后再试"
+                        .to_string(),
+                )
+            } else {
+                WorktreeError::Io(err)
+            }
+        })
+}
+
+/// 将 `gh` 非零退出结果格式化为清晰可读的中文报错（区分未登录与普通执行失败）
+fn format_gh_failure(action: &str, out: &std::process::Output) -> WorktreeError {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("not logged into")
+        || lower.contains("gh auth login")
+        || lower.contains("could not authenticate")
+        || lower.contains("authentication")
+        || lower.contains("gh_token")
+    {
+        return WorktreeError::Git(format!(
+            "GitHub CLI (`gh`) 尚未登录或凭据已失效，请先执行 `gh auth login` 完成认证：{detail}"
+        ));
+    }
+    WorktreeError::Git(format!("{action}失败：{detail}"))
+}
+
+/// 判断 `gh` 返回的报错文本是否表示当前分支尚未创建 Pull Request
+fn is_no_pr_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no pull requests found")
+        || lower.contains("could not resolve to a pull request")
+        || lower.contains("no pr found")
+}
+
+/// 一键安全推送分支（仅允许 `--force-with-lease`）并调用 `gh pr create` 创建 GitHub PR
+pub fn create_pull_request(
+    worktree: &Worktree,
+    title: Option<&str>,
+    body: Option<&str>,
+    draft: bool,
+    push_first: bool,
+    remote: &str,
+) -> Result<PrCreateResult, WorktreeError> {
+    let wt_path = Path::new(&worktree.worktree_path);
+    if !wt_path.exists() {
+        return Err(WorktreeError::InvalidRepo {
+            path: worktree.worktree_path.clone(),
+            reason: "Worktree 目录不存在".to_string(),
+        });
+    }
+
+    let remote_name = if remote.trim().is_empty() {
+        "origin"
+    } else {
+        remote.trim()
+    };
+
+    // 第一步：如开启 push_first，先以安全的 `--force-with-lease -u` 推送当前分支
+    if push_first {
+        let wt_str = wt_path.to_string_lossy().into_owned();
+        let push_out = Command::new("git")
+            .args([
+                "-C",
+                &wt_str,
+                "push",
+                "--force-with-lease",
+                "-u",
+                remote_name,
+                &worktree.branch,
+            ])
+            .output()?;
+        if !push_out.status.success() {
+            let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&push_out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(WorktreeError::Git(format!(
+                "推送分支 `{}` 到远端 `{}` 失败：{detail}",
+                worktree.branch, remote_name
+            )));
+        }
+    }
+
+    // 第二步：准备 PR 标题与默认正文
+    let resolved_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            git_log(wt_path, 1)
+                .ok()
+                .and_then(|mut list| list.drain(..).next())
+                .map(|c| c.message)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| format!("feat: {}", worktree.name))
+        });
+
+    let resolved_body = match body.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => {
+            let changed_files: Vec<GitFileStatus> =
+                if let Ok(diff) = git_diff(&worktree.id, wt_path, Some(&worktree.base_ref)) {
+                    diff.files
+                        .into_iter()
+                        .map(|f| {
+                            let code = match f.status.as_str() {
+                                "added" => "A",
+                                "deleted" => "D",
+                                "renamed" => "R",
+                                _ => "M",
+                            };
+                            GitFileStatus {
+                                path: f.path,
+                                status_code: code.to_string(),
+                                staged: true,
+                                additions: f.additions,
+                                deletions: f.deletions,
+                            }
+                        })
+                        .collect()
+                } else {
+                    git_status(&worktree.id, wt_path)
+                        .map(|s| s.files)
+                        .unwrap_or_default()
+                };
+            build_default_pr_body(worktree, &changed_files)
+        }
+    };
+
+    // 第三步：调用 gh pr create 创建 PR 并提取返回的 PR URL
+    let mut gh_args = vec![
+        "pr",
+        "create",
+        "--base",
+        worktree.base_ref.as_str(),
+        "--head",
+        worktree.branch.as_str(),
+        "--title",
+        resolved_title.as_str(),
+        "--body",
+        resolved_body.as_str(),
+    ];
+    if draft {
+        gh_args.push("--draft");
+    }
+
+    let out = run_gh_command(wt_path, &gh_args)?;
+    if !out.status.success() {
+        return Err(format_gh_failure("创建 GitHub PR (`gh pr create`)", &out));
+    }
+
+    let stdout_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let pr_url = stdout_text
+        .split_whitespace()
+        .chain(stderr_text.split_whitespace())
+        .find(|tok| tok.starts_with("https://") || tok.starts_with("http://"))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if !stdout_text.is_empty() {
+                Some(stdout_text.clone())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| WorktreeError::Git("`gh pr create` 未返回有效的 PR URL".to_string()))?;
+
+    Ok(PrCreateResult {
+        worktree_id: worktree.id.clone(),
+        branch: worktree.branch.clone(),
+        base_ref: worktree.base_ref.clone(),
+        pr_url,
+        draft,
+        title: resolved_title,
+    })
+}
+
+/// 查询当前 Worktree 关联 GitHub PR 的 CI 检查状态（优雅处理尚未创建 PR 或无检查项情况）
+pub fn fetch_pr_checks(worktree: &Worktree) -> Result<PrChecksResult, WorktreeError> {
+    let wt_path = Path::new(&worktree.worktree_path);
+    if !wt_path.exists() {
+        return Err(WorktreeError::InvalidRepo {
+            path: worktree.worktree_path.clone(),
+            reason: "Worktree 目录不存在".to_string(),
+        });
+    }
+
+    // 1. 先通过 gh pr view 获取 PR 链接并探测当前分支是否存在 PR
+    let view_out = run_gh_command(
+        wt_path,
+        &["pr", "view", &worktree.branch, "--json", "url"],
+    )?;
+    let pr_url: Option<String> = if view_out.status.success() {
+        serde_json::from_slice::<serde_json::Value>(&view_out.stdout)
+            .ok()
+            .and_then(|v| v["url"].as_str().map(ToOwned::to_owned))
+    } else {
+        let stderr = String::from_utf8_lossy(&view_out.stderr);
+        if is_no_pr_message(&stderr) {
+            return Ok(PrChecksResult {
+                worktree_id: worktree.id.clone(),
+                branch: worktree.branch.clone(),
+                pr_url: None,
+                checks: Vec::new(),
+                failed_count: 0,
+                passed_count: 0,
+                pending_count: 0,
+                summary: format!("分支 `{}` 尚未创建关联的 GitHub PR", worktree.branch),
+            });
+        }
+        return Err(format_gh_failure("查询 PR 信息 (`gh pr view`)", &view_out));
+    };
+
+    // 2. 查询 gh pr checks JSON 明细（注意部分 gh 版本在有 pending/fail 检查时也会返回非零退出码但 stdout 仍为合法 JSON）
+    let checks_out = run_gh_command(
+        wt_path,
+        &[
+            "pr",
+            "checks",
+            &worktree.branch,
+            "--json",
+            "name,state,bucket,workflow,link",
+        ],
+    )?;
+    let stdout_trimmed = String::from_utf8_lossy(&checks_out.stdout).trim().to_string();
+    let stderr_trimmed = String::from_utf8_lossy(&checks_out.stderr).trim().to_string();
+
+    if stdout_trimmed.starts_with('[') {
+        return parse_gh_checks_json(&worktree.id, &worktree.branch, pr_url, &stdout_trimmed);
+    }
+
+    if checks_out.status.success() && stdout_trimmed.is_empty() {
+        return parse_gh_checks_json(&worktree.id, &worktree.branch, pr_url, "[]");
+    }
+
+    let lower_err = stderr_trimmed.to_ascii_lowercase();
+    if is_no_pr_message(&stderr_trimmed) {
+        return Ok(PrChecksResult {
+            worktree_id: worktree.id.clone(),
+            branch: worktree.branch.clone(),
+            pr_url: None,
+            checks: Vec::new(),
+            failed_count: 0,
+            passed_count: 0,
+            pending_count: 0,
+            summary: format!("分支 `{}` 尚未创建关联的 GitHub PR", worktree.branch),
+        });
+    }
+    if lower_err.contains("no checks reported") {
+        return Ok(PrChecksResult {
+            worktree_id: worktree.id.clone(),
+            branch: worktree.branch.clone(),
+            pr_url,
+            checks: Vec::new(),
+            failed_count: 0,
+            passed_count: 0,
+            pending_count: 0,
+            summary: "当前 PR 暂无已上报的 CI 检查项".to_string(),
+        });
+    }
+
+    Err(format_gh_failure("查询 PR CI 检查 (`gh pr checks`)", &checks_out))
+}
+
+/// 从 GitHub Actions 拉取最近一次失败 Workflow Run 的 `--log-failed` 日志摘录（异常或无日志时优雅降级）
+pub fn fetch_failed_ci_log(worktree: &Worktree, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let wt_path = Path::new(&worktree.worktree_path);
+    if !wt_path.exists() {
+        let (safe, _) = truncate_chars_prefix("Worktree 目录不存在，无法拉取 CI 失败日志", max_chars);
+        return safe.to_string();
+    }
+
+    // 1. 优先查找最近一次失败的 workflow run
+    let find_run_id = |extra_args: &[&str]| -> Option<u64> {
+        let out = run_gh_command(wt_path, extra_args).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let runs: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+        runs.first().and_then(|r| r["databaseId"].as_u64())
+    };
+
+    let run_id = find_run_id(&[
+        "run",
+        "list",
+        "--branch",
+        &worktree.branch,
+        "--status",
+        "failure",
+        "--limit",
+        "1",
+        "--json",
+        "databaseId",
+    ])
+    .or_else(|| {
+        find_run_id(&[
+            "run",
+            "list",
+            "--branch",
+            &worktree.branch,
+            "--limit",
+            "1",
+            "--json",
+            "databaseId",
+        ])
+    });
+
+    if let Some(id) = run_id {
+        let id_str = id.to_string();
+        if let Ok(log_out) = run_gh_command(wt_path, &["run", "view", &id_str, "--log-failed"]) {
+            let stdout = String::from_utf8_lossy(&log_out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&log_out.stderr).trim().to_string();
+            let raw = if !stdout.is_empty() { stdout } else { stderr };
+            if log_out.status.success() && !raw.is_empty() {
+                let (tail, _) = truncate_chars_tail(&raw, max_chars);
+                return tail.to_string();
+            }
+        }
+    }
+
+    let fallback = "未能从 GitHub Actions 拉取到失败日志（可能尚未安装/登录 gh，或当前分支暂无失败的工作流运行记录）。";
+    let (safe, _) = truncate_chars_prefix(fallback, max_chars);
+    safe.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_worktree() -> Worktree {
+        Worktree {
+            id: "wt-pr-test".to_string(),
+            repo_id: "repo-1".to_string(),
+            name: "feat-ci-loop".to_string(),
+            branch: "keel/feat-ci-loop".to_string(),
+            base_ref: "main".to_string(),
+            worktree_path: "/tmp/keel-wt-pr-test".to_string(),
+            allocated_port: 14010,
+            status: WorktreeStatus::Active,
+            created_at: 1_767_225_600_000,
+        }
+    }
+
+    #[test]
+    fn test_parse_gh_checks_json() {
+        let raw = r#"
+        [
+          {"name": "rustfmt", "state": "SUCCESS", "bucket": "pass", "workflow": "CI", "link": "https://example.com/1"},
+          {"name": "clippy", "state": "PASS", "bucket": "pass", "workflow": "CI", "link": ""},
+          {"name": "cargo-test", "state": "FAILURE", "bucket": "fail", "workflow": "Test Suite", "link": "https://example.com/3"},
+          {"name": "e2e-build", "state": "PENDING", "bucket": "pending", "workflow": null, "link": null}
+        ]
+        "#;
+
+        let parsed = parse_gh_checks_json(
+            "wt-1",
+            "keel/feat-x",
+            Some("https://github.com/org/repo/pull/9".to_string()),
+            raw,
+        )
+        .expect("解析合法 gh pr checks JSON 应当成功");
+
+        assert_eq!(parsed.worktree_id, "wt-1");
+        assert_eq!(parsed.branch, "keel/feat-x");
+        assert_eq!(parsed.checks.len(), 4);
+        assert_eq!(parsed.passed_count, 2);
+        assert_eq!(parsed.failed_count, 1);
+        assert_eq!(parsed.pending_count, 1);
+        assert_eq!(parsed.checks[1].link, None);
+        assert!(parsed.summary.contains("2 通过"));
+        assert!(parsed.summary.contains("1 失败"));
+        assert!(parsed.summary.contains("1 进行中"));
+        assert!(parsed.summary.contains("cargo-test"));
+
+        // 非法 JSON 应当返回清晰错误
+        assert!(parse_gh_checks_json("wt-1", "keel/feat-x", None, "{invalid").is_err());
+    }
+
+    #[test]
+    fn test_build_default_pr_body() {
+        let wt = sample_worktree();
+        let files = vec![
+            GitFileStatus {
+                path: "crates/keel-daemon/src/rpc_handler.rs".to_string(),
+                status_code: "M".to_string(),
+                staged: true,
+                additions: 42,
+                deletions: 3,
+            },
+            GitFileStatus {
+                path: "crates/keel-protocol/src/models.rs".to_string(),
+                status_code: "A".to_string(),
+                staged: true,
+                additions: 60,
+                deletions: 0,
+            },
+        ];
+
+        let body = build_default_pr_body(&wt, &files);
+        assert!(body.contains("keel/feat-ci-loop"));
+        assert!(body.contains("main"));
+        assert!(body.contains("crates/keel-daemon/src/rpc_handler.rs"));
+        assert!(body.contains("+42 / -3"));
+        assert!(body.contains("变更文件清单 (2)"));
+
+        let empty_body = build_default_pr_body(&wt, &[]);
+        assert!(empty_body.contains("变更文件清单 (0)"));
+        assert!(empty_body.contains("keel/feat-ci-loop"));
+    }
+
+    #[test]
+    fn test_build_ci_fix_prompt_utf8_safe_truncation() {
+        let failed = vec![CiCheckItem {
+            name: "cargo-test".to_string(),
+            state: "FAILURE".to_string(),
+            bucket: "fail".to_string(),
+            workflow: Some("Rust CI".to_string()),
+            link: Some("https://github.com/org/repo/actions/runs/123".to_string()),
+        }];
+
+        // 构造跨越 4000 字节边界的多字节中文与 Emoji 混合超长日志（超过 4500 个字符、超过 13000 字节）
+        let mut long_log = "a".repeat(3998);
+        long_log.push_str(&"中文报错日志🔥".repeat(200));
+        assert!(long_log.chars().count() > 4000);
+        assert!(!long_log.is_char_boundary(4000));
+
+        let prompt = build_ci_fix_prompt(
+            "keel/feat-ci-loop",
+            Some("https://github.com/org/repo/pull/18"),
+            &failed,
+            &long_log,
+        );
+
+        assert!(prompt.contains("keel/feat-ci-loop"));
+        assert!(prompt.contains("https://github.com/org/repo/pull/18"));
+        assert!(prompt.contains("cargo-test"));
+        assert!(prompt.contains("Rust CI"));
+        assert!(prompt.contains("已按字符边界安全截断至最多 4000 字符"));
+
+        // 提取代码块内容，核实精确截断到 4000 字符以内且无乱码
+        let start = prompt.find("```text\n").expect("应包含代码块起始标记") + "```text\n".len();
+        let end = prompt[start..].find("```").expect("应包含代码块结束标记") + start;
+        let excerpt_in_prompt = prompt[start..end].trim_end_matches('\n');
+        assert_eq!(excerpt_in_prompt.chars().count(), 4000);
     }
 }

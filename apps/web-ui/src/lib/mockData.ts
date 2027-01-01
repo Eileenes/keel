@@ -3,9 +3,11 @@
 
 import type {
   AgentKind,
+  CiCheckItem,
   ConflictRadarReport,
   DaemonInfo,
   DispatchAnnotationsResponse,
+  FeedCiResult,
   GitDiffResponse,
   GlobalMemorySummary,
   KeelEventMethod,
@@ -13,6 +15,8 @@ import type {
   PermissionRequest,
   PermissionRespondResponse,
   PickWinnerResponse,
+  PrChecksResult,
+  PrCreateResult,
   RaceGroup,
   Repo,
   ReviewAnnotation,
@@ -805,6 +809,63 @@ class KeelMockEngine {
 
   /** 记录 Mock 中已同步过主分支的 Worktree 最新 HEAD */
   private syncedWorktreeHeads = new Map<string, string>();
+  /** 记录 Mock 中已创建的 PR 信息 */
+  private prsByWorktree = new Map<string, PrCreateResult>();
+  /** 记录 Mock 中各 Worktree 的 CI 检查结果 */
+  private ciChecksByWorktree = new Map<string, PrChecksResult>();
+  private prSeq = 142;
+
+  /** 构建高仿真默认 CI 检查列表（默认包含 2 个通过 + 1 个失败，方便体验一键回灌修复） */
+  private ensureMockChecks(worktreeId: string): PrChecksResult {
+    const existing = this.ciChecksByWorktree.get(worktreeId);
+    if (existing) {
+      return structuredClone(existing);
+    }
+
+    const wtItem = this.worktrees.find((w) => w.worktree.id === worktreeId);
+    const branch = wtItem?.worktree.branch ?? 'keel/feat-demo';
+    const repoName =
+      this.repos.find((r) => r.id === wtItem?.worktree.repo_id)?.name ?? 'keel';
+    const pr = this.prsByWorktree.get(worktreeId);
+    const prUrl = pr?.pr_url ?? `https://github.com/keel-dev/${repoName}/pull/142`;
+
+    const checks: CiCheckItem[] = [
+      {
+        name: 'rustfmt-check',
+        state: 'SUCCESS',
+        bucket: 'pass',
+        workflow: 'Rust CI',
+        link: `https://github.com/keel-dev/${repoName}/actions/runs/9482710/job/101`,
+      },
+      {
+        name: 'clippy-workspace',
+        state: 'SUCCESS',
+        bucket: 'pass',
+        workflow: 'Rust CI',
+        link: `https://github.com/keel-dev/${repoName}/actions/runs/9482710/job/102`,
+      },
+      {
+        name: 'cargo-test-integration',
+        state: 'FAILURE',
+        bucket: 'fail',
+        workflow: 'Rust CI',
+        link: `https://github.com/keel-dev/${repoName}/actions/runs/9482710/job/103`,
+      },
+    ];
+
+    const created: PrChecksResult = {
+      worktree_id: worktreeId,
+      branch,
+      pr_url: prUrl,
+      checks,
+      failed_count: 1,
+      passed_count: 2,
+      pending_count: 0,
+      summary: '共 3 项检查：2 通过 / 1 失败 / 0 进行中（失败项：cargo-test-integration）',
+    };
+    this.ciChecksByWorktree.set(worktreeId, created);
+    return structuredClone(created);
+  }
 
   /** 动态扫描同仓库活跃 Worktree 触碰的文件，生成跨分支冲突雷达报告 */
   private computeConflictRadar(targetRepoId?: string): ConflictRadarReport[] {
@@ -1040,6 +1101,151 @@ class KeelMockEngine {
           ],
         };
         return fallback;
+      }
+
+      case 'git.commit': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const message = String(params.message ?? '').trim();
+        if (!message) {
+          throw new Error('Commit message 不能为空');
+        }
+        const commitHash = `c${Date.now().toString(16).slice(-7)}9f4a21`;
+        const existingDiff = this.diffsByWorktree[worktreeId];
+        if (existingDiff) {
+          existingDiff.commit_hash = commitHash;
+          existingDiff.files = [];
+        } else {
+          this.diffsByWorktree[worktreeId] = {
+            worktree_id: worktreeId,
+            commit_hash: commitHash,
+            files: [],
+          };
+        }
+        this.emit('event.git_changed', {
+          worktree_id: worktreeId,
+          commit_hash: commitHash,
+        });
+        return { commit_hash: commitHash };
+      }
+
+      case 'git.create_pr': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+        const repoName =
+          this.repos.find((r) => r.id === target.worktree.repo_id)?.name ?? 'keel';
+        const draft = Boolean(params.draft);
+        const titleInput =
+          typeof params.title === 'string' ? params.title.trim() : '';
+        const title = titleInput || `feat: ${target.worktree.name}`;
+        const existingPr = this.prsByWorktree.get(worktreeId);
+        const prUrl =
+          existingPr?.pr_url ??
+          `https://github.com/keel-dev/${repoName}/pull/${this.prSeq++}`;
+
+        const prRes: PrCreateResult = {
+          worktree_id: worktreeId,
+          branch: target.worktree.branch,
+          base_ref: target.worktree.base_ref,
+          pr_url: prUrl,
+          draft,
+          title,
+        };
+        this.prsByWorktree.set(worktreeId, prRes);
+
+        // 同步更新或预置 2 passed + 1 failed 的 CI checks 供体验一键回灌
+        const checks = this.ensureMockChecks(worktreeId);
+        checks.pr_url = prUrl;
+        this.ciChecksByWorktree.set(worktreeId, checks);
+
+        return structuredClone(prRes);
+      }
+
+      case 'git.pr_checks': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+        return this.ensureMockChecks(worktreeId);
+      }
+
+      case 'git.feed_ci_to_agent': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+        if (!target.session) {
+          throw new Error(`Worktree ${worktreeId} 暂无可回灌的活跃会话`);
+        }
+
+        const customLog =
+          typeof params.custom_failure_log === 'string'
+            ? params.custom_failure_log.trim()
+            : '';
+        const customCheckNames = Array.isArray(params.failed_check_names)
+          ? (params.failed_check_names as string[]).filter((s) => typeof s === 'string' && s.trim())
+          : [];
+
+        const checksRes = this.ensureMockChecks(worktreeId);
+        const failedChecks =
+          customCheckNames.length > 0
+            ? customCheckNames
+            : checksRes.checks
+                .filter((c) => c.bucket === 'fail' || c.state.includes('FAIL'))
+                .map((c) => c.name);
+
+        const logExcerpt =
+          customLog ||
+          [
+            'running 12 tests',
+            'test test_08_review_annotation_baseline_drift_and_dispatch ... ok',
+            'test test_12_commit_pr_guardrails_and_feed_ci_to_agent ... FAILED',
+            '',
+            'failures:',
+            '---- test_12_commit_pr_guardrails_and_feed_ci_to_agent stdout ----',
+            'thread panicked at crates/keel-daemon/src/worktree_engine.rs:1642:9:',
+            'assertion failed: expected status == 200, got 500 (Token 校验未处理空字符串边界)',
+          ].join('\n');
+
+        const promptLines = [
+          '## Keel CI 失败自动修复指令',
+          '',
+          `- 目标分支: \`${target.worktree.branch}\``,
+          checksRes.pr_url ? `- 关联 PR: ${checksRes.pr_url}` : '',
+          '',
+          '### 失败检查项',
+          ...(failedChecks.length > 0
+            ? failedChecks.map((name, idx) => `${idx + 1}. \`${name}\` (state=FAILURE, bucket=fail)`)
+            : ['- （基于传入 CI 失败日志回灌）']),
+          '',
+          '### 失败日志摘录',
+          '```text',
+          logExcerpt,
+          '```',
+          '',
+          '请分析上述 CI 失败原因并在当前 Worktree 中直接修改代码，完成后运行相关测试验证通过。',
+        ].filter((line) => line !== undefined);
+
+        // 唤醒关联会话为 working 状态
+        target.session.state = 'working';
+        target.session.updated_at = Date.now();
+        this.emit('event.agent_state', {
+          session_id: target.session.id,
+          worktree_id: worktreeId,
+          state: 'working',
+        });
+
+        const feedRes: FeedCiResult = {
+          worktree_id: worktreeId,
+          session_id: target.session.id,
+          failed_checks: failedChecks,
+          prompt_sent: promptLines.join('\n'),
+        };
+        return feedRes;
       }
 
       case 'review.list': {

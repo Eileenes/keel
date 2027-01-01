@@ -52,6 +52,9 @@ pub mod methods {
     pub const GIT_COMMIT: &str = "git.commit";
     pub const GIT_MERGE_TO_BASE: &str = "git.merge_to_base";
     pub const GIT_PUSH: &str = "git.push";
+    pub const GIT_CREATE_PR: &str = "git.create_pr";
+    pub const GIT_PR_CHECKS: &str = "git.pr_checks";
+    pub const GIT_FEED_CI_TO_AGENT: &str = "git.feed_ci_to_agent";
 
     // 行内代码审阅批注与一键派发修复
     pub const REVIEW_ADD_ANNOTATION: &str = "review.add_annotation";
@@ -286,6 +289,9 @@ mod tests {
             methods::GIT_COMMIT,
             methods::GIT_MERGE_TO_BASE,
             methods::GIT_PUSH,
+            methods::GIT_CREATE_PR,
+            methods::GIT_PR_CHECKS,
+            methods::GIT_FEED_CI_TO_AGENT,
             methods::REVIEW_ADD_ANNOTATION,
             methods::REVIEW_LIST,
             methods::REVIEW_UPDATE,
@@ -300,7 +306,7 @@ mod tests {
             methods::EXTENSION_STATUS,
             methods::EXTENSION_TOGGLE,
         ];
-        assert_eq!(all_methods.len(), 34);
+        assert_eq!(all_methods.len(), 37);
         for m in all_methods {
             assert!(m.contains('.'));
         }

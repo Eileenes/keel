@@ -900,6 +900,134 @@ public struct GitDiffResponse: Codable, Hashable, Sendable {
     }
 }
 
+/// `git.create_pr` 创建 GitHub Pull Request 返回结果
+public struct PrCreateResult: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let branch: String
+    public let baseRef: String
+    public let prUrl: String
+    public let draft: Bool
+    public let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case branch
+        case baseRef = "base_ref"
+        case prUrl = "pr_url"
+        case draft
+        case title
+    }
+
+    public init(
+        worktreeId: String,
+        branch: String,
+        baseRef: String,
+        prUrl: String,
+        draft: Bool,
+        title: String
+    ) {
+        self.worktreeId = worktreeId
+        self.branch = branch
+        self.baseRef = baseRef
+        self.prUrl = prUrl
+        self.draft = draft
+        self.title = title
+    }
+}
+
+/// 单个 GitHub PR CI 检查项状态
+public struct CiCheckItem: Codable, Hashable, Sendable {
+    public let name: String
+    public let state: String
+    public let bucket: String
+    public let workflow: String?
+    public let link: String?
+
+    public init(
+        name: String,
+        state: String,
+        bucket: String,
+        workflow: String? = nil,
+        link: String? = nil
+    ) {
+        self.name = name
+        self.state = state
+        self.bucket = bucket
+        self.workflow = workflow
+        self.link = link
+    }
+}
+
+/// `git.pr_checks` 查询 GitHub PR CI 检查结果
+public struct PrChecksResult: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let branch: String
+    public let prUrl: String?
+    public let checks: [CiCheckItem]
+    public let failedCount: Int
+    public let passedCount: Int
+    public let pendingCount: Int
+    public let summary: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case branch
+        case prUrl = "pr_url"
+        case checks
+        case failedCount = "failed_count"
+        case passedCount = "passed_count"
+        case pendingCount = "pending_count"
+        case summary
+    }
+
+    public init(
+        worktreeId: String,
+        branch: String,
+        prUrl: String? = nil,
+        checks: [CiCheckItem],
+        failedCount: Int,
+        passedCount: Int,
+        pendingCount: Int,
+        summary: String
+    ) {
+        self.worktreeId = worktreeId
+        self.branch = branch
+        self.prUrl = prUrl
+        self.checks = checks
+        self.failedCount = failedCount
+        self.passedCount = passedCount
+        self.pendingCount = pendingCount
+        self.summary = summary
+    }
+}
+
+/// `git.feed_ci_to_agent` 回灌 CI 失败日志给 Agent 修复的结果
+public struct FeedCiResult: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let sessionId: String
+    public let failedChecks: [String]
+    public let promptSent: String
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case sessionId = "session_id"
+        case failedChecks = "failed_checks"
+        case promptSent = "prompt_sent"
+    }
+
+    public init(
+        worktreeId: String,
+        sessionId: String,
+        failedChecks: [String],
+        promptSent: String
+    ) {
+        self.worktreeId = worktreeId
+        self.sessionId = sessionId
+        self.failedChecks = failedChecks
+        self.promptSent = promptSent
+    }
+}
+
 /// 赛马对比中单个参赛 Agent 的实时状态与指标
 public struct RaceEntry: Codable, Hashable, Sendable {
     public let raceId: String
@@ -1088,6 +1216,9 @@ public enum RpcConstants {
         public static let gitCommit = "git.commit"
         public static let gitMergeToBase = "git.merge_to_base"
         public static let gitPush = "git.push"
+        public static let gitCreatePr = "git.create_pr"
+        public static let gitPrChecks = "git.pr_checks"
+        public static let gitFeedCiToAgent = "git.feed_ci_to_agent"
 
         public static let reviewAddAnnotation = "review.add_annotation"
         public static let reviewList = "review.list"

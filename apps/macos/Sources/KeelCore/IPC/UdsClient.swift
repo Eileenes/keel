@@ -438,6 +438,67 @@ public final class UdsClient: @unchecked Sendable {
         )
     }
 
+    /// 一键安全推送分支（`--force-with-lease`）并创建 GitHub PR
+    public func createPullRequest(
+        worktreeId: String,
+        title: String? = nil,
+        body: String? = nil,
+        draft: Bool = false,
+        pushFirst: Bool = true,
+        remote: String? = nil
+    ) async throws -> PrCreateResult {
+        var obj: [String: JSONValue] = [
+            "worktree_id": .string(worktreeId),
+            "draft": .bool(draft),
+            "push_first": .bool(pushFirst),
+        ]
+        if let title, !title.isEmpty {
+            obj["title"] = .string(title)
+        }
+        if let body, !body.isEmpty {
+            obj["body"] = .string(body)
+        }
+        if let remote, !remote.isEmpty {
+            obj["remote"] = .string(remote)
+        }
+        return try await callDecodable(
+            method: RpcConstants.Method.gitCreatePr,
+            params: .object(obj),
+            as: PrCreateResult.self
+        )
+    }
+
+    /// 查询当前分支关联 GitHub PR 的 CI 检查状态
+    public func prChecks(worktreeId: String) async throws -> PrChecksResult {
+        try await callDecodable(
+            method: RpcConstants.Method.gitPrChecks,
+            params: .object(["worktree_id": .string(worktreeId)]),
+            as: PrChecksResult.self
+        )
+    }
+
+    /// 拉取或传入 CI 失败日志并回灌给当前 Worktree 活跃 Agent 修复
+    public func feedCiToAgent(
+        worktreeId: String,
+        customFailureLog: String? = nil,
+        failedCheckNames: [String]? = nil
+    ) async throws -> FeedCiResult {
+        var obj: [String: JSONValue] = [
+            "worktree_id": .string(worktreeId),
+        ]
+        if let customFailureLog, !customFailureLog.isEmpty {
+            obj["custom_failure_log"] = .string(customFailureLog)
+        }
+        if let failedCheckNames, !failedCheckNames.isEmpty {
+            obj["failed_check_names"] = .array(failedCheckNames.map { .string($0) })
+        }
+        return try await callDecodable(
+            method: RpcConstants.Method.gitFeedCiToAgent,
+            params: .object(obj),
+            as: FeedCiResult.self
+        )
+    }
+
     public func spawnSession(worktreeId: String, agentKind: AgentKind, prompt: String? = nil) async throws -> Session {
         var obj: [String: JSONValue] = [
             "worktree_id": .string(worktreeId),

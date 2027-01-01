@@ -191,6 +191,9 @@ struct ProtocolModelsTests {
             RpcConstants.Method.gitCommit,
             RpcConstants.Method.gitMergeToBase,
             RpcConstants.Method.gitPush,
+            RpcConstants.Method.gitCreatePr,
+            RpcConstants.Method.gitPrChecks,
+            RpcConstants.Method.gitFeedCiToAgent,
             RpcConstants.Method.reviewAddAnnotation,
             RpcConstants.Method.reviewList,
             RpcConstants.Method.reviewUpdate,
@@ -205,8 +208,8 @@ struct ProtocolModelsTests {
             RpcConstants.Method.extensionStatus,
             RpcConstants.Method.extensionToggle,
         ]
-        #expect(allMethods.count == 34)
-        #expect(Set(allMethods).count == 34)
+        #expect(allMethods.count == 37)
+        #expect(Set(allMethods).count == 37)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -414,5 +417,86 @@ struct ProtocolModelsTests {
         let syncReencoded = try JSONEncoder().encode(syncResult)
         let syncReparsed = try JSONDecoder().decode(WorktreeSyncResult.self, from: syncReencoded)
         #expect(syncReparsed == syncResult)
+    }
+
+    @Test("PrCreateResult、PrChecksResult 与 FeedCiResult 编解码往返对齐")
+    func prAndCiModelsRoundtrip() throws {
+        let prJson = """
+        {
+          "worktree_id": "wt-pr-1",
+          "branch": "keel/feat-pr",
+          "base_ref": "main",
+          "pr_url": "https://github.com/keel-dev/keel/pull/42",
+          "draft": true,
+          "title": "feat: 支持一键创建 Draft PR"
+        }
+        """
+        let prRes = try JSONDecoder().decode(PrCreateResult.self, from: Data(prJson.utf8))
+        #expect(prRes.worktreeId == "wt-pr-1")
+        #expect(prRes.branch == "keel/feat-pr")
+        #expect(prRes.baseRef == "main")
+        #expect(prRes.prUrl == "https://github.com/keel-dev/keel/pull/42")
+        #expect(prRes.draft == true)
+        #expect(prRes.title == "feat: 支持一键创建 Draft PR")
+
+        let prReencoded = try JSONEncoder().encode(prRes)
+        let prReparsed = try JSONDecoder().decode(PrCreateResult.self, from: prReencoded)
+        #expect(prReparsed == prRes)
+
+        let checksJson = """
+        {
+          "worktree_id": "wt-pr-1",
+          "branch": "keel/feat-pr",
+          "pr_url": "https://github.com/keel-dev/keel/pull/42",
+          "checks": [
+            {
+              "name": "cargo-fmt",
+              "state": "SUCCESS",
+              "bucket": "pass",
+              "workflow": "CI",
+              "link": "https://github.com/keel-dev/keel/actions/runs/1"
+            },
+            {
+              "name": "cargo-test",
+              "state": "FAILURE",
+              "bucket": "fail",
+              "workflow": "CI",
+              "link": null
+            }
+          ],
+          "failed_count": 1,
+          "passed_count": 1,
+          "pending_count": 0,
+          "summary": "共 2 项检查：1 通过 / 1 失败 / 0 进行中"
+        }
+        """
+        let checksRes = try JSONDecoder().decode(PrChecksResult.self, from: Data(checksJson.utf8))
+        #expect(checksRes.worktreeId == "wt-pr-1")
+        #expect(checksRes.checks.count == 2)
+        #expect(checksRes.failedCount == 1)
+        #expect(checksRes.passedCount == 1)
+        #expect(checksRes.pendingCount == 0)
+        #expect(checksRes.checks[1].link == nil)
+
+        let checksReencoded = try JSONEncoder().encode(checksRes)
+        let checksReparsed = try JSONDecoder().decode(PrChecksResult.self, from: checksReencoded)
+        #expect(checksReparsed == checksRes)
+
+        let feedJson = """
+        {
+          "worktree_id": "wt-pr-1",
+          "session_id": "sess-1",
+          "failed_checks": ["cargo-test"],
+          "prompt_sent": "## Keel CI 失败自动修复指令\\n请修复 cargo-test"
+        }
+        """
+        let feedRes = try JSONDecoder().decode(FeedCiResult.self, from: Data(feedJson.utf8))
+        #expect(feedRes.worktreeId == "wt-pr-1")
+        #expect(feedRes.sessionId == "sess-1")
+        #expect(feedRes.failedChecks == ["cargo-test"])
+
+        let feedReencoded = try JSONEncoder().encode(feedRes)
+        let feedReparsed = try JSONDecoder().decode(FeedCiResult.self, from: feedReencoded)
+        #expect(feedReparsed == feedRes)
     }
 }

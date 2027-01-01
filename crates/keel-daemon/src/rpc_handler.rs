@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 34 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 37 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,8 +7,9 @@ use keel_protocol::rpc::{
     error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
 };
 use keel_protocol::{
-    AgentKind, AnnotationStatus, ConflictRadarReport, DiffSide, PermissionDecision, ProcessMetrics,
-    ReviewAnnotation, Session, SyncStrategy, Worktree, WorktreeStatus,
+    AgentKind, AnnotationStatus, CiCheckItem, ConflictRadarReport, DiffSide, FeedCiResult,
+    PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SyncStrategy, Worktree,
+    WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -572,6 +573,165 @@ async fn handle_method(
                     "remote": remote,
                     "branch": wt.branch,
                 }),
+                None,
+            ))
+        }
+        methods::GIT_CREATE_PR => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                body: Option<String>,
+                #[serde(default)]
+                draft: Option<bool>,
+                #[serde(default)]
+                push_first: Option<bool>,
+                #[serde(default)]
+                remote: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let remote = p
+                .remote
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("origin");
+            let pr_res = worktree_engine::create_pull_request(
+                &wt,
+                p.title.as_deref(),
+                p.body.as_deref(),
+                p.draft.unwrap_or(false),
+                p.push_first.unwrap_or(true),
+                remote,
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(pr_res).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::GIT_PR_CHECKS => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let checks_res = worktree_engine::fetch_pr_checks(&wt).map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(checks_res).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::GIT_FEED_CI_TO_AGENT => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                custom_failure_log: Option<String>,
+                #[serde(default)]
+                failed_check_names: Option<Vec<String>>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let session = core
+                .store
+                .get_latest_session_for_worktree(&p.worktree_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| {
+                    not_found_err(format!(
+                        "Worktree {} 没有可回灌的活跃会话",
+                        p.worktree_id
+                    ))
+                })?;
+
+            let custom_log = p
+                .custom_failure_log
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (pr_url, failed_items, log_excerpt) = if let Some(raw_log) = custom_log {
+                let items: Vec<CiCheckItem> = p
+                    .failed_check_names
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .map(|name| CiCheckItem {
+                        name,
+                        state: "FAILURE".to_string(),
+                        bucket: "fail".to_string(),
+                        workflow: None,
+                        link: None,
+                    })
+                    .collect();
+                (None, items, raw_log.to_string())
+            } else {
+                let checks_res = worktree_engine::fetch_pr_checks(&wt).map_err(wt_err_to_rpc)?;
+                let mut items: Vec<CiCheckItem> = checks_res
+                    .checks
+                    .into_iter()
+                    .filter(worktree_engine::is_ci_check_failed)
+                    .collect();
+                if items.is_empty() {
+                    if let Some(names) = p.failed_check_names {
+                        items = names
+                            .into_iter()
+                            .map(|name| name.trim().to_string())
+                            .filter(|name| !name.is_empty())
+                            .map(|name| CiCheckItem {
+                                name,
+                                state: "FAILURE".to_string(),
+                                bucket: "fail".to_string(),
+                                workflow: None,
+                                link: None,
+                            })
+                            .collect();
+                    }
+                }
+                if items.is_empty() {
+                    let msg = if checks_res.pr_url.is_none() {
+                        format!(
+                            "分支 `{}` 尚未关联 GitHub PR 且未提供 custom_failure_log，无法拉取 CI 失败日志",
+                            wt.branch
+                        )
+                    } else {
+                        "当前 PR 未检测到失败的 CI 检查项；如需手动回灌本地日志请传入 custom_failure_log"
+                            .to_string()
+                    };
+                    return Err(invalid_params_err(msg));
+                }
+                let excerpt = worktree_engine::fetch_failed_ci_log(&wt, 4000);
+                (checks_res.pr_url, items, excerpt)
+            };
+
+            let prompt_sent = worktree_engine::build_ci_fix_prompt(
+                &wt.branch,
+                pr_url.as_deref(),
+                &failed_items,
+                &log_excerpt,
+            );
+
+            // 复用与 review.dispatch_to_agent 一致的 Agent 会话输入注入路径
+            core.agent_tracker
+                .dispatch_prompt(&session.id, &prompt_sent)
+                .await
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+
+            let failed_checks: Vec<String> =
+                failed_items.into_iter().map(|item| item.name).collect();
+            let feed_res = FeedCiResult {
+                worktree_id: wt.id,
+                session_id: session.id,
+                failed_checks,
+                prompt_sent,
+            };
+            Ok((
+                serde_json::to_value(feed_res).map_err(|e| internal_err(e.to_string()))?,
                 None,
             ))
         }

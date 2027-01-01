@@ -153,6 +153,72 @@ pub struct WorktreeSyncResult {
     pub message: String,
 }
 
+/// `git.create_pr` 创建 GitHub Pull Request 返回结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCreateResult {
+    /// 目标 Worktree ID
+    pub worktree_id: String,
+    /// 源分支名称
+    pub branch: String,
+    /// 目标基准分支引用
+    pub base_ref: String,
+    /// 创建成功后的 PR 链接 URL
+    pub pr_url: String,
+    /// 是否为草稿 PR（Draft）
+    pub draft: bool,
+    /// PR 标题
+    pub title: String,
+}
+
+/// 单个 GitHub PR CI 检查项状态
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheckItem {
+    /// 检查项名称
+    pub name: String,
+    /// 原始检查状态（如 `SUCCESS`、`FAILURE`、`PENDING`）
+    pub state: String,
+    /// 归类状态桶（如 `pass`、`fail`、`pending`、`skipping`、`cancel`）
+    pub bucket: String,
+    /// 所属 Workflow 名称（可选）
+    pub workflow: Option<String>,
+    /// 检查详情链接（可选）
+    pub link: Option<String>,
+}
+
+/// `git.pr_checks` 查询 GitHub PR CI 检查结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrChecksResult {
+    /// 目标 Worktree ID
+    pub worktree_id: String,
+    /// 关联分支名称
+    pub branch: String,
+    /// 关联 PR 链接（若尚无 PR 则为 `None`）
+    pub pr_url: Option<String>,
+    /// 各 CI 检查项列表
+    pub checks: Vec<CiCheckItem>,
+    /// 失败检查项数量
+    pub failed_count: usize,
+    /// 通过检查项数量
+    pub passed_count: usize,
+    /// 进行中检查项数量
+    pub pending_count: usize,
+    /// 可读状态摘要
+    pub summary: String,
+}
+
+/// `git.feed_ci_to_agent` 回灌 CI 失败日志给 Agent 修复的结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedCiResult {
+    /// 目标 Worktree ID
+    pub worktree_id: String,
+    /// 接收指令的 Agent 会话 ID
+    pub session_id: String,
+    /// 本次回灌涉及的失败检查项名称列表
+    pub failed_checks: Vec<String>,
+    /// 实际写入会话输入的完整结构化修复提示词
+    pub prompt_sent: String,
+}
+
 /// 与 Worktree 绑定的 Agent 会话记录
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -796,5 +862,63 @@ post_create = "pnpm install"
         let merge_decoded: SyncStrategy =
             serde_json::from_str(&merge_strategy_json).expect("反序列化 SyncStrategy 失败");
         assert_eq!(merge_decoded, SyncStrategy::Merge);
+    }
+
+    #[test]
+    fn test_pr_and_ci_models_roundtrip() {
+        let pr_res = PrCreateResult {
+            worktree_id: "wt-pr-1".to_string(),
+            branch: "keel/feat-pr".to_string(),
+            base_ref: "main".to_string(),
+            pr_url: "https://github.com/keel-dev/keel/pull/42".to_string(),
+            draft: true,
+            title: "feat: 支持一键创建 GitHub PR".to_string(),
+        };
+        let pr_json = serde_json::to_string(&pr_res).expect("序列化 PrCreateResult 失败");
+        let pr_decoded: PrCreateResult =
+            serde_json::from_str(&pr_json).expect("反序列化 PrCreateResult 失败");
+        assert_eq!(pr_decoded, pr_res);
+
+        let checks_res = PrChecksResult {
+            worktree_id: "wt-pr-1".to_string(),
+            branch: "keel/feat-pr".to_string(),
+            pr_url: Some("https://github.com/keel-dev/keel/pull/42".to_string()),
+            checks: vec![
+                CiCheckItem {
+                    name: "cargo-fmt".to_string(),
+                    state: "SUCCESS".to_string(),
+                    bucket: "pass".to_string(),
+                    workflow: Some("CI".to_string()),
+                    link: Some("https://github.com/keel-dev/keel/actions/runs/1".to_string()),
+                },
+                CiCheckItem {
+                    name: "cargo-test".to_string(),
+                    state: "FAILURE".to_string(),
+                    bucket: "fail".to_string(),
+                    workflow: Some("CI".to_string()),
+                    link: None,
+                },
+            ],
+            failed_count: 1,
+            passed_count: 1,
+            pending_count: 0,
+            summary: "共 2 项检查：1 通过 / 1 失败 / 0 进行中".to_string(),
+        };
+        let checks_json =
+            serde_json::to_string(&checks_res).expect("序列化 PrChecksResult 失败");
+        let checks_decoded: PrChecksResult =
+            serde_json::from_str(&checks_json).expect("反序列化 PrChecksResult 失败");
+        assert_eq!(checks_decoded, checks_res);
+
+        let feed_res = FeedCiResult {
+            worktree_id: "wt-pr-1".to_string(),
+            session_id: "sess-1".to_string(),
+            failed_checks: vec!["cargo-test".to_string()],
+            prompt_sent: "请修复失败检查项 cargo-test".to_string(),
+        };
+        let feed_json = serde_json::to_string(&feed_res).expect("序列化 FeedCiResult 失败");
+        let feed_decoded: FeedCiResult =
+            serde_json::from_str(&feed_json).expect("反序列化 FeedCiResult 失败");
+        assert_eq!(feed_decoded, feed_res);
     }
 }

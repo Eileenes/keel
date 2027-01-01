@@ -296,6 +296,50 @@ export interface WorktreeSyncResult {
   message: string;
 }
 
+/** git.commit 返回体 */
+export interface GitCommitResult {
+  commit_hash: string;
+}
+
+/** git.create_pr 创建 GitHub PR 返回体 */
+export interface PrCreateResult {
+  worktree_id: string;
+  branch: string;
+  base_ref: string;
+  pr_url: string;
+  draft: boolean;
+  title: string;
+}
+
+/** 单个 GitHub PR CI 检查项状态 */
+export interface CiCheckItem {
+  name: string;
+  state: string;
+  bucket: string;
+  workflow: string | null;
+  link: string | null;
+}
+
+/** git.pr_checks 查询 PR CI 检查状态返回体 */
+export interface PrChecksResult {
+  worktree_id: string;
+  branch: string;
+  pr_url: string | null;
+  checks: CiCheckItem[];
+  failed_count: number;
+  passed_count: number;
+  pending_count: number;
+  summary: string;
+}
+
+/** git.feed_ci_to_agent 回灌 CI 失败日志给 Agent 修复返回体 */
+export interface FeedCiResult {
+  worktree_id: string;
+  session_id: string;
+  failed_checks: string[];
+  prompt_sent: string;
+}
+
 /** 前端主导航视图标识 */
 export type ViewTab = 'kanban' | 'diff' | 'race';
 
