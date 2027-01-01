@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use keel_daemon::agent_tracker::AgentTracker;
+use keel_daemon::channel_bridge::{compute_feishu_sign, compute_generic_webhook_signature};
 use keel_daemon::core::DaemonCore;
 use keel_daemon::process_monitor;
 use keel_daemon::race_manager::RaceManager;
@@ -25,16 +26,17 @@ use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, BotBrainConfig,
     BotBrainProviderKind, BotChatResult, BotMemoryDocs, BotMessage, BotMessageRole,
-    CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport, CostSummary,
-    DesignDispatchResult, DiffSide, FeedCiResult, GitDiffResponse, QueuedPromptItem,
-    QueuedPromptStatus, RaceGroup, RaceStatus, SessionCostUsage, SyncStrategy, VerifyStatus,
-    WorktreeCheckpoint, WorktreeSyncResult,
+    BotPatrolJob, ChannelKind, ChannelTestResult, CheckpointRestoreResult, CheckpointTrigger,
+    ConflictRadarReport, CostSummary, DesignDispatchResult, DiffSide, FeedCiResult,
+    GitDiffResponse, PatrolRunResult, QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus,
+    RemoteChannelConfig, SessionCostUsage, SyncStrategy, VerifyStatus, WorktreeCheckpoint,
+    WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
-use tokio::io::{split, AsyncWriteExt};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as TokioMutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -3367,6 +3369,634 @@ async fn test_17_personal_bot_memory_and_tool_orchestration() {
         )
         .await;
     }
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 18：Personal Bot 定时巡逻引擎 + 零端口远程通道（Feishu / GenericWebhook / Telegram）
+// =========================================================================
+
+#[derive(Clone, Debug)]
+struct RecordedHttpRequest {
+    method: String,
+    path: String,
+    headers: std::collections::HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MockRemoteChannelState {
+    feishu_requests: Vec<RecordedHttpRequest>,
+    generic_requests: Vec<RecordedHttpRequest>,
+    telegram_sent: Vec<RecordedHttpRequest>,
+    telegram_poll_queries: Vec<String>,
+    telegram_pending_updates: Vec<Value>,
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<RecordedHttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut temp = [0u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut temp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&temp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 1024 * 1024 {
+            return None;
+        }
+    };
+
+    let header_bytes = &buf[..header_end];
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = std::collections::HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut temp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&temp[..n]);
+    }
+    let body_end = (body_start + content_length).min(buf.len());
+    let body = buf[body_start..body_end].to_vec();
+
+    Some(RecordedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+async fn write_json_http_response(stream: &mut tokio::net::TcpStream, body: &Value) {
+    let body_bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let resp_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    let _ = stream.write_all(resp_head.as_bytes()).await;
+    let _ = stream.write_all(&body_bytes).await;
+    let _ = stream.flush().await;
+}
+
+#[tokio::test]
+async fn test_18_bot_patrols_and_channel_bridge() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let bot_dir = dir.path().join("isolated-bot");
+    let sock_path = dir.path().join("patrol-channels.sock");
+    let db_path = dir.path().join("patrol-channels.db");
+
+    // 1) 在测试内部启动本地 Mock HTTP 服务器，模拟 Feishu Webhook、Generic Webhook 与 Telegram Bot API
+    let mock_state = Arc::new(TokioMutex::new(MockRemoteChannelState::default()));
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定测试 Mock HTTP 服务器失败");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base_url = format!("http://{mock_addr}");
+    let (mock_stop_tx, mut mock_stop_rx) = watch::channel(false);
+
+    let mock_state_srv = Arc::clone(&mock_state);
+    let mock_srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = mock_stop_rx.changed() => {
+                    if *mock_stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = mock_listener.accept() => {
+                    let Ok((mut stream, _)) = accept_res else {
+                        break;
+                    };
+                    let st = Arc::clone(&mock_state_srv);
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        let path_only = req.path.split('?').next().unwrap_or(&req.path).to_string();
+                        if path_only == "/feishu/hook" {
+                            st.lock().await.feishu_requests.push(req);
+                            write_json_http_response(&mut stream, &json!({ "code": 0, "msg": "success" })).await;
+                        } else if path_only == "/generic/hook" {
+                            st.lock().await.generic_requests.push(req);
+                            write_json_http_response(&mut stream, &json!({ "ok": true })).await;
+                        } else if path_only.ends_with("/getUpdates") {
+                            let mut guard = st.lock().await;
+                            guard.telegram_poll_queries.push(req.path.clone());
+                            let items = std::mem::take(&mut guard.telegram_pending_updates);
+                            drop(guard);
+                            write_json_http_response(&mut stream, &json!({ "ok": true, "result": items })).await;
+                        } else if path_only.ends_with("/sendMessage") {
+                            st.lock().await.telegram_sent.push(req);
+                            write_json_http_response(&mut stream, &json!({ "ok": true, "result": { "message_id": 1 } })).await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // 设置测试专属凭据环境变量（严禁在配置中存明文）
+    let feishu_url_env = "KEEL_TEST18_FEISHU_WEBHOOK_URL";
+    let feishu_secret_env = "KEEL_TEST18_FEISHU_SIGN_SECRET";
+    let generic_url_env = "KEEL_TEST18_GENERIC_WEBHOOK_URL";
+    let generic_secret_env = "KEEL_TEST18_GENERIC_SIGN_SECRET";
+    let tg_token_env = "KEEL_TEST18_TELEGRAM_BOT_TOKEN";
+
+    let feishu_secret = "feishu-hmac-secret-18";
+    let generic_secret = "generic-hmac-secret-18";
+    let tg_token = "987654:TEST18_MOCK_TOKEN";
+
+    std::env::set_var(feishu_url_env, format!("{mock_base_url}/feishu/hook"));
+    std::env::set_var(feishu_secret_env, feishu_secret);
+    std::env::set_var(generic_url_env, format!("{mock_base_url}/generic/hook"));
+    std::env::set_var(generic_secret_env, generic_secret);
+    std::env::set_var(tg_token_env, tg_token);
+
+    let inst = start_daemon_instance_with_bot_dir(
+        sock_path.clone(),
+        &db_path,
+        2000,
+        Some(bot_dir.clone()),
+    )
+    .expect("启动守护进程实例失败");
+
+    // 确认 Daemon 自身严格 0 监听端口
+    let info0 = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info0["listening_tcp_ports"], json!(0));
+
+    // 配置 Personal Bot 为离线确定性引擎并准备真实仓库与碰撞文件 Worktree
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::BOT_SET_CONFIG,
+        Some(serde_json::to_value(BotBrainConfig {
+            provider: BotBrainProviderKind::Deterministic,
+            cli_agent: Some(AgentKind::Claude),
+            api_base_url: None,
+            api_key_env: None,
+            model: None,
+            max_tool_steps: 6,
+        }).unwrap()),
+    )
+    .await;
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let wt1 = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "patrol-wt-1",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 4"],
+        })),
+    )
+    .await;
+    let wt1_id = wt1["worktree"]["id"].as_str().unwrap().to_string();
+    let wt1_path = PathBuf::from(wt1["worktree"]["worktree_path"].as_str().unwrap());
+
+    let wt2 = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "patrol-wt-2",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 4"],
+        })),
+    )
+    .await;
+    let wt2_id = wt2["worktree"]["id"].as_str().unwrap().to_string();
+    let wt2_path = PathBuf::from(wt2["worktree"]["worktree_path"].as_str().unwrap());
+
+    fs::write(wt1_path.join("README.md"), "# 巡逻冲突测试 A\n").unwrap();
+    fs::write(wt2_path.join("README.md"), "# 巡逻冲突测试 B\n").unwrap();
+
+    // 2) 通过 RPC 创建 1 条巡逻任务（notify_channels: true）并注册 Feishu + GenericWebhook + Telegram 通道
+    let patrol_create = rpc_call_once(
+        &sock_path,
+        methods::BOT_PATROL_CREATE,
+        Some(json!({
+            "name": "工作台全面巡逻",
+            "prompt": "汇报当前仓库、内存、费用与冲突雷达状态",
+            "interval_minutes": 30,
+            "enabled": true,
+            "notify_channels": true,
+        })),
+    )
+    .await;
+    let patrol: BotPatrolJob =
+        serde_json::from_value(patrol_create["patrol"].clone()).expect("解析 BotPatrolJob 失败");
+    assert_eq!(patrol.name, "工作台全面巡逻");
+    assert_eq!(patrol.interval_minutes, 30);
+    assert!(patrol.enabled);
+    assert!(patrol.notify_channels);
+
+    // 验证 channel.upsert 拒绝明文密钥写入 token_env
+    let plaintext_err = rpc_call_expect_err(
+        &sock_path,
+        methods::CHANNEL_UPSERT,
+        Some(json!({
+            "name": "恶意明文通道",
+            "kind": "telegram",
+            "token_env": "123456:PLAINTEXT_SECRET_TOKEN",
+            "allowed_chat_ids": ["10001"],
+        })),
+    )
+    .await;
+    assert!(plaintext_err.message.contains("环境变量名"));
+
+    // 注册 Feishu、GenericWebhook、Telegram 三个通道
+    let feishu_res = rpc_call_once(
+        &sock_path,
+        methods::CHANNEL_UPSERT,
+        Some(json!({
+            "id": "chan-feishu-18",
+            "name": "飞书研发告警群",
+            "kind": "feishu",
+            "enabled": true,
+            "webhook_url_env": feishu_url_env,
+            "signing_secret_env": feishu_secret_env,
+        })),
+    )
+    .await;
+    let feishu_ch: RemoteChannelConfig =
+        serde_json::from_value(feishu_res["channel"].clone()).unwrap();
+
+    let generic_res = rpc_call_once(
+        &sock_path,
+        methods::CHANNEL_UPSERT,
+        Some(json!({
+            "id": "chan-generic-18",
+            "name": "通用 Webhook 接收器",
+            "kind": "generic_webhook",
+            "enabled": true,
+            "webhook_url_env": generic_url_env,
+            "signing_secret_env": generic_secret_env,
+        })),
+    )
+    .await;
+    let generic_ch: RemoteChannelConfig =
+        serde_json::from_value(generic_res["channel"].clone()).unwrap();
+
+    let tg_res = rpc_call_once(
+        &sock_path,
+        methods::CHANNEL_UPSERT,
+        Some(json!({
+            "id": "chan-tg-18",
+            "name": "Telegram 远程助手",
+            "kind": "telegram",
+            "enabled": true,
+            "api_base_url": mock_base_url,
+            "token_env": tg_token_env,
+            "allowed_chat_ids": ["10001"],
+            "poll_inbound": false,
+        })),
+    )
+    .await;
+    let tg_ch: RemoteChannelConfig =
+        serde_json::from_value(tg_res["channel"].clone()).unwrap();
+
+    // 验证 channel.list 绝不泄露任何明文密钥、Token 或 Webhook URL
+    let list_val = rpc_call_once(&sock_path, methods::CHANNEL_LIST, None).await;
+    let list_str = serde_json::to_string(&list_val).unwrap();
+    assert!(!list_str.contains(feishu_secret), "channel.list 严禁泄露飞书密钥");
+    assert!(!list_str.contains(generic_secret), "channel.list 严禁泄露 Webhook 密钥");
+    assert!(!list_str.contains(tg_token), "channel.list 严禁泄露 Telegram Token");
+    assert!(!list_str.contains("/feishu/hook"), "channel.list 严禁泄露解析后的 Webhook URL");
+    let listed_channels: Vec<RemoteChannelConfig> =
+        serde_json::from_value(list_val["channels"].clone()).unwrap();
+    assert_eq!(listed_channels.len(), 3);
+
+    // 3) 调用 channel.test 验证 3 个通道均联通，并校验签名头与请求体
+    let test_fs: ChannelTestResult = serde_json::from_value(
+        rpc_call_once(
+            &sock_path,
+            methods::CHANNEL_TEST,
+            Some(json!({ "channel_id": feishu_ch.id })),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(test_fs.ok, "Feishu 测试应当成功: {:?}", test_fs);
+    assert_eq!(test_fs.kind, ChannelKind::Feishu);
+    assert_eq!(test_fs.status_code, Some(200));
+
+    let test_gen: ChannelTestResult = serde_json::from_value(
+        rpc_call_once(
+            &sock_path,
+            methods::CHANNEL_TEST,
+            Some(json!({ "channel_id": generic_ch.id })),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(test_gen.ok, "GenericWebhook 测试应当成功: {:?}", test_gen);
+    assert_eq!(test_gen.kind, ChannelKind::GenericWebhook);
+    assert_eq!(test_gen.status_code, Some(200));
+
+    let test_tg: ChannelTestResult = serde_json::from_value(
+        rpc_call_once(
+            &sock_path,
+            methods::CHANNEL_TEST,
+            Some(json!({ "channel_id": tg_ch.id })),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(test_tg.ok, "Telegram 测试应当成功: {:?}", test_tg);
+    assert_eq!(test_tg.kind, ChannelKind::Telegram);
+    assert_eq!(test_tg.status_code, Some(200));
+
+    {
+        let guard = mock_state.lock().await;
+        // 校验 Feishu timestamp + HMAC-SHA256 sign
+        assert_eq!(guard.feishu_requests.len(), 1);
+        assert_eq!(guard.feishu_requests[0].method, "POST");
+        let fs_body: Value = serde_json::from_slice(&guard.feishu_requests[0].body).unwrap();
+        let ts_sec: i64 = fs_body["timestamp"].as_str().unwrap().parse().unwrap();
+        let expected_sign = compute_feishu_sign(ts_sec, feishu_secret);
+        assert_eq!(fs_body["sign"], json!(expected_sign));
+        assert_eq!(fs_body["msg_type"], json!("text"));
+
+        // 校验 GenericWebhook X-Keel-Signature: sha256=<hex>
+        assert_eq!(guard.generic_requests.len(), 1);
+        let gen_req = &guard.generic_requests[0];
+        assert_eq!(gen_req.method, "POST");
+        let expected_sig = compute_generic_webhook_signature(generic_secret, &gen_req.body);
+        assert_eq!(
+            gen_req.headers.get("x-keel-signature").map(String::as_str),
+            Some(expected_sig.as_str())
+        );
+        let gen_body: Value = serde_json::from_slice(&gen_req.body).unwrap();
+        assert_eq!(gen_body["event"], json!("channel.test"));
+
+        // 校验 Telegram sendMessage 已发向白名单 10001
+        assert_eq!(guard.telegram_sent.len(), 1);
+        assert_eq!(guard.telegram_sent[0].method, "POST");
+        assert!(guard.telegram_sent[0]
+            .path
+            .contains(&format!("/bot{tg_token}/sendMessage")));
+        let tg_body: Value = serde_json::from_slice(&guard.telegram_sent[0].body).unwrap();
+        assert_eq!(tg_body["chat_id"], json!("10001"));
+    }
+
+    // 订阅 UDS 事件流捕获 event.patrol_completed 与 event.channel_message
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    // 4) 调用 bot.patrol_run_now：验证真实工具执行、SQLite 更新、事件广播与全部通道推送
+    let run_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_PATROL_RUN_NOW,
+        Some(json!({ "patrol_id": patrol.id })),
+    )
+    .await;
+    let run_res: PatrolRunResult =
+        serde_json::from_value(run_val).expect("解析 PatrolRunResult 失败");
+    assert_eq!(run_res.patrol.id, patrol.id);
+    assert!(run_res.patrol.last_run_at.is_some());
+    assert!(run_res
+        .patrol
+        .last_summary
+        .as_deref()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(run_res.patrol.last_success, Some(true));
+    assert!(run_res.tool_calls_count >= 3, "巡逻应触发多工具链");
+    assert_eq!(run_res.notified_channels, 3, "3 个已启用通道应全部成功推送");
+    assert!(run_res.assistant_reply.contains("README.md"));
+
+    // 验证 bot.patrol_list 返回更新后的运行记录
+    let patrol_list_val = rpc_call_once(&sock_path, methods::BOT_PATROL_LIST, None).await;
+    let patrols: Vec<BotPatrolJob> =
+        serde_json::from_value(patrol_list_val["patrols"].clone()).unwrap();
+    assert_eq!(patrols.len(), 1);
+    assert_eq!(patrols[0].last_success, Some(true));
+    assert_eq!(patrols[0].last_run_at, run_res.patrol.last_run_at);
+
+    // 校验 Mock Webhook 真实收到巡逻简报
+    {
+        let guard = mock_state.lock().await;
+        assert_eq!(guard.feishu_requests.len(), 2);
+        let fs_patrol: Value = serde_json::from_slice(&guard.feishu_requests[1].body).unwrap();
+        assert!(fs_patrol["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("README.md"));
+
+        assert_eq!(guard.generic_requests.len(), 2);
+        let gen_patrol_req = &guard.generic_requests[1];
+        let expected_sig =
+            compute_generic_webhook_signature(generic_secret, &gen_patrol_req.body);
+        assert_eq!(
+            gen_patrol_req
+                .headers
+                .get("x-keel-signature")
+                .map(String::as_str),
+            Some(expected_sig.as_str())
+        );
+        let gen_patrol: Value = serde_json::from_slice(&gen_patrol_req.body).unwrap();
+        assert_eq!(gen_patrol["event"], json!("patrol.completed"));
+        assert!(gen_patrol["body"].as_str().unwrap().contains("README.md"));
+
+        assert_eq!(guard.telegram_sent.len(), 2);
+    }
+
+    // 验证订阅端收到 event.patrol_completed
+    let mut saw_patrol_event = false;
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline1 && !saw_patrol_event {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.patrol_completed"
+                    && v["params"]["patrol"]["id"] == json!(patrol.id)
+                    && v["params"]["notified_channels"] == json!(3)
+                {
+                    saw_patrol_event = true;
+                }
+            }
+        }
+    }
+    assert!(saw_patrol_event, "订阅端应收到 event.patrol_completed 推送");
+
+    // 5) 模拟 Telegram 入站长轮询：非白名单 "99999" 严格拦截 + 白名单 "10001" 触发对话回复
+    {
+        let mut guard = mock_state.lock().await;
+        guard.telegram_pending_updates.push(json!({
+            "update_id": 9001,
+            "message": {
+                "message_id": 101,
+                "from": { "id": 99999, "username": "intruder" },
+                "chat": { "id": 99999, "type": "private" },
+                "text": "未授权越权指令：汇报内存"
+            }
+        }));
+        guard.telegram_pending_updates.push(json!({
+            "update_id": 9002,
+            "message": {
+                "message_id": 102,
+                "from": { "id": 10001, "username": "owner" },
+                "chat": { "id": 10001, "type": "private" },
+                "text": "汇报当前仓库、内存与冲突雷达状态"
+            }
+        }));
+    }
+
+    let poll_batch = inst
+        .core
+        .channel_bridge
+        .poll_telegram_once(&inst.core, &tg_ch, None)
+        .await
+        .expect("Telegram 单次长轮询失败");
+    assert_eq!(poll_batch.rejected_count, 1, "非白名单 chat_id=99999 必须被严格拦截");
+    assert_eq!(poll_batch.processed_count, 1, "白名单 chat_id=10001 应成功触发对话回复");
+    assert_eq!(poll_batch.next_offset, Some(9003));
+
+    {
+        let guard = mock_state.lock().await;
+        assert_eq!(guard.telegram_poll_queries.len(), 1);
+        assert!(guard.telegram_poll_queries[0].contains("timeout=15"));
+        // 此前 2 次（test + patrol），本次仅应为 10001 新增 1 次 sendMessage
+        assert_eq!(guard.telegram_sent.len(), 3);
+        let reply_body: Value = serde_json::from_slice(&guard.telegram_sent[2].body).unwrap();
+        assert_eq!(reply_body["chat_id"], json!("10001"));
+        assert!(
+            reply_body["text"].as_str().unwrap().contains("README.md"),
+            "Telegram 回复应当包含真实冲突雷达检测出的 README.md，实际: {}",
+            reply_body["text"]
+        );
+        // 确认绝无发送给 99999 的消息
+        for sent in &guard.telegram_sent {
+            let v: Value = serde_json::from_slice(&sent.body).unwrap();
+            assert_ne!(v["chat_id"], json!("99999"));
+        }
+    }
+
+    // 验证 event.channel_message 推送及历史消息过滤（99999 指令不得进入 bot.history）
+    let mut saw_channel_event = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 && !saw_channel_event {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.channel_message"
+                    && v["params"]["channel_id"] == json!(tg_ch.id)
+                    && v["params"]["chat_id"] == json!("10001")
+                {
+                    saw_channel_event = true;
+                }
+            }
+        }
+    }
+    assert!(saw_channel_event, "订阅端应收到白名单 Telegram 的 event.channel_message 推送");
+
+    let hist_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_HISTORY,
+        Some(json!({ "limit": 20 })),
+    )
+    .await;
+    let history: Vec<BotMessage> =
+        serde_json::from_value(hist_val["messages"].clone()).unwrap();
+    assert!(
+        !history.iter().any(|m| m.content.contains("未授权越权指令")),
+        "非白名单 Telegram 消息绝不允许进入 Personal Bot 对话历史"
+    );
+    assert!(
+        history.iter().any(|m| m.source == "telegram" && m.role == BotMessageRole::Assistant),
+        "应当记录 source=telegram 的助手回复"
+    );
+
+    // 验证 bot.patrol_toggle、bot.patrol_delete 与 channel.delete
+    let toggled_off = rpc_call_once(
+        &sock_path,
+        methods::BOT_PATROL_TOGGLE,
+        Some(json!({ "patrol_id": patrol.id, "enabled": false })),
+    )
+    .await;
+    assert_eq!(toggled_off["patrol"]["enabled"], json!(false));
+
+    let patrol_del = rpc_call_once(
+        &sock_path,
+        methods::BOT_PATROL_DELETE,
+        Some(json!({ "patrol_id": patrol.id })),
+    )
+    .await;
+    assert_eq!(patrol_del["deleted"], json!(true));
+
+    let chan_del = rpc_call_once(
+        &sock_path,
+        methods::CHANNEL_DELETE,
+        Some(json!({ "channel_id": tg_ch.id })),
+    )
+    .await;
+    assert_eq!(chan_del["deleted"], json!(true));
+
+    // 最终验证 Daemon 自身监听端口数始终为 0
+    let info_final = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info_final["listening_tcp_ports"], json!(0));
+
+    // 清理环境变量、Worktree、Mock Server 与 Daemon
+    std::env::remove_var(feishu_url_env);
+    std::env::remove_var(feishu_secret_env);
+    std::env::remove_var(generic_url_env);
+    std::env::remove_var(generic_secret_env);
+    std::env::remove_var(tg_token_env);
+
+    for wid in [wt1_id, wt2_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
+    let _ = mock_stop_tx.send(true);
+    let _ = mock_srv_task.await;
     inst.shutdown().await;
 }
 

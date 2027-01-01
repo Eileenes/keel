@@ -18,9 +18,10 @@ use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
     AgentKind, AvailableAgentInfo, BotBrainConfig, BotBrainProviderKind, BotChatResult,
-    BotMemoryDocs, BotMessage, BotMessageRole, CheckpointRestoreResult, CheckpointTrigger,
-    ConflictRadarReport, CostSource, CostSummary, FeedCiResult, GitDiffLineKind, GitDiffResponse,
-    PrChecksResult, PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeCheckpoint,
+    BotMemoryDocs, BotMessage, BotMessageRole, BotPatrolJob, ChannelKind, ChannelTestResult,
+    CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport, CostSource, CostSummary,
+    FeedCiResult, GitDiffLineKind, GitDiffResponse, PatrolRunResult, PrChecksResult,
+    PrCreateResult, QueuedPromptItem, RemoteChannelConfig, SyncStrategy, WorktreeCheckpoint,
     WorktreeSyncResult,
 };
 use serde_json::{json, Value};
@@ -122,10 +123,15 @@ enum Commands {
         #[command(subcommand)]
         action: DesignAction,
     },
-    /// Personal Bot 持久身份记忆、大脑配置与协调对话（chat / history / memory / soul / config）
+    /// Personal Bot 持久身份记忆、大脑配置、协调对话与定时巡逻（chat / history / memory / soul / config / patrol）
     Bot {
         #[command(subcommand)]
         action: BotAction,
+    },
+    /// 管理零端口远程消息通道（add / ls / test / rm）
+    Channel {
+        #[command(subcommand)]
+        action: ChannelAction,
     },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
@@ -514,6 +520,115 @@ enum BotAction {
         /// 单轮最大工具步数
         #[arg(long)]
         max_tool_steps: Option<u32>,
+    },
+    /// 管理 Personal Bot 定时巡逻任务（create / ls / run / toggle / rm）
+    Patrol {
+        #[command(subcommand)]
+        action: PatrolAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PatrolAction {
+    /// 创建一条定时巡逻任务
+    Create {
+        /// 巡逻任务名称
+        name: String,
+        /// 巡逻执行时发送给 Personal Bot 的自然语言指令
+        #[arg(long)]
+        prompt: String,
+        /// 巡逻间隔（分钟，默认 30）
+        #[arg(long, default_value_t = 30)]
+        interval: u32,
+        /// 巡逻完成后是否将简报推送至所有已启用的远程通道
+        #[arg(long)]
+        notify: bool,
+    },
+    /// 列出全部定时巡逻任务
+    Ls,
+    /// 立即手动执行一次指定巡逻任务
+    Run {
+        /// 巡逻任务 ID
+        id: String,
+    },
+    /// 启用或暂停指定定时巡逻任务
+    Toggle {
+        /// 巡逻任务 ID
+        id: String,
+        /// 是否启用（true / false）
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// 删除指定定时巡逻任务
+    Rm {
+        /// 巡逻任务 ID
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliChannelKind {
+    Telegram,
+    Feishu,
+    #[value(name = "generic_webhook", alias = "generic-webhook")]
+    GenericWebhook,
+}
+
+impl From<CliChannelKind> for ChannelKind {
+    fn from(value: CliChannelKind) -> Self {
+        match value {
+            CliChannelKind::Telegram => ChannelKind::Telegram,
+            CliChannelKind::Feishu => ChannelKind::Feishu,
+            CliChannelKind::GenericWebhook => ChannelKind::GenericWebhook,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ChannelAction {
+    /// 新增或更新远程消息通道（仅保存环境变量名，绝不存储明文密钥）
+    Add {
+        /// 通道展示名称
+        name: String,
+        /// 通道协议类型（telegram | feishu | generic_webhook）
+        #[arg(long, value_enum)]
+        kind: CliChannelKind,
+        /// 可选显式通道 ID（传入已有 ID 可幂等更新）
+        #[arg(long)]
+        id: Option<String>,
+        /// 可选 API 基础地址或自定义测试目标 URL
+        #[arg(long = "api-base")]
+        api_base: Option<String>,
+        /// 读取 Bot Token 的环境变量名
+        #[arg(long = "token-env")]
+        token_env: Option<String>,
+        /// 读取 Webhook URL 的环境变量名
+        #[arg(long = "webhook-env")]
+        webhook_env: Option<String>,
+        /// 读取签名密钥的环境变量名
+        #[arg(long = "secret-env")]
+        secret_env: Option<String>,
+        /// 逗号分隔 Telegram 允许双向对话的 chat_id 白名单
+        #[arg(long = "chat-ids", value_delimiter = ',')]
+        chat_ids: Vec<String>,
+        /// 启用 Telegram 零端口出站长轮询（getUpdates）
+        #[arg(long)]
+        poll: bool,
+        /// 添加时暂不启用通道
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// 列出全部已配置远程通道（仅展示环境变量名，绝无明文密钥）
+    Ls,
+    /// 测试指定远程通道出站连通性
+    Test {
+        /// 通道 ID
+        id: String,
+    },
+    /// 删除指定远程通道
+    Rm {
+        /// 通道 ID
+        id: String,
     },
 }
 
@@ -1281,6 +1396,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
             DesignAction::Off => cmd_design_off(socket_path).await,
         },
         Commands::Bot { action } => cmd_bot(socket_path, action).await,
+        Commands::Channel { action } => cmd_channel(socket_path, action).await,
         Commands::Memory => cmd_memory(socket_path).await,
         Commands::Cost => cmd_cost(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
@@ -1830,6 +1946,263 @@ async fn cmd_bot(socket_path: &Path, action: BotAction) -> Result<(), String> {
             print_bot_config(&cfg);
             Ok(())
         }
+        BotAction::Patrol { action } => cmd_patrol(socket_path, action).await,
+    }
+}
+
+async fn cmd_patrol(socket_path: &Path, action: PatrolAction) -> Result<(), String> {
+    match action {
+        PatrolAction::Create {
+            name,
+            prompt,
+            interval,
+            notify,
+        } => {
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_PATROL_CREATE,
+                Some(json!({
+                    "name": name,
+                    "prompt": prompt,
+                    "interval_minutes": interval,
+                    "enabled": true,
+                    "notify_channels": notify,
+                })),
+            )
+            .await?;
+            let patrol: BotPatrolJob = serde_json::from_value(res["patrol"].clone())
+                .map_err(|e| format!("解析 BotPatrolJob 失败: {e}"))?;
+            println!(
+                "已创建定时巡逻任务:\n  id               : {}\n  name             : {}\n  interval_minutes : {}\n  enabled          : {}\n  notify_channels  : {}\n  prompt           : {}",
+                patrol.id,
+                patrol.name,
+                patrol.interval_minutes,
+                patrol.enabled,
+                patrol.notify_channels,
+                patrol.prompt
+            );
+            Ok(())
+        }
+        PatrolAction::Ls => {
+            let res = rpc_call(socket_path, methods::BOT_PATROL_LIST, None).await?;
+            let patrols: Vec<BotPatrolJob> = serde_json::from_value(res["patrols"].clone())
+                .map_err(|e| format!("解析巡逻列表失败: {e}"))?;
+            if patrols.is_empty() {
+                println!("暂无定时巡逻任务。");
+                return Ok(());
+            }
+            println!(
+                "{:<40} {:<18} {:<8} {:<8} {:<8} {:<10} 最近摘要",
+                "PATROL_ID", "名称", "间隔(m)", "启用", "推送", "上次结果"
+            );
+            for p in patrols {
+                let status = match p.last_success {
+                    Some(true) => "成功",
+                    Some(false) => "失败",
+                    None => "未执行",
+                };
+                println!(
+                    "{:<40} {:<18} {:<8} {:<8} {:<8} {:<10} {}",
+                    p.id,
+                    p.name,
+                    p.interval_minutes,
+                    if p.enabled { "是" } else { "否" },
+                    if p.notify_channels { "是" } else { "否" },
+                    status,
+                    p.last_summary.as_deref().unwrap_or("-"),
+                );
+            }
+            Ok(())
+        }
+        PatrolAction::Run { id } => {
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_PATROL_RUN_NOW,
+                Some(json!({ "patrol_id": id })),
+            )
+            .await?;
+            let run: PatrolRunResult = serde_json::from_value(res)
+                .map_err(|e| format!("解析 PatrolRunResult 失败: {e}"))?;
+            println!(
+                "=== 巡逻任务执行完成: {} ({}) ===",
+                run.patrol.name, run.patrol.id
+            );
+            println!("  执行成功       : {}", run.patrol.last_success.unwrap_or(false));
+            println!("  调度工具次数   : {}", run.tool_calls_count);
+            println!("  已推送通道数   : {}", run.notified_channels);
+            println!("  耗时           : {}ms", run.duration_ms);
+            println!("\n{}", run.assistant_reply);
+            Ok(())
+        }
+        PatrolAction::Toggle { id, enabled } => {
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_PATROL_TOGGLE,
+                Some(json!({
+                    "patrol_id": id,
+                    "enabled": enabled,
+                })),
+            )
+            .await?;
+            let patrol: BotPatrolJob = serde_json::from_value(res["patrol"].clone())
+                .map_err(|e| format!("解析 BotPatrolJob 失败: {e}"))?;
+            println!(
+                "巡逻任务 `{}` ({}) 已更新为: {}",
+                patrol.name,
+                patrol.id,
+                if patrol.enabled { "已启用" } else { "已暂停" }
+            );
+            Ok(())
+        }
+        PatrolAction::Rm { id } => {
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_PATROL_DELETE,
+                Some(json!({ "patrol_id": id })),
+            )
+            .await?;
+            println!(
+                "删除结果: {}",
+                if res["deleted"].as_bool().unwrap_or(false) {
+                    "已删除巡逻任务"
+                } else {
+                    "未找到指定巡逻任务"
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_channel(socket_path: &Path, action: ChannelAction) -> Result<(), String> {
+    match action {
+        ChannelAction::Add {
+            name,
+            kind,
+            id,
+            api_base,
+            token_env,
+            webhook_env,
+            secret_env,
+            chat_ids,
+            poll,
+            disabled,
+        } => {
+            let channel_kind: ChannelKind = kind.into();
+            let res = rpc_call(
+                socket_path,
+                methods::CHANNEL_UPSERT,
+                Some(json!({
+                    "id": id,
+                    "name": name,
+                    "kind": channel_kind,
+                    "enabled": !disabled,
+                    "api_base_url": api_base,
+                    "token_env": token_env,
+                    "webhook_url_env": webhook_env,
+                    "signing_secret_env": secret_env,
+                    "allowed_chat_ids": chat_ids,
+                    "poll_inbound": poll,
+                })),
+            )
+            .await?;
+            let ch: RemoteChannelConfig = serde_json::from_value(res["channel"].clone())
+                .map_err(|e| format!("解析 RemoteChannelConfig 失败: {e}"))?;
+            println!(
+                "已保存零端口远程通道:\n  id                 : {}\n  name               : {}\n  kind               : {}\n  enabled            : {}\n  poll_inbound       : {}\n  token_env          : {}\n  webhook_url_env    : {}\n  signing_secret_env : {}\n  allowed_chat_ids   : {:?}",
+                ch.id,
+                ch.name,
+                channel_kind_label(ch.kind),
+                ch.enabled,
+                ch.poll_inbound,
+                ch.token_env.as_deref().unwrap_or("-"),
+                ch.webhook_url_env.as_deref().unwrap_or("-"),
+                ch.signing_secret_env.as_deref().unwrap_or("-"),
+                ch.allowed_chat_ids
+            );
+            Ok(())
+        }
+        ChannelAction::Ls => {
+            let res = rpc_call(socket_path, methods::CHANNEL_LIST, None).await?;
+            let channels: Vec<RemoteChannelConfig> =
+                serde_json::from_value(res["channels"].clone())
+                    .map_err(|e| format!("解析远程通道列表失败: {e}"))?;
+            if channels.is_empty() {
+                println!("暂无已配置的远程消息通道。");
+                return Ok(());
+            }
+            println!(
+                "{:<40} {:<18} {:<16} {:<6} {:<8} {:<20} 白名单",
+                "CHANNEL_ID", "名称", "类型", "启用", "轮询", "凭据环境变量"
+            );
+            for ch in channels {
+                let env_ref = ch
+                    .token_env
+                    .as_deref()
+                    .or(ch.webhook_url_env.as_deref())
+                    .unwrap_or("-");
+                println!(
+                    "{:<40} {:<18} {:<16} {:<6} {:<8} {:<20} {:?}",
+                    ch.id,
+                    ch.name,
+                    channel_kind_label(ch.kind),
+                    if ch.enabled { "是" } else { "否" },
+                    if ch.poll_inbound { "是" } else { "否" },
+                    env_ref,
+                    ch.allowed_chat_ids
+                );
+            }
+            Ok(())
+        }
+        ChannelAction::Test { id } => {
+            let res = rpc_call(
+                socket_path,
+                methods::CHANNEL_TEST,
+                Some(json!({ "channel_id": id })),
+            )
+            .await?;
+            let test: ChannelTestResult = serde_json::from_value(res)
+                .map_err(|e| format!("解析 ChannelTestResult 失败: {e}"))?;
+            println!(
+                "通道连通性测试 [{} | {}]:\n  ok          : {}\n  status_code : {}\n  message     : {}",
+                test.channel_id,
+                channel_kind_label(test.kind),
+                test.ok,
+                test.status_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                test.message
+            );
+            if !test.ok {
+                return Err(format!("通道测试未通过: {}", test.message));
+            }
+            Ok(())
+        }
+        ChannelAction::Rm { id } => {
+            let res = rpc_call(
+                socket_path,
+                methods::CHANNEL_DELETE,
+                Some(json!({ "channel_id": id })),
+            )
+            .await?;
+            println!(
+                "删除结果: {}",
+                if res["deleted"].as_bool().unwrap_or(false) {
+                    "已删除远程通道"
+                } else {
+                    "未找到指定远程通道"
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
+fn channel_kind_label(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Telegram => "telegram",
+        ChannelKind::Feishu => "feishu",
+        ChannelKind::GenericWebhook => "generic_webhook",
     }
 }
 

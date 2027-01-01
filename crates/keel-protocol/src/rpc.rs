@@ -106,6 +106,17 @@ pub mod methods {
     pub const BOT_UPDATE_MEMORY: &str = "bot.update_memory";
     pub const BOT_GET_CONFIG: &str = "bot.get_config";
     pub const BOT_SET_CONFIG: &str = "bot.set_config";
+
+    // Personal Bot 定时巡逻引擎与零端口远程消息通道
+    pub const BOT_PATROL_CREATE: &str = "bot.patrol_create";
+    pub const BOT_PATROL_LIST: &str = "bot.patrol_list";
+    pub const BOT_PATROL_TOGGLE: &str = "bot.patrol_toggle";
+    pub const BOT_PATROL_RUN_NOW: &str = "bot.patrol_run_now";
+    pub const BOT_PATROL_DELETE: &str = "bot.patrol_delete";
+    pub const CHANNEL_UPSERT: &str = "channel.upsert";
+    pub const CHANNEL_LIST: &str = "channel.list";
+    pub const CHANNEL_DELETE: &str = "channel.delete";
+    pub const CHANNEL_TEST: &str = "channel.test";
 }
 
 /// Keel 服务端主动向客户端推送的事件通知常量
@@ -134,6 +145,10 @@ pub mod events {
     pub const DESIGN_CONTEXT_RECEIVED: &str = "event.design_context_received";
     /// Personal Bot 新增对话消息推送
     pub const BOT_MESSAGE: &str = "event.bot_message";
+    /// Personal Bot 定时巡逻执行完成推送
+    pub const PATROL_COMPLETED: &str = "event.patrol_completed";
+    /// 零端口远程通道入站与回复交互推送
+    pub const CHANNEL_MESSAGE: &str = "event.channel_message";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -363,8 +378,17 @@ mod tests {
             methods::BOT_UPDATE_MEMORY,
             methods::BOT_GET_CONFIG,
             methods::BOT_SET_CONFIG,
+            methods::BOT_PATROL_CREATE,
+            methods::BOT_PATROL_LIST,
+            methods::BOT_PATROL_TOGGLE,
+            methods::BOT_PATROL_RUN_NOW,
+            methods::BOT_PATROL_DELETE,
+            methods::CHANNEL_UPSERT,
+            methods::CHANNEL_LIST,
+            methods::CHANNEL_DELETE,
+            methods::CHANNEL_TEST,
         ];
-        assert_eq!(all_methods.len(), 57);
+        assert_eq!(all_methods.len(), 66);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -382,8 +406,10 @@ mod tests {
             events::COST_UPDATED,
             events::DESIGN_CONTEXT_RECEIVED,
             events::BOT_MESSAGE,
+            events::PATROL_COMPLETED,
+            events::CHANNEL_MESSAGE,
         ];
-        assert_eq!(all_events.len(), 12);
+        assert_eq!(all_events.len(), 14);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

@@ -1087,6 +1087,111 @@ pub struct BotChatResult {
     pub provider_used: String,
 }
 
+// ==================== Personal Bot 定时巡逻与零端口远程消息通道模型 ====================
+
+/// Personal Bot 定时巡逻任务配置与最近一次执行状态
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotPatrolJob {
+    /// 巡逻任务唯一标识
+    pub id: String,
+    /// 巡逻任务名称（如 `"晨间仓库巡检"`）
+    pub name: String,
+    /// 到期后自动喂给 Personal Bot 执行的自然语言指令
+    pub prompt: String,
+    /// 巡逻间隔分钟数（最小 1 分钟）
+    pub interval_minutes: u32,
+    /// 是否启用定时自动触发
+    pub enabled: bool,
+    /// 巡逻完成后是否将简报推送至全部已启用的远程通道
+    pub notify_channels: bool,
+    /// 最近一次执行完成时间（Unix 毫秒时间戳）
+    #[serde(default)]
+    pub last_run_at: Option<i64>,
+    /// 最近一次执行结果摘要
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    /// 最近一次执行是否成功
+    #[serde(default)]
+    pub last_success: Option<bool>,
+    /// 任务创建时间戳（Unix 毫秒）
+    pub created_at: i64,
+}
+
+/// 单次巡逻任务执行结果（`bot.patrol_run_now` 与 `event.patrol_completed` 载荷）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolRunResult {
+    /// 更新运行状态后的巡逻任务对象
+    pub patrol: BotPatrolJob,
+    /// Personal Bot 本轮生成的完整答复文本
+    pub assistant_reply: String,
+    /// 本轮调度的控制面工具次数
+    pub tool_calls_count: usize,
+    /// 本轮成功推送的远程通道数量
+    pub notified_channels: usize,
+    /// 本轮巡逻总耗时（毫秒）
+    pub duration_ms: u64,
+}
+
+/// 零端口远程消息通道类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// Telegram Bot（出站 `sendMessage` + 零端口长轮询 `getUpdates`）
+    Telegram,
+    /// 飞书 / Lark 自定义机器人（纯出站 HTTPS POST + HMAC-SHA256 签名）
+    Feishu,
+    /// 通用 JSON Webhook（纯出站 HTTPS POST + 可选 `X-Keel-Signature`）
+    GenericWebhook,
+}
+
+/// 远程消息通道配置（严禁存放明文密钥，凭据仅保存环境变量名）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteChannelConfig {
+    /// 通道唯一标识
+    pub id: String,
+    /// 通道展示名称
+    pub name: String,
+    /// 通道协议类型
+    pub kind: ChannelKind,
+    /// 是否启用该通道
+    pub enabled: bool,
+    /// 可选 API 基础地址或测试用自定义目标地址（默认 Telegram 为 `https://api.telegram.org`）
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    /// 读取 Bot Token 的环境变量名（如 `TELEGRAM_BOT_TOKEN`）
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// 读取 Webhook URL 的环境变量名（如 `FEISHU_WEBHOOK_URL`）
+    #[serde(default)]
+    pub webhook_url_env: Option<String>,
+    /// 读取签名密钥的环境变量名（如 `FEISHU_SIGNING_SECRET`）
+    #[serde(default)]
+    pub signing_secret_env: Option<String>,
+    /// Telegram 允许双向对话的 `chat_id` 白名单（为空时拒绝一切外部会话）
+    #[serde(default)]
+    pub allowed_chat_ids: Vec<String>,
+    /// 是否启用入站长轮询（仅 Telegram 支持）
+    #[serde(default)]
+    pub poll_inbound: bool,
+    /// 创建时间戳（Unix 毫秒）
+    pub created_at: i64,
+}
+
+/// 远程通道连通性测试结果（`channel.test`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTestResult {
+    /// 被测试的通道 ID
+    pub channel_id: String,
+    /// 通道类型
+    pub kind: ChannelKind,
+    /// 测试是否通过
+    pub ok: bool,
+    /// 对端返回 HTTP 状态码（网络层失败时为 `None`）
+    pub status_code: Option<u16>,
+    /// 测试结果中文说明
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,5 +1813,80 @@ resume_arg = "--restore"
         let chat_back: BotChatResult =
             serde_json::from_str(&chat_json).expect("反序列化 BotChatResult 失败");
         assert_eq!(chat_back, chat_res);
+    }
+
+    #[test]
+    fn test_patrol_and_remote_channel_models_roundtrip() {
+        // 1. 验证 ChannelKind 蛇形序列化往返
+        for (kind, expected_json) in [
+            (ChannelKind::Telegram, "\"telegram\""),
+            (ChannelKind::Feishu, "\"feishu\""),
+            (ChannelKind::GenericWebhook, "\"generic_webhook\""),
+        ] {
+            let encoded = serde_json::to_string(&kind).expect("序列化 ChannelKind 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: ChannelKind =
+                serde_json::from_str(&encoded).expect("反序列化 ChannelKind 失败");
+            assert_eq!(decoded, kind);
+        }
+
+        // 2. 验证 BotPatrolJob 与 PatrolRunResult 往返
+        let patrol = BotPatrolJob {
+            id: "patrol-1".to_string(),
+            name: "工作台每半小时巡检".to_string(),
+            prompt: "汇报仓库、内存、费用与冲突雷达状态".to_string(),
+            interval_minutes: 30,
+            enabled: true,
+            notify_channels: true,
+            last_run_at: Some(1_767_225_800_000),
+            last_summary: Some("已巡检 2 个仓库，0 冲突".to_string()),
+            last_success: Some(true),
+            created_at: 1_767_225_700_000,
+        };
+        let run_res = PatrolRunResult {
+            patrol: patrol.clone(),
+            assistant_reply: "巡检完成，一切正常。".to_string(),
+            tool_calls_count: 3,
+            notified_channels: 2,
+            duration_ms: 42,
+        };
+        let run_json = serde_json::to_string(&run_res).expect("序列化 PatrolRunResult 失败");
+        let run_back: PatrolRunResult =
+            serde_json::from_str(&run_json).expect("反序列化 PatrolRunResult 失败");
+        assert_eq!(run_back, run_res);
+
+        // 3. 验证 RemoteChannelConfig 与 ChannelTestResult 往返
+        let channel = RemoteChannelConfig {
+            id: "chan-tg-1".to_string(),
+            name: "我的 Telegram 机器人".to_string(),
+            kind: ChannelKind::Telegram,
+            enabled: true,
+            api_base_url: Some("https://api.telegram.org".to_string()),
+            token_env: Some("KEEL_TG_BOT_TOKEN".to_string()),
+            webhook_url_env: None,
+            signing_secret_env: None,
+            allowed_chat_ids: vec!["10001".to_string(), "-100200300".to_string()],
+            poll_inbound: true,
+            created_at: 1_767_225_710_000,
+        };
+        let chan_json =
+            serde_json::to_string(&channel).expect("序列化 RemoteChannelConfig 失败");
+        assert!(chan_json.contains("\"kind\":\"telegram\""));
+        let chan_back: RemoteChannelConfig =
+            serde_json::from_str(&chan_json).expect("反序列化 RemoteChannelConfig 失败");
+        assert_eq!(chan_back, channel);
+
+        let test_res = ChannelTestResult {
+            channel_id: "chan-tg-1".to_string(),
+            kind: ChannelKind::Telegram,
+            ok: true,
+            status_code: Some(200),
+            message: "Telegram 通道联通测试成功".to_string(),
+        };
+        let test_json =
+            serde_json::to_string(&test_res).expect("序列化 ChannelTestResult 失败");
+        let test_back: ChannelTestResult =
+            serde_json::from_str(&test_json).expect("反序列化 ChannelTestResult 失败");
+        assert_eq!(test_back, test_res);
     }
 }

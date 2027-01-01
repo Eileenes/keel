@@ -3,11 +3,13 @@
 pub mod agent_tracker;
 pub mod bot_engine;
 pub mod bot_memory;
+pub mod channel_bridge;
 pub mod config;
 pub mod core;
 pub mod cost_tracker;
 pub mod design_bridge;
 pub mod extension_gateway;
+pub mod patrol_scheduler;
 pub mod process_monitor;
 pub mod pty_manager;
 pub mod race_manager;
@@ -23,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::core::{CoreError, DaemonCore};
+use crate::patrol_scheduler::PatrolScheduler;
 use crate::race_manager::RaceManager;
 use crate::rpc_handler::build_uds_dispatcher;
 use crate::uds_server::{bind_uds_listener, serve_uds};
@@ -129,6 +132,8 @@ pub fn start_daemon_instance_with_bot_dir(
         }
     });
 
+    let patrol_scheduler = PatrolScheduler::spawn(Arc::clone(&core));
+
     let registry = core.registry.clone();
     let pty_mgr = core.pty_manager.clone();
     let core_for_shutdown = Arc::clone(&core);
@@ -143,6 +148,7 @@ pub fn start_daemon_instance_with_bot_dir(
         )
         .await;
         core_for_shutdown.shutdown().await;
+        patrol_scheduler.shutdown().await;
     });
 
     Ok(DaemonInstanceHandle {

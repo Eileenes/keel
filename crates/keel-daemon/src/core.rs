@@ -12,21 +12,23 @@ use std::time::Instant;
 
 use keel_protocol::rpc::events;
 use keel_protocol::{
-    AgentKind, AgentState, AvailableAgentInfo, CheckpointRestoreResult, CheckpointTrigger,
-    GlobalMemorySummary, KeelConfig, ProcessMetrics, QueuedPromptItem, Repo, Session,
-    TransportMode, Worktree, WorktreeCheckpoint, WorktreeStatus,
+    AgentKind, AgentState, AvailableAgentInfo, BotChatResult, CheckpointRestoreResult,
+    CheckpointTrigger, GlobalMemorySummary, KeelConfig, ProcessMetrics, QueuedPromptItem, Repo,
+    Session, TransportMode, Worktree, WorktreeCheckpoint, WorktreeStatus,
 };
 use thiserror::Error;
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{watch, Mutex as TokioMutex, Notify};
 use uuid::Uuid;
 
 use crate::agent_tracker::{self, AgentTracker, TrackerError, TrackerEvent};
-use crate::bot_engine::PersonalBotEngine;
+use crate::bot_engine::{BotEngineError, PersonalBotEngine};
 use crate::bot_memory::{self, BotMemoryStore};
+use crate::channel_bridge::ChannelBridge;
 use crate::config::{self, ConfigError};
 use crate::extension_gateway::ExtensionGateway;
 use crate::process_monitor::{self, now_ms};
 use crate::pty_manager::{kill_process_tree, PtyManager, PtyStreamEvent};
+use crate::race_manager::RaceManager;
 use crate::review_store::{ReviewStore, StoreError};
 use crate::uds_server::ClientRegistry;
 use crate::worktree_engine::{self, WorktreeError, WorktreeWatcher};
@@ -72,9 +74,12 @@ pub struct DaemonCore {
     pub extension_gateway: ExtensionGateway,
     pub bot_memory: BotMemoryStore,
     pub bot_engine: PersonalBotEngine,
+    pub channel_bridge: ChannelBridge,
     next_stream_id: Arc<AtomicU32>,
     queue_dispatch_lock: Arc<TokioMutex<()>>,
     checkpoint_lock: Arc<std::sync::Mutex<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    channel_sync_notify: Arc<Notify>,
 }
 
 impl DaemonCore {
@@ -120,6 +125,9 @@ impl DaemonCore {
         let extension_gateway = ExtensionGateway::new();
         let bot_memory = BotMemoryStore::new(bot_dir);
         let bot_engine = PersonalBotEngine::new(bot_memory.clone());
+        let channel_bridge = ChannelBridge::new();
+        let (shutdown_tx, _) = watch::channel(false);
+        let channel_sync_notify = Arc::new(Notify::new());
 
         // 若重启后仍有库中记录的活跃 worktree，恢复文件变更监听
         if let Ok(active_wts) = store.list_worktrees(None, false) {
@@ -142,9 +150,12 @@ impl DaemonCore {
             extension_gateway,
             bot_memory,
             bot_engine,
+            channel_bridge,
             next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
             queue_dispatch_lock: Arc::new(TokioMutex::new(())),
             checkpoint_lock: Arc::new(std::sync::Mutex::new(())),
+            shutdown_tx,
+            channel_sync_notify,
         });
 
         // 桥接 1：PTY 输出字节 & 退出事件 -> AgentTracker + ClientRegistry
@@ -816,8 +827,37 @@ impl DaemonCore {
         (by_worktree, summary)
     }
 
-    /// 优雅关闭 Daemon 所有后台资源（扩展网关、全部会话进程树、临时 Hook 目录）
+    /// 订阅守护进程优雅停机通知信号
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// 获取远程通道配置变更通知器（供后台 Telegram 长轮询对账使用）
+    pub fn channel_sync_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.channel_sync_notify)
+    }
+
+    /// 通知后台任务远程通道配置已更新
+    pub fn notify_channels_changed(&self) {
+        self.channel_sync_notify.notify_waiters();
+    }
+
+    /// 通过 Personal Bot 总控大脑执行单轮对话（供巡逻调度器与远程消息通道复用）
+    pub async fn bot_chat(
+        self: &Arc<Self>,
+        message: &str,
+        source: &str,
+    ) -> Result<BotChatResult, BotEngineError> {
+        let race_mgr = Arc::new(RaceManager::new(Arc::clone(self)));
+        self.bot_engine
+            .chat(self, &race_mgr, message, source, None, None)
+            .await
+    }
+
+    /// 优雅关闭 Daemon 所有后台资源（后台巡逻与长轮询、扩展网关、全部会话进程树、临时 Hook 目录）
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.channel_sync_notify.notify_waiters();
         self.extension_gateway.shutdown().await;
         let live_sessions = self.store.list_live_sessions().unwrap_or_default();
         for sess in live_sessions {

@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 57 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 66 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,10 +7,11 @@ use keel_protocol::rpc::{
     error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
 };
 use keel_protocol::{
-    AgentKind, AnnotationStatus, BotBrainConfig, BotBrainProviderKind, CheckpointTrigger,
-    CiCheckItem, ConflictRadarReport, DesignContextPayload, DesignDispatchResult, DiffSide,
-    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SessionCostUsage,
-    SyncStrategy, Worktree, WorktreeStatus,
+    AgentKind, AnnotationStatus, BotBrainConfig, BotBrainProviderKind, BotPatrolJob, ChannelKind,
+    CheckpointTrigger, CiCheckItem, ConflictRadarReport, DesignContextPayload,
+    DesignDispatchResult, DiffSide, FeedCiResult, PermissionDecision, ProcessMetrics,
+    RemoteChannelConfig, ReviewAnnotation, Session, SessionCostUsage, SyncStrategy, Worktree,
+    WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,11 +19,12 @@ use uuid::Uuid;
 
 use crate::bot_engine::BotEngineError;
 use crate::bot_memory::BotMemoryError;
-
+use crate::channel_bridge;
 use crate::config;
 use crate::core::{CoreError, DaemonCore};
 use crate::design_bridge;
 use crate::extension_gateway::RpcDispatchFn;
+use crate::patrol_scheduler::PatrolScheduler;
 use crate::process_monitor::{self, now_ms};
 use crate::race_manager::RaceManager;
 use crate::review_store::build_review_dispatch_prompt;
@@ -1493,12 +1495,212 @@ async fn handle_method(
             ))
         }
 
+        // ==================== Personal Bot 定时巡逻与零端口远程通道 ====================
+        methods::BOT_PATROL_CREATE => {
+            #[derive(Deserialize)]
+            struct Params {
+                name: String,
+                prompt: String,
+                #[serde(default = "default_patrol_interval_minutes")]
+                interval_minutes: u32,
+                #[serde(default = "default_true")]
+                enabled: bool,
+                #[serde(default = "default_true")]
+                notify_channels: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let name = p.name.trim().to_string();
+            let prompt = p.prompt.trim().to_string();
+            if name.is_empty() {
+                return Err(invalid_params_err("巡逻任务名称不能为空".to_string()));
+            }
+            if prompt.is_empty() {
+                return Err(invalid_params_err("巡逻提示词不能为空".to_string()));
+            }
+            if p.interval_minutes == 0 {
+                return Err(invalid_params_err(
+                    "巡逻间隔 interval_minutes 必须大于等于 1 分钟".to_string(),
+                ));
+            }
+            let patrol = BotPatrolJob {
+                id: format!("patrol-{}", Uuid::new_v4()),
+                name,
+                prompt,
+                interval_minutes: p.interval_minutes,
+                enabled: p.enabled,
+                notify_channels: p.notify_channels,
+                last_run_at: None,
+                last_summary: None,
+                last_success: None,
+                created_at: now_ms(),
+            };
+            core.store
+                .insert_patrol(&patrol)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "patrol": patrol }), None))
+        }
+        methods::BOT_PATROL_LIST => {
+            let patrols = core
+                .store
+                .list_patrols()
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "patrols": patrols }), None))
+        }
+        methods::BOT_PATROL_TOGGLE => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(alias = "id")]
+                patrol_id: String,
+                enabled: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let patrol = core
+                .store
+                .toggle_patrol(&p.patrol_id, p.enabled)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("巡逻任务 {}", p.patrol_id)))?;
+            Ok((serde_json::json!({ "patrol": patrol }), None))
+        }
+        methods::BOT_PATROL_RUN_NOW => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(alias = "id")]
+                patrol_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let result = PatrolScheduler::run_patrol_now(core, &p.patrol_id)
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::BOT_PATROL_DELETE => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(alias = "id")]
+                patrol_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let deleted = core
+                .store
+                .delete_patrol(&p.patrol_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "deleted": deleted }), None))
+        }
+        methods::CHANNEL_UPSERT => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(default)]
+                id: Option<String>,
+                name: String,
+                kind: ChannelKind,
+                #[serde(default = "default_true")]
+                enabled: bool,
+                #[serde(default)]
+                api_base_url: Option<String>,
+                #[serde(default, alias = "bot_token_env")]
+                token_env: Option<String>,
+                #[serde(default)]
+                webhook_url_env: Option<String>,
+                #[serde(default)]
+                signing_secret_env: Option<String>,
+                #[serde(default)]
+                allowed_chat_ids: Vec<String>,
+                #[serde(default)]
+                poll_inbound: bool,
+            }
+            let raw_val = match params.get("channel") {
+                Some(inner) if !inner.is_null() => inner.clone(),
+                _ => params,
+            };
+            let p: Params = parse_params(raw_val)?;
+            let existing_created_at = if let Some(ref cid) = p.id {
+                core.store
+                    .get_channel(cid.trim())
+                    .map_err(|e| internal_err(e.to_string()))?
+                    .map(|c| c.created_at)
+            } else {
+                None
+            };
+            let mut channel = RemoteChannelConfig {
+                id: p.id.unwrap_or_default(),
+                name: p.name,
+                kind: p.kind,
+                enabled: p.enabled,
+                api_base_url: p.api_base_url,
+                token_env: p.token_env,
+                webhook_url_env: p.webhook_url_env,
+                signing_secret_env: p.signing_secret_env,
+                allowed_chat_ids: p.allowed_chat_ids,
+                poll_inbound: p.poll_inbound,
+                created_at: existing_created_at.unwrap_or_else(now_ms),
+            };
+            channel_bridge::validate_and_normalize_channel(&mut channel)
+                .map_err(invalid_params_err)?;
+            core.store
+                .upsert_channel(&channel)
+                .map_err(|e| internal_err(e.to_string()))?;
+            core.notify_channels_changed();
+            Ok((serde_json::json!({ "channel": channel }), None))
+        }
+        methods::CHANNEL_LIST => {
+            let channels = core
+                .store
+                .list_channels()
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "channels": channels }), None))
+        }
+        methods::CHANNEL_DELETE => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(alias = "id")]
+                channel_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let deleted = core
+                .store
+                .delete_channel(&p.channel_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            if deleted {
+                core.notify_channels_changed();
+            }
+            Ok((serde_json::json!({ "deleted": deleted }), None))
+        }
+        methods::CHANNEL_TEST => {
+            #[derive(Deserialize)]
+            struct Params {
+                #[serde(alias = "id")]
+                channel_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let channel = core
+                .store
+                .get_channel(&p.channel_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("远程通道 {}", p.channel_id)))?;
+            let result = core.channel_bridge.test_channel(&channel).await;
+            Ok((
+                serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+
         other => Err(RpcError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("未注册的 RPC 方法: {other}"),
             None,
         )),
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_patrol_interval_minutes() -> u32 {
+    30
 }
 
 fn load_worktree(core: &DaemonCore, worktree_id: &str) -> Result<Worktree, RpcError> {

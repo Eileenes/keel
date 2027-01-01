@@ -1696,6 +1696,105 @@ public struct DesignDispatchResult: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Personal Bot 定时巡逻与零端口远程通道
+
+/// Personal Bot 定时巡逻任务模型
+public struct BotPatrolJob: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let prompt: String
+    public let intervalMinutes: UInt32
+    public let enabled: Bool
+    public let notifyChannels: Bool
+    public let lastRunAt: Int64?
+    public let lastSummary: String?
+    public let lastSuccess: Bool?
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case prompt
+        case intervalMinutes = "interval_minutes"
+        case enabled
+        case notifyChannels = "notify_channels"
+        case lastRunAt = "last_run_at"
+        case lastSummary = "last_summary"
+        case lastSuccess = "last_success"
+        case createdAt = "created_at"
+    }
+}
+
+/// 单次巡逻执行结果
+public struct PatrolRunResult: Codable, Hashable, Sendable {
+    public let patrol: BotPatrolJob
+    public let assistantReply: String
+    public let toolCallsCount: Int
+    public let notifiedChannels: Int
+    public let durationMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case patrol
+        case assistantReply = "assistant_reply"
+        case toolCallsCount = "tool_calls_count"
+        case notifiedChannels = "notified_channels"
+        case durationMs = "duration_ms"
+    }
+}
+
+/// 零端口远程消息通道类型
+public enum ChannelKind: String, Codable, Hashable, Sendable {
+    case telegram
+    case feishu
+    case genericWebhook = "generic_webhook"
+}
+
+/// 远程通道配置（仅保留环境变量名，绝不存储明文密钥）
+public struct RemoteChannelConfig: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: ChannelKind
+    public let enabled: Bool
+    public let apiBaseUrl: String?
+    public let tokenEnv: String?
+    public let webhookUrlEnv: String?
+    public let signingSecretEnv: String?
+    public let allowedChatIds: [String]
+    public let pollInbound: Bool
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case kind
+        case enabled
+        case apiBaseUrl = "api_base_url"
+        case tokenEnv = "token_env"
+        case webhookUrlEnv = "webhook_url_env"
+        case signingSecretEnv = "signing_secret_env"
+        case allowedChatIds = "allowed_chat_ids"
+        case pollInbound = "poll_inbound"
+        case createdAt = "created_at"
+    }
+}
+
+/// 远程通道连通性测试结果
+public struct ChannelTestResult: Codable, Hashable, Sendable {
+    public let channelId: String
+    public let kind: ChannelKind
+    public let ok: Bool
+    public let statusCode: UInt16?
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case channelId = "channel_id"
+        case kind
+        case ok
+        case statusCode = "status_code"
+        case message
+    }
+}
+
 // MARK: - JSON-RPC 2.0 基础信令与方法常量
 
 /// JSON-RPC 2.0 协议版本与常量
@@ -1779,6 +1878,17 @@ public enum RpcConstants {
         public static let botUpdateMemory = "bot.update_memory"
         public static let botGetConfig = "bot.get_config"
         public static let botSetConfig = "bot.set_config"
+
+        public static let botPatrolCreate = "bot.patrol_create"
+        public static let botPatrolList = "bot.patrol_list"
+        public static let botPatrolToggle = "bot.patrol_toggle"
+        public static let botPatrolRunNow = "bot.patrol_run_now"
+        public static let botPatrolDelete = "bot.patrol_delete"
+
+        public static let channelUpsert = "channel.upsert"
+        public static let channelList = "channel.list"
+        public static let channelDelete = "channel.delete"
+        public static let channelTest = "channel.test"
     }
 
     /// Keel 服务端主动推送事件常量（与 Rust `rpc::events` 一一对应）
@@ -1795,6 +1905,8 @@ public enum RpcConstants {
         public static let costUpdated = "event.cost_updated"
         public static let designContextReceived = "event.design_context_received"
         public static let botMessage = "event.bot_message"
+        public static let patrolCompleted = "event.patrol_completed"
+        public static let channelMessage = "event.channel_message"
     }
 }
 

@@ -1,18 +1,20 @@
 //! SQLite 持久化存储层（`rusqlite` bundled + WAL 模式）
 //!
-//! 管理全部 9 张核心表：`repos`、`worktrees`、`sessions`、`session_costs`、
-//! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`、`worktree_checkpoints`，
-//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化、零污染轮次快照记录、实时成本账单及修复指令拼接能力。
+//! 管理核心持久化表：`repos`、`worktrees`、`sessions`、`session_costs`、
+//! `review_annotations`、`race_groups`、`race_entries`、`prompt_queue`、`worktree_checkpoints`、
+//! `bot_messages`、`bot_patrols` 与 `remote_channels`，
+//! 并提供代码审阅批注的基线漂移检测、Steering Queue 指令排队持久化、零污染轮次快照记录、实时成本账单、定时巡逻任务与远程通道管理能力。
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, BotMessage, BotMessageRole, BotToolCallRecord,
-    CheckpointTrigger, CostSource, CostSummary, DiffSide, QueuedPromptItem, QueuedPromptStatus,
-    RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session, SessionCostUsage,
-    TransportMode, VerifyStatus, Worktree, WorktreeCheckpoint, WorktreeStatus,
+    AgentKind, AgentState, AnnotationStatus, BotMessage, BotMessageRole, BotPatrolJob,
+    BotToolCallRecord, ChannelKind, CheckpointTrigger, CostSource, CostSummary, DiffSide,
+    QueuedPromptItem, QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, RemoteChannelConfig,
+    Repo, ReviewAnnotation, Session, SessionCostUsage, TransportMode, VerifyStatus, Worktree,
+    WorktreeCheckpoint, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -208,6 +210,33 @@ impl ReviewStore {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS bot_patrols (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                interval_minutes INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                notify_channels INTEGER NOT NULL DEFAULT 1,
+                last_run_at INTEGER,
+                last_summary TEXT,
+                last_success INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_channels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                api_base_url TEXT,
+                token_env TEXT,
+                webhook_url_env TEXT,
+                signing_secret_env TEXT,
+                allowed_chat_ids_json TEXT NOT NULL DEFAULT '[]',
+                poll_inbound INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_session_costs_worktree ON session_costs(worktree_id);
@@ -216,6 +245,8 @@ impl ReviewStore {
             CREATE INDEX IF NOT EXISTS idx_prompt_queue_session_status_pos ON prompt_queue(session_id, status, position);
             CREATE INDEX IF NOT EXISTS idx_checkpoints_worktree_seq ON worktree_checkpoints(worktree_id, seq DESC);
             CREATE INDEX IF NOT EXISTS idx_bot_messages_created ON bot_messages(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bot_patrols_created ON bot_patrols(created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_remote_channels_created ON remote_channels(created_at ASC);
             "#,
         )?;
 
@@ -1443,6 +1474,209 @@ impl ReviewStore {
         let affected = conn.execute("DELETE FROM bot_messages", [])?;
         Ok(affected)
     }
+
+    // ==================== Personal Bot 定时巡逻 CRUD ====================
+
+    /// 新增定时巡逻任务
+    pub fn insert_patrol(&self, patrol: &BotPatrolJob) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO bot_patrols (
+                id, name, prompt, interval_minutes, enabled, notify_channels,
+                last_run_at, last_summary, last_success, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                patrol.id,
+                patrol.name,
+                patrol.prompt,
+                patrol.interval_minutes as i64,
+                i64::from(patrol.enabled),
+                i64::from(patrol.notify_channels),
+                patrol.last_run_at,
+                patrol.last_summary,
+                patrol.last_success.map(i64::from),
+                patrol.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按 ID 查询单条定时巡逻任务
+    pub fn get_patrol(&self, patrol_id: &str) -> Result<Option<BotPatrolJob>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, prompt, interval_minutes, enabled, notify_channels,
+                        last_run_at, last_summary, last_success, created_at
+                 FROM bot_patrols WHERE id = ?1",
+                params![patrol_id],
+                extract_patrol_tuple,
+            )
+            .optional()?;
+        Ok(row_opt.map(row_to_patrol))
+    }
+
+    /// 按创建时间正序列出全部定时巡逻任务
+    pub fn list_patrols(&self) -> Result<Vec<BotPatrolJob>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, prompt, interval_minutes, enabled, notify_channels,
+                    last_run_at, last_summary, last_success, created_at
+             FROM bot_patrols ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], extract_patrol_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_patrol(item?));
+        }
+        Ok(out)
+    }
+
+    /// 启停指定巡逻任务，返回更新后的任务记录
+    pub fn toggle_patrol(
+        &self,
+        patrol_id: &str,
+        enabled: bool,
+    ) -> Result<Option<BotPatrolJob>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute(
+            "UPDATE bot_patrols SET enabled = ?1 WHERE id = ?2",
+            params![i64::from(enabled), patrol_id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, prompt, interval_minutes, enabled, notify_channels,
+                        last_run_at, last_summary, last_success, created_at
+                 FROM bot_patrols WHERE id = ?1",
+                params![patrol_id],
+                extract_patrol_tuple,
+            )
+            .optional()?;
+        Ok(row_opt.map(row_to_patrol))
+    }
+
+    /// 记录一次巡逻执行的时间、摘要与成功状态
+    pub fn record_patrol_run(
+        &self,
+        patrol_id: &str,
+        run_at: i64,
+        summary: &str,
+        success: bool,
+    ) -> Result<Option<BotPatrolJob>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute(
+            "UPDATE bot_patrols
+             SET last_run_at = ?1, last_summary = ?2, last_success = ?3
+             WHERE id = ?4",
+            params![run_at, summary, i64::from(success), patrol_id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, prompt, interval_minutes, enabled, notify_channels,
+                        last_run_at, last_summary, last_success, created_at
+                 FROM bot_patrols WHERE id = ?1",
+                params![patrol_id],
+                extract_patrol_tuple,
+            )
+            .optional()?;
+        Ok(row_opt.map(row_to_patrol))
+    }
+
+    /// 删除定时巡逻任务
+    pub fn delete_patrol(&self, patrol_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute("DELETE FROM bot_patrols WHERE id = ?1", params![patrol_id])?;
+        Ok(affected > 0)
+    }
+
+    // ==================== 零端口远程消息通道 CRUD ====================
+
+    /// 插入或按 ID 幂等更新远程消息通道配置
+    pub fn upsert_channel(&self, channel: &RemoteChannelConfig) -> Result<(), StoreError> {
+        let kind_str = enum_to_db(&channel.kind)?;
+        let chat_ids_json = serde_json::to_string(&channel.allowed_chat_ids)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO remote_channels (
+                id, name, kind, enabled, api_base_url, token_env,
+                webhook_url_env, signing_secret_env, allowed_chat_ids_json,
+                poll_inbound, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                enabled = excluded.enabled,
+                api_base_url = excluded.api_base_url,
+                token_env = excluded.token_env,
+                webhook_url_env = excluded.webhook_url_env,
+                signing_secret_env = excluded.signing_secret_env,
+                allowed_chat_ids_json = excluded.allowed_chat_ids_json,
+                poll_inbound = excluded.poll_inbound",
+            params![
+                channel.id,
+                channel.name,
+                kind_str,
+                i64::from(channel.enabled),
+                channel.api_base_url,
+                channel.token_env,
+                channel.webhook_url_env,
+                channel.signing_secret_env,
+                chat_ids_json,
+                i64::from(channel.poll_inbound),
+                channel.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按 ID 获取单个远程通道配置
+    pub fn get_channel(&self, channel_id: &str) -> Result<Option<RemoteChannelConfig>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, kind, enabled, api_base_url, token_env,
+                        webhook_url_env, signing_secret_env, allowed_chat_ids_json,
+                        poll_inbound, created_at
+                 FROM remote_channels WHERE id = ?1",
+                params![channel_id],
+                extract_channel_tuple,
+            )
+            .optional()?;
+        row_opt.map(row_to_channel).transpose()
+    }
+
+    /// 按创建时间正序列出全部远程通道配置
+    pub fn list_channels(&self) -> Result<Vec<RemoteChannelConfig>, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, enabled, api_base_url, token_env,
+                    webhook_url_env, signing_secret_env, allowed_chat_ids_json,
+                    poll_inbound, created_at
+             FROM remote_channels ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], extract_channel_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_channel(item?)?);
+        }
+        Ok(out)
+    }
+
+    /// 删除指定远程通道配置
+    pub fn delete_channel(&self, channel_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute(
+            "DELETE FROM remote_channels WHERE id = ?1",
+            params![channel_id],
+        )?;
+        Ok(affected > 0)
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -1907,6 +2141,100 @@ fn row_to_bot_message(t: BotMessageTuple) -> Result<BotMessage, StoreError> {
     })
 }
 
+type PatrolTuple = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    i64,
+);
+
+fn extract_patrol_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<PatrolTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn row_to_patrol(t: PatrolTuple) -> BotPatrolJob {
+    BotPatrolJob {
+        id: t.0,
+        name: t.1,
+        prompt: t.2,
+        interval_minutes: t.3.max(1) as u32,
+        enabled: t.4 != 0,
+        notify_channels: t.5 != 0,
+        last_run_at: t.6,
+        last_summary: t.7,
+        last_success: t.8.map(|v| v != 0),
+        created_at: t.9,
+    }
+}
+
+type ChannelTuple = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    i64,
+);
+
+fn extract_channel_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn row_to_channel(t: ChannelTuple) -> Result<RemoteChannelConfig, StoreError> {
+    let allowed_chat_ids: Vec<String> = if t.8.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&t.8)?
+    };
+    Ok(RemoteChannelConfig {
+        id: t.0,
+        name: t.1,
+        kind: db_to_enum::<ChannelKind>(&t.2)?,
+        enabled: t.3 != 0,
+        api_base_url: t.4,
+        token_env: t.5,
+        webhook_url_env: t.6,
+        signing_secret_env: t.7,
+        allowed_chat_ids,
+        poll_inbound: t.9 != 0,
+        created_at: t.10,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2144,5 +2472,108 @@ mod tests {
         let cleared = store.clear_bot_messages().unwrap();
         assert_eq!(cleared, 3);
         assert!(store.list_bot_messages(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_bot_patrols_and_remote_channels_crud() {
+        let store = ReviewStore::open_in_memory().expect("初始化内存库失败");
+        assert!(store.list_patrols().unwrap().is_empty());
+        assert!(store.list_channels().unwrap().is_empty());
+
+        // 1. 测试 bot_patrols 完整 CRUD
+        let p1 = BotPatrolJob {
+            id: "patrol-1".to_string(),
+            name: "仓库状态巡逻".to_string(),
+            prompt: "汇报当前工作台状态".to_string(),
+            interval_minutes: 30,
+            enabled: true,
+            notify_channels: true,
+            last_run_at: None,
+            last_summary: None,
+            last_success: None,
+            created_at: 1000,
+        };
+        let p2 = BotPatrolJob {
+            id: "patrol-2".to_string(),
+            name: "冲突雷达检查".to_string(),
+            prompt: "扫描跨分支冲突".to_string(),
+            interval_minutes: 15,
+            enabled: false,
+            notify_channels: false,
+            last_run_at: None,
+            last_summary: None,
+            last_success: None,
+            created_at: 2000,
+        };
+        store.insert_patrol(&p1).unwrap();
+        store.insert_patrol(&p2).unwrap();
+
+        assert_eq!(store.get_patrol("patrol-1").unwrap(), Some(p1.clone()));
+        assert_eq!(store.list_patrols().unwrap(), vec![p1, p2]);
+
+        let toggled = store.toggle_patrol("patrol-1", false).unwrap().unwrap();
+        assert!(!toggled.enabled);
+        assert!(store.toggle_patrol("missing", true).unwrap().is_none());
+
+        let recorded = store
+            .record_patrol_run("patrol-1", 5000, "0 冲突，一切正常", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.last_run_at, Some(5000));
+        assert_eq!(recorded.last_summary.as_deref(), Some("0 冲突，一切正常"));
+        assert_eq!(recorded.last_success, Some(true));
+
+        assert!(store.delete_patrol("patrol-2").unwrap());
+        assert!(!store.delete_patrol("patrol-2").unwrap());
+        assert_eq!(store.list_patrols().unwrap().len(), 1);
+
+        // 2. 测试 remote_channels 完整 CRUD 与 upsert 幂等更新
+        let ch1 = RemoteChannelConfig {
+            id: "chan-tg".to_string(),
+            name: "Telegram 主控".to_string(),
+            kind: ChannelKind::Telegram,
+            enabled: true,
+            api_base_url: Some("https://api.telegram.org".to_string()),
+            token_env: Some("TG_TOKEN".to_string()),
+            webhook_url_env: None,
+            signing_secret_env: None,
+            allowed_chat_ids: vec!["10001".to_string()],
+            poll_inbound: true,
+            created_at: 3000,
+        };
+        let ch2 = RemoteChannelConfig {
+            id: "chan-fs".to_string(),
+            name: "飞书告警群".to_string(),
+            kind: ChannelKind::Feishu,
+            enabled: true,
+            api_base_url: None,
+            token_env: None,
+            webhook_url_env: Some("FEISHU_WEBHOOK_URL".to_string()),
+            signing_secret_env: Some("FEISHU_SECRET".to_string()),
+            allowed_chat_ids: Vec::new(),
+            poll_inbound: false,
+            created_at: 4000,
+        };
+        store.upsert_channel(&ch1).unwrap();
+        store.upsert_channel(&ch2).unwrap();
+
+        assert_eq!(store.get_channel("chan-tg").unwrap(), Some(ch1.clone()));
+        assert_eq!(store.list_channels().unwrap(), vec![ch1.clone(), ch2.clone()]);
+
+        // Upsert 覆盖更新现有记录并保留 created_at
+        let mut ch1_updated = ch1;
+        ch1_updated.name = "Telegram 更新后".to_string();
+        ch1_updated.allowed_chat_ids = vec!["10001".to_string(), "10002".to_string()];
+        ch1_updated.poll_inbound = false;
+        store.upsert_channel(&ch1_updated).unwrap();
+        let loaded = store.get_channel("chan-tg").unwrap().unwrap();
+        assert_eq!(loaded.name, "Telegram 更新后");
+        assert_eq!(loaded.allowed_chat_ids, vec!["10001", "10002"]);
+        assert!(!loaded.poll_inbound);
+        assert_eq!(loaded.created_at, 3000);
+
+        assert!(store.delete_channel("chan-fs").unwrap());
+        assert!(!store.delete_channel("chan-fs").unwrap());
+        assert_eq!(store.list_channels().unwrap().len(), 1);
     }
 }

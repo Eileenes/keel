@@ -227,9 +227,18 @@ struct ProtocolModelsTests {
             RpcConstants.Method.botUpdateMemory,
             RpcConstants.Method.botGetConfig,
             RpcConstants.Method.botSetConfig,
+            RpcConstants.Method.botPatrolCreate,
+            RpcConstants.Method.botPatrolList,
+            RpcConstants.Method.botPatrolToggle,
+            RpcConstants.Method.botPatrolRunNow,
+            RpcConstants.Method.botPatrolDelete,
+            RpcConstants.Method.channelUpsert,
+            RpcConstants.Method.channelList,
+            RpcConstants.Method.channelDelete,
+            RpcConstants.Method.channelTest,
         ];
-        #expect(allMethods.count == 57)
-        #expect(Set(allMethods).count == 57)
+        #expect(allMethods.count == 66)
+        #expect(Set(allMethods).count == 66)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -244,8 +253,10 @@ struct ProtocolModelsTests {
             RpcConstants.Event.costUpdated,
             RpcConstants.Event.designContextReceived,
             RpcConstants.Event.botMessage,
+            RpcConstants.Event.patrolCompleted,
+            RpcConstants.Event.channelMessage,
         ]
-        #expect(allEvents.count == 12)
+        #expect(allEvents.count == 14)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 
@@ -818,5 +829,68 @@ struct ProtocolModelsTests {
         let dispatchReencoded = try JSONEncoder().encode(dispatchRes)
         let dispatchReparsed = try JSONDecoder().decode(DesignDispatchResult.self, from: dispatchReencoded)
         #expect(dispatchReparsed == dispatchRes)
+    }
+
+    @Test("BotPatrolJob、PatrolRunResult、RemoteChannelConfig 与 ChannelTestResult 编解码往返")
+    func patrolAndRemoteChannelModelsRoundtrip() throws {
+        let patrolJson = """
+        {
+          "patrol": {
+            "id": "patrol-1",
+            "name": "工作台巡检",
+            "prompt": "汇报当前仓库与冲突",
+            "interval_minutes": 30,
+            "enabled": true,
+            "notify_channels": true,
+            "last_run_at": 1767225800000,
+            "last_summary": "0 冲突",
+            "last_success": true,
+            "created_at": 1767225700000
+          },
+          "assistant_reply": "巡检完成。",
+          "tool_calls_count": 3,
+          "notified_channels": 2,
+          "duration_ms": 25
+        }
+        """
+        let runRes = try JSONDecoder().decode(PatrolRunResult.self, from: Data(patrolJson.utf8))
+        #expect(runRes.patrol.id == "patrol-1")
+        #expect(runRes.patrol.intervalMinutes == 30)
+        #expect(runRes.toolCallsCount == 3)
+        #expect(runRes.notifiedChannels == 2)
+
+        let channelJson = """
+        {
+          "id": "chan-1",
+          "name": "Telegram 主控",
+          "kind": "telegram",
+          "enabled": true,
+          "api_base_url": "https://api.telegram.org",
+          "token_env": "TELEGRAM_BOT_TOKEN",
+          "webhook_url_env": null,
+          "signing_secret_env": null,
+          "allowed_chat_ids": ["10001"],
+          "poll_inbound": true,
+          "created_at": 1767225710000
+        }
+        """
+        let channel = try JSONDecoder().decode(RemoteChannelConfig.self, from: Data(channelJson.utf8))
+        #expect(channel.kind == .telegram)
+        #expect(channel.allowedChatIds == ["10001"])
+        #expect(channel.pollInbound == true)
+
+        let testJson = """
+        {
+          "channel_id": "chan-1",
+          "kind": "generic_webhook",
+          "ok": true,
+          "status_code": 200,
+          "message": "推送成功"
+        }
+        """
+        let testRes = try JSONDecoder().decode(ChannelTestResult.self, from: Data(testJson.utf8))
+        #expect(testRes.kind == .genericWebhook)
+        #expect(testRes.ok == true)
+        #expect(testRes.statusCode == 200)
     }
 }
