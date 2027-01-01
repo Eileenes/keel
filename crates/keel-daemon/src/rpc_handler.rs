@@ -1,0 +1,830 @@
+//! JSON-RPC 2.0 全部 32 个控制面方法的分发路由与参数/响应精确契约实现
+
+use std::path::Path;
+use std::sync::Arc;
+
+use keel_protocol::rpc::{error_codes, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse};
+use keel_protocol::{
+    AgentKind, AnnotationStatus, DiffSide, PermissionDecision, ProcessMetrics, ReviewAnnotation,
+    Session, Worktree,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::config;
+use crate::core::{CoreError, DaemonCore};
+use crate::extension_gateway::RpcDispatchFn;
+use crate::process_monitor::{self, now_ms};
+use crate::race_manager::RaceManager;
+use crate::review_store::build_review_dispatch_prompt;
+use crate::uds_server::{RpcDispatchOutput, UdsRpcDispatcher};
+use crate::worktree_engine::{self, WorktreeError};
+
+/// 构造用于 UDS 服务的异步 RPC 分发器
+pub fn build_uds_dispatcher(core: Arc<DaemonCore>, race_mgr: Arc<RaceManager>) -> UdsRpcDispatcher {
+    Arc::new(move |client_id: u64, req: RpcRequest| {
+        let c = Arc::clone(&core);
+        let r = Arc::clone(&race_mgr);
+        Box::pin(async move { dispatch_rpc(&c, &r, Some(client_id), req).await })
+    })
+}
+
+/// 构造用于 Extension WebSocket 网关的 RPC 分发器
+pub fn build_gateway_dispatcher(core: Arc<DaemonCore>, race_mgr: Arc<RaceManager>) -> RpcDispatchFn {
+    Arc::new(move |req: RpcRequest| {
+        let c = Arc::clone(&core);
+        let r = Arc::clone(&race_mgr);
+        Box::pin(async move { dispatch_rpc(&c, &r, None, req).await.response })
+    })
+}
+
+/// 核心 JSON-RPC 2.0 请求路由入口
+pub async fn dispatch_rpc(
+    core: &Arc<DaemonCore>,
+    race_mgr: &Arc<RaceManager>,
+    client_id: Option<u64>,
+    req: RpcRequest,
+) -> RpcDispatchOutput {
+    if req.jsonrpc != JSONRPC_VERSION {
+        return RpcDispatchOutput::simple(RpcResponse::err(
+            Some(req.id),
+            RpcError::new(
+                error_codes::INVALID_REQUEST,
+                format!("jsonrpc 版本必须为 \"2.0\"，实际收到 \"{}\"", req.jsonrpc),
+                None,
+            ),
+        ));
+    }
+
+    let id = req.id.clone();
+    let params = req.params.clone().unwrap_or(Value::Null);
+
+    match handle_method(core, race_mgr, client_id, &req.method, params).await {
+        Ok((result_val, post_attach)) => RpcDispatchOutput {
+            response: RpcResponse::ok(id, result_val),
+            post_attach_replay: post_attach,
+        },
+        Err(err) => RpcDispatchOutput::simple(RpcResponse::err(Some(id), err)),
+    }
+}
+
+async fn handle_method(
+    core: &Arc<DaemonCore>,
+    race_mgr: &Arc<RaceManager>,
+    client_id: Option<u64>,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Option<(u32, Vec<u8>)>), RpcError> {
+    match method {
+        // ==================== 守护进程元信息 ====================
+        methods::DAEMON_PING => {
+            let res = serde_json::json!({
+                "pong": true,
+                "timestamp_ms": now_ms(),
+            });
+            Ok((res, None))
+        }
+        methods::DAEMON_INFO => {
+            let res = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "uptime_sec": core.started_at.elapsed().as_secs(),
+                "daemon_rss_bytes": process_monitor::self_rss_bytes(),
+                "socket_path": core.socket_path.to_string_lossy(),
+                "listening_tcp_ports": core.extension_gateway.listening_port_count(),
+            });
+            Ok((res, None))
+        }
+
+        // ==================== 仓库管理 ====================
+        methods::REPO_ADD => {
+            #[derive(Deserialize)]
+            struct Params {
+                root_path: String,
+                #[serde(default)]
+                name: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let repo = core
+                .add_repo(&p.root_path, p.name.as_deref())
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "repo": repo }), None))
+        }
+        methods::REPO_LIST => {
+            let repos = core.store.list_repos().map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "repos": repos }), None))
+        }
+        methods::REPO_REMOVE => {
+            #[derive(Deserialize)]
+            struct Params {
+                repo_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            // 移除前先归档并清理该仓库下全部活跃 worktree 与会话进程树
+            if let Ok(wts) = core.store.list_worktrees(Some(&p.repo_id), false) {
+                for wt in wts {
+                    let _ = core.archive_worktree(&wt.id, true, false);
+                }
+            }
+            let removed = core
+                .store
+                .delete_repo(&p.repo_id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "removed": removed }), None))
+        }
+
+        // ==================== Worktree 管理 ====================
+        methods::WORKTREE_LIST => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                repo_id: Option<String>,
+                include_archived: bool,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let worktrees = core
+                .store
+                .list_worktrees(p.repo_id.as_deref(), p.include_archived)
+                .map_err(|e| internal_err(e.to_string()))?;
+            let (metrics_map, _) = core.sample_metrics_snapshot(false);
+
+            #[derive(Serialize)]
+            struct WorktreeListItem {
+                worktree: Worktree,
+                session: Option<Session>,
+                metrics: Option<ProcessMetrics>,
+            }
+            let mut items = Vec::with_capacity(worktrees.len());
+            for wt in worktrees {
+                let session = core
+                    .store
+                    .get_latest_session_for_worktree(&wt.id)
+                    .map_err(|e| internal_err(e.to_string()))?;
+                let metrics = metrics_map.get(&wt.id).cloned();
+                items.push(WorktreeListItem {
+                    worktree: wt,
+                    session,
+                    metrics,
+                });
+            }
+            Ok((serde_json::json!({ "worktrees": items }), None))
+        }
+        methods::WORKTREE_CREATE => {
+            #[derive(Deserialize)]
+            struct Params {
+                repo_id: String,
+                name: String,
+                #[serde(default)]
+                base_ref: Option<String>,
+                #[serde(default)]
+                agent_kind: Option<AgentKind>,
+                #[serde(default)]
+                command: Option<Vec<String>>,
+                #[serde(default)]
+                prompt: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let kind = p.agent_kind.unwrap_or(AgentKind::Shell);
+            let (worktree, session) = core
+                .create_worktree_with_session(
+                    &p.repo_id,
+                    &p.name,
+                    p.base_ref.as_deref(),
+                    kind,
+                    p.command.as_deref(),
+                    p.prompt.as_deref(),
+                    None,
+                )
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok((
+                serde_json::json!({ "worktree": worktree, "session": session }),
+                None,
+            ))
+        }
+        methods::WORKTREE_ARCHIVE => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                force_kill_pgid: Option<bool>,
+                #[serde(default)]
+                delete_branch: Option<bool>,
+            }
+            let p: Params = parse_params(params)?;
+            let (archived, killed_pids) = core
+                .archive_worktree(
+                    &p.worktree_id,
+                    p.force_kill_pgid.unwrap_or(true),
+                    p.delete_branch.unwrap_or(false),
+                )
+                .map_err(core_err_to_rpc)?;
+            Ok((
+                serde_json::json!({ "archived": archived, "killed_pids": killed_pids }),
+                None,
+            ))
+        }
+
+        // ==================== 会话生命周期与流挂载 ====================
+        methods::SESSION_SPAWN => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                agent_kind: AgentKind,
+                #[serde(default)]
+                command: Option<Vec<String>>,
+                #[serde(default)]
+                prompt: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = core
+                .store
+                .get_worktree(&p.worktree_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("Worktree {}", p.worktree_id)))?;
+            let repo = core
+                .store
+                .get_repo(&wt.repo_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("仓库 {}", wt.repo_id)))?;
+            let cfg = config::load_repo_config(Path::new(&repo.root_path))
+                .map_err(|e| invalid_params_err(e.to_string()))?;
+
+            let session = core
+                .spawn_session_for_worktree(
+                    &wt,
+                    &cfg,
+                    p.agent_kind,
+                    p.command.as_deref(),
+                    p.prompt.as_deref(),
+                )
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "session": session }), None))
+        }
+        methods::SESSION_ATTACH => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let session = core
+                .store
+                .get_session(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
+            let replay = core.pty_manager.snapshot_history(&p.session_id);
+            let replay_bytes = replay.len();
+            let stream_id = session.stream_id;
+
+            let post_attach = if client_id.is_some() {
+                Some((stream_id, replay))
+            } else {
+                None
+            };
+
+            Ok((
+                serde_json::json!({
+                    "session": session,
+                    "stream_id": stream_id,
+                    "replay_bytes": replay_bytes,
+                }),
+                post_attach,
+            ))
+        }
+        methods::SESSION_DETACH => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let session = core
+                .store
+                .get_session(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
+            if let Some(cid) = client_id {
+                core.registry.unsubscribe_stream(cid, session.stream_id);
+            }
+            Ok((serde_json::json!({ "detached": true }), None))
+        }
+        methods::SESSION_SUSPEND => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+                #[serde(default)]
+                force: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let outcome = core
+                .agent_tracker
+                .suspend_session(&p.session_id, p.force)
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+
+            let mut obj = serde_json::Map::new();
+            obj.insert("suspended".to_string(), Value::Bool(outcome.suspended));
+            if let Some(reason) = outcome.blocked_reason {
+                obj.insert("blocked_reason".to_string(), Value::String(reason));
+            }
+            obj.insert(
+                "active_ports".to_string(),
+                serde_json::to_value(outcome.active_ports).unwrap_or(Value::Array(vec![])),
+            );
+            if let Some(tok) = outcome.resume_token {
+                obj.insert("resume_token".to_string(), Value::String(tok));
+            }
+            Ok((Value::Object(obj), None))
+        }
+        methods::SESSION_RESUME => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            core.agent_tracker
+                .resume_session(&p.session_id)
+                .await
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+            let session = core
+                .store
+                .get_session(&p.session_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("会话 {}", p.session_id)))?;
+            Ok((serde_json::json!({ "session": session }), None))
+        }
+
+        // ==================== Git 操作 ====================
+        methods::GIT_STATUS => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let status = worktree_engine::git_status(&wt.id, Path::new(&wt.worktree_path))
+                .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(status).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::GIT_DIFF => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                base_ref: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let diff = worktree_engine::git_diff(
+                &wt.id,
+                Path::new(&wt.worktree_path),
+                p.base_ref.as_deref(),
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(diff).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::GIT_LOG => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                limit: Option<u32>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let commits = worktree_engine::git_log(
+                Path::new(&wt.worktree_path),
+                p.limit.unwrap_or(50),
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((serde_json::json!({ "commits": commits }), None))
+        }
+        methods::GIT_COMMIT => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                message: String,
+                #[serde(default)]
+                stage_all: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let commit_hash = worktree_engine::git_commit(
+                Path::new(&wt.worktree_path),
+                &p.message,
+                p.stage_all,
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((serde_json::json!({ "commit_hash": commit_hash }), None))
+        }
+        methods::GIT_MERGE_TO_BASE => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                squash: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let repo = core
+                .store
+                .get_repo(&wt.repo_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| not_found_err(format!("仓库 {}", wt.repo_id)))?;
+            let commit_hash = worktree_engine::git_merge_to_base(
+                Path::new(&repo.root_path),
+                Path::new(&wt.worktree_path),
+                &wt.branch,
+                &wt.base_ref,
+                p.squash,
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::json!({
+                    "merged": true,
+                    "target_branch": wt.base_ref,
+                    "commit_hash": commit_hash,
+                }),
+                None,
+            ))
+        }
+        methods::GIT_PUSH => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                #[serde(default)]
+                remote: Option<String>,
+                #[serde(default)]
+                force: bool,
+                #[serde(default)]
+                force_with_lease: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let remote = p.remote.as_deref().unwrap_or("origin");
+            worktree_engine::git_push(
+                Path::new(&wt.worktree_path),
+                remote,
+                &wt.branch,
+                p.force,
+                p.force_with_lease,
+            )
+            .map_err(wt_err_to_rpc)?;
+            Ok((
+                serde_json::json!({
+                    "pushed": true,
+                    "remote": remote,
+                    "branch": wt.branch,
+                }),
+                None,
+            ))
+        }
+
+        // ==================== 红笔代码审阅批注 ====================
+        methods::REVIEW_ADD_ANNOTATION => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                commit_hash: String,
+                file_path: String,
+                side: DiffSide,
+                line_start: u32,
+                line_end: u32,
+                code_snippet: String,
+                comment_body: String,
+            }
+            let p: Params = parse_params(params)?;
+            let _wt = load_worktree(core, &p.worktree_id)?;
+            let ann = ReviewAnnotation {
+                id: format!("ann-{}", Uuid::new_v4()),
+                worktree_id: p.worktree_id,
+                commit_hash: p.commit_hash,
+                file_path: p.file_path,
+                side: p.side,
+                line_start: p.line_start,
+                line_end: p.line_end,
+                code_snippet: p.code_snippet,
+                comment_body: p.comment_body,
+                status: AnnotationStatus::Open,
+                created_at: now_ms(),
+            };
+            core.store
+                .insert_annotation(&ann)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "annotation": ann }), None))
+        }
+        methods::REVIEW_LIST => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let current_head = worktree_engine::current_head_hash(Path::new(&wt.worktree_path));
+            let annotations = core
+                .store
+                .list_annotations_with_drift(&p.worktree_id, &current_head)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((
+                serde_json::json!({
+                    "current_head": current_head,
+                    "annotations": annotations,
+                }),
+                None,
+            ))
+        }
+        methods::REVIEW_UPDATE => {
+            #[derive(Deserialize)]
+            struct Params {
+                id: String,
+                #[serde(default)]
+                comment_body: Option<String>,
+                #[serde(default)]
+                status: Option<AnnotationStatus>,
+            }
+            let p: Params = parse_params(params)?;
+            let annotation = core
+                .store
+                .update_annotation(&p.id, p.comment_body.as_deref(), p.status)
+                .map_err(|e| match e {
+                    crate::review_store::StoreError::NotFound(m) => not_found_err(m),
+                    other => internal_err(other.to_string()),
+                })?;
+            Ok((serde_json::json!({ "annotation": annotation }), None))
+        }
+        methods::REVIEW_DELETE => {
+            #[derive(Deserialize)]
+            struct Params {
+                id: String,
+            }
+            let p: Params = parse_params(params)?;
+            let deleted = core
+                .store
+                .delete_annotation(&p.id)
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "deleted": deleted }), None))
+        }
+        methods::REVIEW_DISPATCH_TO_AGENT => {
+            #[derive(Deserialize)]
+            struct Params {
+                worktree_id: String,
+                commit_hash: String,
+                annotation_ids: Vec<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let wt = load_worktree(core, &p.worktree_id)?;
+            let current_head = worktree_engine::current_head_hash(Path::new(&wt.worktree_path));
+
+            let mut selected = Vec::with_capacity(p.annotation_ids.len());
+            for aid in &p.annotation_ids {
+                let ann = core
+                    .store
+                    .get_annotation(aid)
+                    .map_err(|e| internal_err(e.to_string()))?
+                    .ok_or_else(|| not_found_err(format!("批注 {aid}")))?;
+                if ann.worktree_id != p.worktree_id {
+                    return Err(invalid_params_err(format!(
+                        "批注 {aid} 不属于 Worktree {}",
+                        p.worktree_id
+                    )));
+                }
+                selected.push(ann);
+            }
+            if selected.is_empty() {
+                return Err(invalid_params_err("annotation_ids 不能为空".to_string()));
+            }
+
+            let session = core
+                .store
+                .get_latest_session_for_worktree(&p.worktree_id)
+                .map_err(|e| internal_err(e.to_string()))?
+                .ok_or_else(|| {
+                    not_found_err(format!(
+                        "Worktree {} 没有可派发的活跃会话",
+                        p.worktree_id
+                    ))
+                })?;
+
+            let (prompt_sent, head_drifted) =
+                build_review_dispatch_prompt(&current_head, &p.commit_hash, &selected);
+
+            core.agent_tracker
+                .dispatch_prompt(&session.id, &prompt_sent)
+                .await
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+
+            let dispatched_count = core
+                .store
+                .mark_annotations_dispatched(&p.annotation_ids)
+                .map_err(|e| internal_err(e.to_string()))?;
+
+            Ok((
+                serde_json::json!({
+                    "dispatched_count": dispatched_count,
+                    "prompt_sent": prompt_sent,
+                    "head_drifted": head_drifted,
+                }),
+                None,
+            ))
+        }
+
+        // ==================== 多模型赛马对比与验收门禁 ====================
+        methods::COMPARE_CREATE_RACE => {
+            #[derive(Deserialize)]
+            struct Params {
+                repo_id: String,
+                prompt_text: String,
+                #[serde(default)]
+                base_ref: Option<String>,
+                agents: Vec<AgentKind>,
+                #[serde(default)]
+                verify_cmd: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let race = race_mgr
+                .create_race(
+                    &p.repo_id,
+                    &p.prompt_text,
+                    p.base_ref.as_deref(),
+                    &p.agents,
+                    p.verify_cmd.as_deref(),
+                )
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "race": race }), None))
+        }
+        methods::COMPARE_STATUS => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                race_id: Option<String>,
+                repo_id: Option<String>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let races = race_mgr
+                .status(p.race_id.as_deref(), p.repo_id.as_deref())
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "races": races }), None))
+        }
+        methods::COMPARE_RUN_VERIFY => {
+            #[derive(Deserialize)]
+            struct Params {
+                race_id: String,
+                #[serde(default)]
+                worktree_id: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let race = race_mgr
+                .run_verify(&p.race_id, p.worktree_id.as_deref())
+                .await
+                .map_err(core_err_to_rpc)?;
+            Ok((serde_json::json!({ "race": race }), None))
+        }
+        methods::COMPARE_PICK_WINNER => {
+            #[derive(Deserialize)]
+            struct Params {
+                race_id: String,
+                winner_worktree_id: String,
+                #[serde(default)]
+                archive_losers: Option<bool>,
+            }
+            let p: Params = parse_params(params)?;
+            let (race, merged_commit, archived_worktree_ids) = race_mgr
+                .pick_winner(
+                    &p.race_id,
+                    &p.winner_worktree_id,
+                    p.archive_losers.unwrap_or(true),
+                )
+                .map_err(core_err_to_rpc)?;
+            Ok((
+                serde_json::json!({
+                    "race": race,
+                    "merged_commit": merged_commit,
+                    "archived_worktree_ids": archived_worktree_ids,
+                }),
+                None,
+            ))
+        }
+
+        // ==================== 权限审批、全局内存与扩展网关 ====================
+        methods::PERMISSION_RESPOND => {
+            #[derive(Deserialize)]
+            struct Params {
+                request_id: String,
+                decision: PermissionDecision,
+            }
+            let p: Params = parse_params(params)?;
+            let accepted = core
+                .agent_tracker
+                .respond_permission(&p.request_id, p.decision)
+                .await
+                .map_err(|e| core_err_to_rpc(CoreError::Tracker(e)))?;
+            Ok((serde_json::json!({ "accepted": accepted }), None))
+        }
+        methods::MEMORY_SUMMARY => {
+            let (_, summary) = core.sample_metrics_snapshot(false);
+            Ok((
+                serde_json::to_value(summary).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::EXTENSION_STATUS => {
+            let st = core.extension_gateway.status();
+            Ok((
+                serde_json::to_value(st).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::EXTENSION_TOGGLE => {
+            #[derive(Deserialize)]
+            struct Params {
+                enabled: bool,
+            }
+            let p: Params = parse_params(params)?;
+            let gw_dispatcher = build_gateway_dispatcher(Arc::clone(core), Arc::clone(race_mgr));
+            let res = core
+                .extension_gateway
+                .toggle(p.enabled, gw_dispatcher)
+                .await
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((
+                serde_json::to_value(res).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+
+        other => Err(RpcError::new(
+            error_codes::METHOD_NOT_FOUND,
+            format!("未注册的 RPC 方法: {other}"),
+            None,
+        )),
+    }
+}
+
+fn load_worktree(core: &DaemonCore, worktree_id: &str) -> Result<Worktree, RpcError> {
+    core.store
+        .get_worktree(worktree_id)
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| not_found_err(format!("Worktree {worktree_id}")))
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params)
+        .map_err(|e| invalid_params_err(format!("请求参数格式错误: {e}")))
+}
+
+fn parse_optional_params<T: for<'de> Deserialize<'de> + Default>(
+    params: Value,
+) -> Result<T, RpcError> {
+    if params.is_null() {
+        return Ok(T::default());
+    }
+    serde_json::from_value(params)
+        .map_err(|e| invalid_params_err(format!("请求参数格式错误: {e}")))
+}
+
+fn invalid_params_err(msg: String) -> RpcError {
+    RpcError::new(error_codes::INVALID_PARAMS, msg, None)
+}
+
+fn not_found_err(msg: String) -> RpcError {
+    RpcError::new(error_codes::INVALID_PARAMS, format!("未找到目标: {msg}"), None)
+}
+
+fn internal_err(msg: String) -> RpcError {
+    RpcError::new(error_codes::INTERNAL_ERROR, msg, None)
+}
+
+fn wt_err_to_rpc(err: WorktreeError) -> RpcError {
+    match err {
+        WorktreeError::ForcePushBlocked => RpcError::new(
+            error_codes::INVALID_PARAMS,
+            WorktreeError::ForcePushBlocked.to_string(),
+            None,
+        ),
+        WorktreeError::InvalidRepo { .. } | WorktreeError::PortExhausted { .. } => {
+            RpcError::new(error_codes::INVALID_PARAMS, err.to_string(), None)
+        }
+        other => RpcError::new(error_codes::INTERNAL_ERROR, other.to_string(), None),
+    }
+}
+
+fn core_err_to_rpc(err: CoreError) -> RpcError {
+    match err {
+        CoreError::NotFound(m) => not_found_err(m),
+        CoreError::Invalid(m) => invalid_params_err(m),
+        CoreError::Config(e) => invalid_params_err(e.to_string()),
+        CoreError::Worktree(e) => wt_err_to_rpc(e),
+        CoreError::Tracker(crate::agent_tracker::TrackerError::SessionNotFound(s))
+        | CoreError::Tracker(crate::agent_tracker::TrackerError::PermissionNotFound(s)) => {
+            not_found_err(s)
+        }
+        other => internal_err(other.to_string()),
+    }
+}

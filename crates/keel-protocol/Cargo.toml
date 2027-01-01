@@ -1,0 +1,14 @@
+[package]
+name = "keel-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keel 多 Agent 编程工作台的核心协议定义与二进制帧编解码层"
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true

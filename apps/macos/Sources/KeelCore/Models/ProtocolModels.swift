@@ -1,0 +1,1129 @@
+// Keel 核心协议领域模型与 JSON-RPC 2.0 结构
+// 与 crates/keel-protocol/src/models.rs 及 rpc.rs 保持 100% 字节与字段级对齐
+
+import Foundation
+
+// MARK: - 通用 Sendable JSON 值
+
+/// 线程安全的动态 JSON 值枚举（对应 Rust `serde_json::Value`）
+public enum JSONValue: Codable, Hashable, Sendable {
+    case null
+    case bool(Bool)
+    case integer(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let boolValue = try? container.decode(Bool.self) {
+            self = .bool(boolValue)
+        } else if let intValue = try? container.decode(Int64.self) {
+            self = .integer(intValue)
+        } else if let doubleValue = try? container.decode(Double.self) {
+            self = .double(doubleValue)
+        } else if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+        } else if let arrayValue = try? container.decode([JSONValue].self) {
+            self = .array(arrayValue)
+        } else if let objectValue = try? container.decode([String: JSONValue].self) {
+            self = .object(objectValue)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "无法解码为有效的 JSONValue"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .integer(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    /// 便捷读取字符串值
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    /// 便捷读取整数值
+    public var int64Value: Int64? {
+        if case .integer(let i) = self { return i }
+        return nil
+    }
+
+    /// 便捷读取布尔值
+    public var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    /// 便捷读取对象字典
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let obj) = self { return obj }
+        return nil
+    }
+
+    /// 便捷读取数组
+    public var arrayValue: [JSONValue]? {
+        if case .array(let arr) = self { return arr }
+        return nil
+    }
+
+    /// 将当前 `JSONValue` 转为强类型 `Decodable` 模型
+    public func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        let data = try JSONEncoder().encode(self)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// 将任意 `Encodable` 转换为 `JSONValue`
+    public static func from<T: Encodable>(_ value: T) throws -> JSONValue {
+        let data = try JSONEncoder().encode(value)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+}
+
+// MARK: - 领域枚举
+
+/// 支持托管的编程 Agent 类型
+public enum AgentKind: String, Codable, Hashable, Sendable, CaseIterable {
+    /// Claude Code CLI
+    case claude
+    /// OpenAI Codex CLI
+    case codex
+    /// 遵循 Agent Client Protocol 的通用结构化 Agent
+    case acp
+    /// 原生交互式 Shell 终端
+    case shell
+
+    /// 中文展示名称
+    public var displayName: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .codex: return "Codex"
+        case .acp: return "ACP Agent"
+        case .shell: return "Shell"
+        }
+    }
+}
+
+/// Agent 会话底层传输模式
+public enum TransportMode: String, Codable, Hashable, Sendable {
+    /// 伪终端字节流模式
+    case pty
+    /// 结构化 JSON-RPC (ACP) 模式
+    case acp
+}
+
+/// Agent 运行时生命周期状态
+public enum AgentState: String, Codable, Hashable, Sendable {
+    /// 进程或会话正在初始化
+    case starting
+    /// 正在执行推理、编辑或工具调用
+    case working
+    /// 等待用户审批权限请求
+    case waitingPermission = "waiting_permission"
+    /// 空闲等待下一条指令
+    case idle
+    /// 任务已完成
+    case done
+    /// 已通过 SIGSTOP 或持久化挂起以节省内存
+    case suspended
+    /// 运行出错
+    case error
+
+    /// 状态中文标签
+    public var displayName: String {
+        switch self {
+        case .starting: return "启动中"
+        case .working: return "运行中"
+        case .waitingPermission: return "待审批"
+        case .idle: return "空闲"
+        case .done: return "已完成"
+        case .suspended: return "已休眠"
+        case .error: return "异常"
+        }
+    }
+}
+
+/// Worktree 生命周期状态
+public enum WorktreeStatus: String, Codable, Hashable, Sendable {
+    /// 活跃使用中
+    case active
+    /// 已归档清理
+    case archived
+}
+
+/// 进程树节点分类（用于资源画像与 MCP 重复检测）
+public enum ProcessCategory: String, Codable, Hashable, Sendable {
+    /// 主 Agent 进程
+    case agent
+    /// MCP 工具服务子进程
+    case mcp
+    /// 本地开发服务器或构建监听器
+    case devServer = "dev_server"
+    /// 其他辅助进程
+    case other
+}
+
+/// Diff 批注所在的代码侧（旧版本 / 新版本）
+public enum DiffSide: String, Codable, Hashable, Sendable {
+    case old
+    case new
+}
+
+/// 代码审阅批注流转状态
+public enum AnnotationStatus: String, Codable, Hashable, Sendable {
+    case open
+    case dispatched
+    case resolved
+    case outdated
+}
+
+/// Diff 区块内单行变更类型
+public enum GitDiffLineKind: String, Codable, Hashable, Sendable {
+    case context
+    case add
+    case del
+}
+
+/// 自动验收门禁执行状态
+public enum VerifyStatus: String, Codable, Hashable, Sendable {
+    case pending
+    case running
+    case passed
+    case failed
+    case skipped
+}
+
+/// 多模型赛马对比分组状态
+public enum RaceStatus: String, Codable, Hashable, Sendable {
+    case running
+    case completed
+    case cancelled
+}
+
+/// 用户对权限请求的审批决策
+public enum PermissionDecision: String, Codable, Hashable, Sendable {
+    /// 仅本次允许
+    case allowOnce = "allow_once"
+    /// 本会话/规则永久允许
+    case allowAlways = "allow_always"
+    /// 拒绝执行
+    case deny
+}
+
+// MARK: - 核心领域结构体
+
+/// 已注册的 Git 仓库元数据
+public struct Repo: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let rootPath: String
+    public let defaultBranch: String
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case rootPath = "root_path"
+        case defaultBranch = "default_branch"
+        case createdAt = "created_at"
+    }
+
+    public init(id: String, name: String, rootPath: String, defaultBranch: String, createdAt: Int64) {
+        self.id = id
+        self.name = name
+        self.rootPath = rootPath
+        self.defaultBranch = defaultBranch
+        self.createdAt = createdAt
+    }
+}
+
+/// 隔离的 Git Worktree 实例及其端口分配信息
+public struct Worktree: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let repoId: String
+    public let name: String
+    public let branch: String
+    public let baseRef: String
+    public let worktreePath: String
+    public let allocatedPort: UInt16
+    public let status: WorktreeStatus
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case repoId = "repo_id"
+        case name
+        case branch
+        case baseRef = "base_ref"
+        case worktreePath = "worktree_path"
+        case allocatedPort = "allocated_port"
+        case status
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        repoId: String,
+        name: String,
+        branch: String,
+        baseRef: String,
+        worktreePath: String,
+        allocatedPort: UInt16,
+        status: WorktreeStatus,
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.repoId = repoId
+        self.name = name
+        self.branch = branch
+        self.baseRef = baseRef
+        self.worktreePath = worktreePath
+        self.allocatedPort = allocatedPort
+        self.status = status
+        self.createdAt = createdAt
+    }
+}
+
+/// 与 Worktree 绑定的 Agent 会话记录
+public struct Session: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let streamId: UInt32
+    public let worktreeId: String
+    public let agentKind: AgentKind
+    public let transportMode: TransportMode
+    public let state: AgentState
+    public let pgid: Int32?
+    public let resumeToken: String?
+    public let lastRssBytes: UInt64
+    public let peakRssBytes: UInt64
+    public let updatedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case streamId = "stream_id"
+        case worktreeId = "worktree_id"
+        case agentKind = "agent_kind"
+        case transportMode = "transport_mode"
+        case state
+        case pgid
+        case resumeToken = "resume_token"
+        case lastRssBytes = "last_rss_bytes"
+        case peakRssBytes = "peak_rss_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        streamId: UInt32,
+        worktreeId: String,
+        agentKind: AgentKind,
+        transportMode: TransportMode,
+        state: AgentState,
+        pgid: Int32? = nil,
+        resumeToken: String? = nil,
+        lastRssBytes: UInt64 = 0,
+        peakRssBytes: UInt64 = 0,
+        updatedAt: Int64
+    ) {
+        self.id = id
+        self.streamId = streamId
+        self.worktreeId = worktreeId
+        self.agentKind = agentKind
+        self.transportMode = transportMode
+        self.state = state
+        self.pgid = pgid
+        self.resumeToken = resumeToken
+        self.lastRssBytes = lastRssBytes
+        self.peakRssBytes = peakRssBytes
+        self.updatedAt = updatedAt
+    }
+}
+
+/// 单个进程树节点采样指标
+public struct ProcessTreeNode: Codable, Hashable, Sendable {
+    public let pid: UInt32
+    public let ppid: UInt32
+    public let name: String
+    public let command: String
+    public let category: ProcessCategory
+    public let rssBytes: UInt64
+    public let listeningPorts: [UInt16]
+
+    enum CodingKeys: String, CodingKey {
+        case pid
+        case ppid
+        case name
+        case command
+        case category
+        case rssBytes = "rss_bytes"
+        case listeningPorts = "listening_ports"
+    }
+
+    public init(
+        pid: UInt32,
+        ppid: UInt32,
+        name: String,
+        command: String,
+        category: ProcessCategory,
+        rssBytes: UInt64,
+        listeningPorts: [UInt16] = []
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.name = name
+        self.command = command
+        self.category = category
+        self.rssBytes = rssBytes
+        self.listeningPorts = listeningPorts
+    }
+}
+
+/// 跨 Worktree 重复拉起的 MCP Server 统计分组
+public struct McpDuplicateGroup: Codable, Hashable, Sendable {
+    public let serverSignature: String
+    public let instanceCount: Int
+    public let totalRssBytes: UInt64
+    public let wastedRssBytes: UInt64
+    public let worktreeIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case serverSignature = "server_signature"
+        case instanceCount = "instance_count"
+        case totalRssBytes = "total_rss_bytes"
+        case wastedRssBytes = "wasted_rss_bytes"
+        case worktreeIds = "worktree_ids"
+    }
+
+    public init(
+        serverSignature: String,
+        instanceCount: Int,
+        totalRssBytes: UInt64,
+        wastedRssBytes: UInt64,
+        worktreeIds: [String]
+    ) {
+        self.serverSignature = serverSignature
+        self.instanceCount = instanceCount
+        self.totalRssBytes = totalRssBytes
+        self.wastedRssBytes = wastedRssBytes
+        self.worktreeIds = worktreeIds
+    }
+}
+
+/// 单个会话及 Worktree 的进程与内存实时指标
+public struct ProcessMetrics: Codable, Hashable, Sendable {
+    public let sessionId: String
+    public let worktreeId: String
+    public let totalRssBytes: UInt64
+    public let agentRssBytes: UInt64
+    public let mcpRssBytes: UInt64
+    public let devServerRssBytes: UInt64
+    public let listeningPorts: [UInt16]
+    public let processes: [ProcessTreeNode]
+    public let sampledAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case totalRssBytes = "total_rss_bytes"
+        case agentRssBytes = "agent_rss_bytes"
+        case mcpRssBytes = "mcp_rss_bytes"
+        case devServerRssBytes = "dev_server_rss_bytes"
+        case listeningPorts = "listening_ports"
+        case processes
+        case sampledAt = "sampled_at"
+    }
+
+    public init(
+        sessionId: String,
+        worktreeId: String,
+        totalRssBytes: UInt64,
+        agentRssBytes: UInt64,
+        mcpRssBytes: UInt64,
+        devServerRssBytes: UInt64,
+        listeningPorts: [UInt16],
+        processes: [ProcessTreeNode],
+        sampledAt: Int64
+    ) {
+        self.sessionId = sessionId
+        self.worktreeId = worktreeId
+        self.totalRssBytes = totalRssBytes
+        self.agentRssBytes = agentRssBytes
+        self.mcpRssBytes = mcpRssBytes
+        self.devServerRssBytes = devServerRssBytes
+        self.listeningPorts = listeningPorts
+        self.processes = processes
+        self.sampledAt = sampledAt
+    }
+}
+
+/// 全局内存概览汇总（含重复 MCP 检测）
+public struct GlobalMemorySummary: Codable, Hashable, Sendable {
+    public let daemonRssBytes: UInt64
+    public let totalWorktreesRssBytes: UInt64
+    public let duplicateMcpGroups: [McpDuplicateGroup]
+    public let sampledAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case daemonRssBytes = "daemon_rss_bytes"
+        case totalWorktreesRssBytes = "total_worktrees_rss_bytes"
+        case duplicateMcpGroups = "duplicate_mcp_groups"
+        case sampledAt = "sampled_at"
+    }
+
+    public init(
+        daemonRssBytes: UInt64,
+        totalWorktreesRssBytes: UInt64,
+        duplicateMcpGroups: [McpDuplicateGroup],
+        sampledAt: Int64
+    ) {
+        self.daemonRssBytes = daemonRssBytes
+        self.totalWorktreesRssBytes = totalWorktreesRssBytes
+        self.duplicateMcpGroups = duplicateMcpGroups
+        self.sampledAt = sampledAt
+    }
+}
+
+/// Worktree 与关联会话、实时资源指标聚合视图（用于侧边栏与看板渲染）
+public struct WorktreeBundle: Codable, Hashable, Sendable, Identifiable {
+    public let worktree: Worktree
+    public let session: Session?
+    public let sessions: [Session]?
+    public let metrics: ProcessMetrics?
+    public let dirtyFilesCount: Int?
+    public let openAnnotationsCount: Int?
+
+    public var id: String { worktree.id }
+
+    /// 提取当前活跃或主会话
+    public var primarySession: Session? {
+        session ?? sessions?.first
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case worktree
+        case session
+        case sessions
+        case metrics
+        case dirtyFilesCount = "dirty_files_count"
+        case openAnnotationsCount = "open_annotations_count"
+    }
+
+    public init(
+        worktree: Worktree,
+        session: Session? = nil,
+        sessions: [Session]? = nil,
+        metrics: ProcessMetrics? = nil,
+        dirtyFilesCount: Int? = nil,
+        openAnnotationsCount: Int? = nil
+    ) {
+        self.worktree = worktree
+        self.session = session
+        self.sessions = sessions
+        self.metrics = metrics
+        self.dirtyFilesCount = dirtyFilesCount
+        self.openAnnotationsCount = openAnnotationsCount
+    }
+}
+
+/// Daemon 元信息响应（`daemon.info`）
+public struct DaemonInfo: Codable, Hashable, Sendable {
+    public let version: String
+    public let pid: UInt32
+    public let socketPath: String
+    public let listeningPortsCount: Int?
+    public let listeningTcpPorts: JSONValue?
+    public let rssBytes: UInt64?
+    public let daemonRssBytes: UInt64?
+    public let uptimeMs: UInt64?
+    public let uptimeSec: UInt64?
+    public let os: String?
+    public let arch: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case pid
+        case socketPath = "socket_path"
+        case listeningPortsCount = "listening_ports_count"
+        case listeningTcpPorts = "listening_tcp_ports"
+        case rssBytes = "rss_bytes"
+        case daemonRssBytes = "daemon_rss_bytes"
+        case uptimeMs = "uptime_ms"
+        case uptimeSec = "uptime_sec"
+        case os
+        case arch
+    }
+
+    public init(
+        version: String,
+        pid: UInt32,
+        socketPath: String,
+        listeningPortsCount: Int? = 0,
+        listeningTcpPorts: JSONValue? = nil,
+        rssBytes: UInt64? = nil,
+        daemonRssBytes: UInt64? = nil,
+        uptimeMs: UInt64? = nil,
+        uptimeSec: UInt64? = nil,
+        os: String? = nil,
+        arch: String? = nil
+    ) {
+        self.version = version
+        self.pid = pid
+        self.socketPath = socketPath
+        self.listeningPortsCount = listeningPortsCount
+        self.listeningTcpPorts = listeningTcpPorts
+        self.rssBytes = rssBytes
+        self.daemonRssBytes = daemonRssBytes
+        self.uptimeMs = uptimeMs
+        self.uptimeSec = uptimeSec
+        self.os = os
+        self.arch = arch
+    }
+}
+
+/// 绑定在具体文件行号上的代码审阅批注
+public struct ReviewAnnotation: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let worktreeId: String
+    public let commitHash: String
+    public let filePath: String
+    public let side: DiffSide
+    public let lineStart: UInt32
+    public let lineEnd: UInt32
+    public let codeSnippet: String
+    public let commentBody: String
+    public let status: AnnotationStatus
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case worktreeId = "worktree_id"
+        case commitHash = "commit_hash"
+        case filePath = "file_path"
+        case side
+        case lineStart = "line_start"
+        case lineEnd = "line_end"
+        case codeSnippet = "code_snippet"
+        case commentBody = "comment_body"
+        case status
+        case createdAt = "created_at"
+    }
+}
+
+/// 单个文件的 Git 状态摘要
+public struct GitFileStatus: Codable, Hashable, Sendable {
+    public let path: String
+    public let statusCode: String
+    public let staged: Bool
+    public let additions: UInt32
+    public let deletions: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case statusCode = "status_code"
+        case staged
+        case additions
+        case deletions
+    }
+}
+
+/// Diff 区块中的单行内容
+public struct GitDiffLine: Codable, Hashable, Sendable {
+    public let kind: GitDiffLineKind
+    public let oldLine: UInt32?
+    public let newLine: UInt32?
+    public let content: String
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case oldLine = "old_line"
+        case newLine = "new_line"
+        case content
+    }
+}
+
+/// Diff 中的单个 Hunk 区块
+public struct GitDiffHunk: Codable, Hashable, Sendable {
+    public let header: String
+    public let oldStart: UInt32
+    public let oldLines: UInt32
+    public let newStart: UInt32
+    public let newLines: UInt32
+    public let lines: [GitDiffLine]
+
+    enum CodingKeys: String, CodingKey {
+        case header
+        case oldStart = "old_start"
+        case oldLines = "old_lines"
+        case newStart = "new_start"
+        case newLines = "new_lines"
+        case lines
+    }
+}
+
+/// 单个文件的完整 Diff 结构
+public struct GitDiffFile: Codable, Hashable, Sendable {
+    public let path: String
+    public let oldPath: String?
+    public let status: String
+    public let additions: UInt32
+    public let deletions: UInt32
+    public let isBinary: Bool
+    public let hunks: [GitDiffHunk]
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case oldPath = "old_path"
+        case status
+        case additions
+        case deletions
+        case isBinary = "is_binary"
+        case hunks
+    }
+}
+
+/// `git.diff` RPC 方法返回体
+public struct GitDiffResponse: Codable, Hashable, Sendable {
+    public let worktreeId: String
+    public let commitHash: String
+    public let files: [GitDiffFile]
+
+    enum CodingKeys: String, CodingKey {
+        case worktreeId = "worktree_id"
+        case commitHash = "commit_hash"
+        case files
+    }
+}
+
+/// 赛马对比中单个参赛 Agent 的实时状态与指标
+public struct RaceEntry: Codable, Hashable, Sendable {
+    public let raceId: String
+    public let worktreeId: String
+    public let sessionId: String
+    public let agentKind: AgentKind
+    public let state: AgentState
+    public let verifyStatus: VerifyStatus
+    public let verifyOutput: String?
+    public let durationMs: UInt64
+    public let peakRssBytes: UInt64
+    public let filesChanged: UInt32
+    public let linesAdded: UInt32
+    public let linesDeleted: UInt32
+    public let estimatedCostUsd: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case raceId = "race_id"
+        case worktreeId = "worktree_id"
+        case sessionId = "session_id"
+        case agentKind = "agent_kind"
+        case state
+        case verifyStatus = "verify_status"
+        case verifyOutput = "verify_output"
+        case durationMs = "duration_ms"
+        case peakRssBytes = "peak_rss_bytes"
+        case filesChanged = "files_changed"
+        case linesAdded = "lines_added"
+        case linesDeleted = "lines_deleted"
+        case estimatedCostUsd = "estimated_cost_usd"
+    }
+}
+
+/// 多模型并行赛马（Compare Race）任务组
+public struct RaceGroup: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let repoId: String
+    public let promptText: String
+    public let baseRef: String
+    public let verifyCmd: String?
+    public let winnerWtId: String?
+    public let status: RaceStatus
+    public let entries: [RaceEntry]
+    public let createdAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case repoId = "repo_id"
+        case promptText = "prompt_text"
+        case baseRef = "base_ref"
+        case verifyCmd = "verify_cmd"
+        case winnerWtId = "winner_wt_id"
+        case status
+        case entries
+        case createdAt = "created_at"
+    }
+}
+
+/// Agent 工具调用权限审批请求
+public struct PermissionRequest: Codable, Hashable, Sendable, Identifiable {
+    public let requestId: String
+    public let sessionId: String
+    public let worktreeId: String
+    public let toolName: String
+    public let description: String
+    public let commandPreview: String?
+    public let createdAt: Int64
+
+    public var id: String { requestId }
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case toolName = "tool_name"
+        case description
+        case commandPreview = "command_preview"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        requestId: String,
+        sessionId: String,
+        worktreeId: String,
+        toolName: String,
+        description: String,
+        commandPreview: String? = nil,
+        createdAt: Int64
+    ) {
+        self.requestId = requestId
+        self.sessionId = sessionId
+        self.worktreeId = worktreeId
+        self.toolName = toolName
+        self.description = description
+        self.commandPreview = commandPreview
+        self.createdAt = createdAt
+    }
+}
+
+/// Agent 状态变更事件载荷（`event.agent_state`）
+public struct AgentStateEvent: Codable, Hashable, Sendable {
+    public let sessionId: String
+    public let worktreeId: String
+    public let state: AgentState
+    public let streamId: UInt32?
+    public let updatedAt: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case worktreeId = "worktree_id"
+        case state
+        case streamId = "stream_id"
+        case updatedAt = "updated_at"
+    }
+}
+
+/// PTY 重连环形缓冲重同步事件载荷（`event.pty_resync`）
+public struct PtyResyncEvent: Codable, Hashable, Sendable {
+    public let sessionId: String?
+    public let streamId: UInt32
+    public let reason: String?
+    /// Base64 编码的环形缓冲原始终端字节快照
+    public let dataBase64: String?
+    /// 备选原始字节数组形式（兼容不同服务端序列化）
+    public let bytes: [UInt8]?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case streamId = "stream_id"
+        case reason
+        case dataBase64 = "data_base64"
+        case bytes
+    }
+
+    /// 提取重同步历史缓冲字节
+    public var decodedData: Data? {
+        if let b64 = dataBase64, let data = Data(base64Encoded: b64) {
+            return data
+        }
+        if let bytes {
+            return Data(bytes)
+        }
+        return nil
+    }
+}
+
+// MARK: - JSON-RPC 2.0 基础信令与方法常量
+
+/// JSON-RPC 2.0 协议版本与常量
+public enum RpcConstants {
+    public static let version = "2.0"
+
+    /// 标准错误码
+    public enum ErrorCode {
+        public static let parseError: Int32 = -32700
+        public static let invalidRequest: Int32 = -32600
+        public static let methodNotFound: Int32 = -32601
+        public static let invalidParams: Int32 = -32602
+        public static let internalError: Int32 = -32603
+    }
+
+    /// Keel JSON-RPC 2.0 全部方法名常量（与 Rust `rpc::methods` 一一对应）
+    public enum Method {
+        public static let daemonPing = "daemon.ping"
+        public static let daemonInfo = "daemon.info"
+
+        public static let repoAdd = "repo.add"
+        public static let repoList = "repo.list"
+        public static let repoRemove = "repo.remove"
+
+        public static let worktreeList = "worktree.list"
+        public static let worktreeCreate = "worktree.create"
+        public static let worktreeArchive = "worktree.archive"
+
+        public static let sessionSpawn = "session.spawn"
+        public static let sessionAttach = "session.attach"
+        public static let sessionDetach = "session.detach"
+        public static let sessionSuspend = "session.suspend"
+        public static let sessionResume = "session.resume"
+
+        public static let gitStatus = "git.status"
+        public static let gitDiff = "git.diff"
+        public static let gitLog = "git.log"
+        public static let gitCommit = "git.commit"
+        public static let gitMergeToBase = "git.merge_to_base"
+        public static let gitPush = "git.push"
+
+        public static let reviewAddAnnotation = "review.add_annotation"
+        public static let reviewList = "review.list"
+        public static let reviewUpdate = "review.update"
+        public static let reviewDelete = "review.delete"
+        public static let reviewDispatchToAgent = "review.dispatch_to_agent"
+
+        public static let compareCreateRace = "compare.create_race"
+        public static let compareStatus = "compare.status"
+        public static let compareRunVerify = "compare.run_verify"
+        public static let comparePickWinner = "compare.pick_winner"
+
+        public static let permissionRespond = "permission.respond"
+        public static let memorySummary = "memory.summary"
+        public static let extensionStatus = "extension.status"
+        public static let extensionToggle = "extension.toggle"
+    }
+
+    /// Keel 服务端主动推送事件常量（与 Rust `rpc::events` 一一对应）
+    public enum Event {
+        public static let agentState = "event.agent_state"
+        public static let processMetrics = "event.process_metrics"
+        public static let globalMemory = "event.global_memory"
+        public static let gitChanged = "event.git_changed"
+        public static let permissionRequested = "event.permission_requested"
+        public static let ptyResync = "event.pty_resync"
+        public static let raceUpdated = "event.race_updated"
+    }
+}
+
+/// JSON-RPC 2.0 请求/响应关联 ID（无标签联合：整数或字符串）
+public enum RpcId: Codable, Hashable, Sendable {
+    case number(Int64)
+    case string(String)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        // 优先拦截布尔值，避免 Foundation 桥接将 true/false 误判为整数
+        if (try? container.decode(Bool.self)) != nil {
+            throw DecodingError.typeMismatch(
+                RpcId.self,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "RpcId 不接受布尔值"
+                )
+            )
+        }
+        if let num = try? container.decode(Int64.self) {
+            self = .number(num)
+        } else if let str = try? container.decode(String.self) {
+            self = .string(str)
+        } else {
+            throw DecodingError.typeMismatch(
+                RpcId.self,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "RpcId 必须为整数或字符串"
+                )
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .number(let num):
+            try container.encode(num)
+        case .string(let str):
+            try container.encode(str)
+        }
+    }
+}
+
+/// JSON-RPC 2.0 请求体
+public struct RpcRequest: Codable, Hashable, Sendable {
+    public let jsonrpc: String
+    public let id: RpcId
+    public let method: String
+    public let params: JSONValue?
+
+    public init(id: RpcId, method: String, params: JSONValue? = nil) {
+        self.jsonrpc = RpcConstants.version
+        self.id = id
+        self.method = method
+        self.params = params
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        try container.encode(id, forKey: .id)
+        try container.encode(method, forKey: .method)
+        try container.encodeIfPresent(params, forKey: .params)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case jsonrpc
+        case id
+        case method
+        case params
+    }
+}
+
+/// JSON-RPC 2.0 错误详情对象
+public struct RpcError: Codable, Hashable, Sendable, Error {
+    public let code: Int32
+    public let message: String
+    public let data: JSONValue?
+
+    public init(code: Int32, message: String, data: JSONValue? = nil) {
+        self.code = code
+        self.message = message
+        self.data = data
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(code, forKey: .code)
+        try container.encode(message, forKey: .message)
+        try container.encodeIfPresent(data, forKey: .data)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case data
+    }
+}
+
+/// JSON-RPC 2.0 响应体
+public struct RpcResponse: Codable, Hashable, Sendable {
+    public let jsonrpc: String
+    public let id: RpcId?
+    public let result: JSONValue?
+    public let error: RpcError?
+
+    public init(jsonrpc: String = RpcConstants.version, id: RpcId?, result: JSONValue?, error: RpcError?) {
+        self.jsonrpc = jsonrpc
+        self.id = id
+        self.result = result
+        self.error = error
+    }
+
+    public static func ok(id: RpcId, result: JSONValue) -> RpcResponse {
+        RpcResponse(jsonrpc: RpcConstants.version, id: id, result: result, error: nil)
+    }
+
+    public static func err(id: RpcId?, error: RpcError) -> RpcResponse {
+        RpcResponse(jsonrpc: RpcConstants.version, id: id, result: nil, error: error)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(result, forKey: .result)
+        try container.encodeIfPresent(error, forKey: .error)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case jsonrpc
+        case id
+        case result
+        case error
+    }
+}
+
+/// JSON-RPC 2.0 单向推送通知（无 `id` 字段）
+public struct RpcNotification: Codable, Hashable, Sendable {
+    public let jsonrpc: String
+    public let method: String
+    public let params: JSONValue?
+
+    public init(method: String, params: JSONValue? = nil) {
+        self.jsonrpc = RpcConstants.version
+        self.method = method
+        self.params = params
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        try container.encode(method, forKey: .method)
+        try container.encodeIfPresent(params, forKey: .params)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case jsonrpc
+        case method
+        case params
+    }
+}
+
+/// 区分入站 `RpcJson` 帧是响应还是单向事件通知
+public enum IncomingRpcMessage: Hashable, Sendable {
+    case response(RpcResponse)
+    case notification(RpcNotification)
+
+    /// 从原始 JSON 字节解析为响应或服务端推送事件
+    public static func decode(from data: Data) throws -> IncomingRpcMessage {
+        let decoder = JSONDecoder()
+        // 先检查是否包含 "method" 且没有 "id"，以精确区分 Notification 与 Response
+        let raw = try decoder.decode(JSONValue.self, from: data)
+        if case .object(let map) = raw {
+            if map["method"] != nil && map["id"] == nil {
+                let notification = try decoder.decode(RpcNotification.self, from: data)
+                return .notification(notification)
+            }
+        }
+        let response = try decoder.decode(RpcResponse.self, from: data)
+        return .response(response)
+    }
+}
+
+/// 辅助格式化字节数为易读的 MB/GB 字符串
+public func formatBytesMB(_ bytes: UInt64) -> String {
+    let mb = Double(bytes) / (1024.0 * 1024.0)
+    if mb >= 1024.0 {
+        return String(format: "%.2f GB", mb / 1024.0)
+    } else if mb >= 10.0 {
+        return String(format: "%.0f MB", mb)
+    } else {
+        return String(format: "%.1f MB", mb)
+    }
+}

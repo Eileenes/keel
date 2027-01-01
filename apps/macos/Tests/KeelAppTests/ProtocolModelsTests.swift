@@ -1,0 +1,265 @@
+// 协议模型与 JSON-RPC 2.0 编解码测试
+// 核对与 Rust crates/keel-protocol/src/models.rs 和 rpc.rs 的 snake_case 字段及枚举标签完全一致
+
+import Foundation
+import Testing
+@testable import KeelCore
+
+@Suite("ProtocolModels 领域模型与 JSON-RPC 契约测试")
+struct ProtocolModelsTests {
+    @Test("JSON-RPC 请求、成功/失败响应与单向推送通知编解码对齐")
+    func rpcStructuresRoundtrip() throws {
+        let req = RpcRequest(
+            id: .string("req-1"),
+            method: RpcConstants.Method.worktreeCreate,
+            params: .object([
+                "repo_id": .string("repo-1"),
+                "name": .string("feat-auth"),
+            ])
+        )
+        let reqData = try JSONEncoder().encode(req)
+        let reqDecoded = try JSONDecoder().decode(RpcRequest.self, from: reqData)
+        #expect(reqDecoded == req)
+
+        // 验证无 error 字段的成功响应与 Rust skip_serializing_if 行为一致
+        let okResp = RpcResponse.ok(id: .number(10), result: .object(["status": .string("ok")]))
+        let okData = try JSONEncoder().encode(okResp)
+        let okStr = String(decoding: okData, as: UTF8.self)
+        #expect(!okStr.contains("\"error\""))
+        let okMsg = try IncomingRpcMessage.decode(from: okData)
+        #expect(okMsg == .response(okResp))
+
+        // 验证无 result 字段的失败响应
+        let errResp = RpcResponse.err(
+            id: .number(11),
+            error: RpcError(code: RpcConstants.ErrorCode.methodNotFound, message: "未知方法")
+        )
+        let errData = try JSONEncoder().encode(errResp)
+        let errStr = String(decoding: errData, as: UTF8.self)
+        #expect(!errStr.contains("\"result\""))
+        #expect(try IncomingRpcMessage.decode(from: errData) == .response(errResp))
+
+        // 验证无 id 字段的 Notification 被识别为 .notification
+        let notif = RpcNotification(
+            method: RpcConstants.Event.permissionRequested,
+            params: .object(["request_id": .string("perm-99")])
+        )
+        let notifData = try JSONEncoder().encode(notif)
+        let notifStr = String(decoding: notifData, as: UTF8.self)
+        #expect(!notifStr.contains("\"id\""))
+        #expect(try IncomingRpcMessage.decode(from: notifData) == .notification(notif))
+    }
+
+    @Test("RpcId 拒绝布尔值并正确区分整数与字符串")
+    func rpcIdUntaggedValidation() throws {
+        let numId = try JSONDecoder().decode(RpcId.self, from: Data("123".utf8))
+        #expect(numId == .number(123))
+
+        let strId = try JSONDecoder().decode(RpcId.self, from: Data("\"abc-1\"".utf8))
+        #expect(strId == .string("abc-1"))
+
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(RpcId.self, from: Data("true".utf8))
+        }
+    }
+
+    @Test("GlobalMemorySummary 与 McpDuplicateGroup 蛇形命名 JSON 往返")
+    func globalMemorySummaryAndMcpDuplicateGroup() throws {
+        let rawJson = """
+        {
+          "daemon_rss_bytes": 18874368,
+          "total_worktrees_rss_bytes": 1610612736,
+          "duplicate_mcp_groups": [
+            {
+              "server_signature": "npx @modelcontextprotocol/server-filesystem",
+              "instance_count": 4,
+              "total_rss_bytes": 536870912,
+              "wasted_rss_bytes": 402653184,
+              "worktree_ids": ["wt-1", "wt-2", "wt-3", "wt-4"]
+            }
+          ],
+          "sampled_at": 1767225600123
+        }
+        """
+
+        let summary = try JSONDecoder().decode(GlobalMemorySummary.self, from: Data(rawJson.utf8))
+        #expect(summary.daemonRssBytes == 18_874_368)
+        #expect(summary.totalWorktreesRssBytes == 1_610_612_736)
+        #expect(summary.duplicateMcpGroups.count == 1)
+        #expect(summary.duplicateMcpGroups[0].instanceCount == 4)
+        #expect(summary.duplicateMcpGroups[0].wastedRssBytes == 402_653_184)
+        #expect(summary.duplicateMcpGroups[0].worktreeIds == ["wt-1", "wt-2", "wt-3", "wt-4"])
+
+        let reencoded = try JSONEncoder().encode(summary)
+        let reparsed = try JSONDecoder().decode(GlobalMemorySummary.self, from: reencoded)
+        #expect(reparsed == summary)
+    }
+
+    @Test("WorktreeBundle、ProcessMetrics 与 PermissionRequest 全字段解码")
+    func worktreeBundleAndMetrics() throws {
+        let rawJson = """
+        {
+          "worktree": {
+            "id": "wt-auth",
+            "repo_id": "repo-keel",
+            "name": "feat-auth",
+            "branch": "keel/feat-auth",
+            "base_ref": "main",
+            "worktree_path": "/tmp/keel/.keel/worktrees/feat-auth",
+            "allocated_port": 14010,
+            "status": "active",
+            "created_at": 1767225600000
+          },
+          "session": {
+            "id": "sess-1",
+            "stream_id": 3,
+            "worktree_id": "wt-auth",
+            "agent_kind": "claude",
+            "transport_mode": "pty",
+            "state": "waiting_permission",
+            "pgid": 43210,
+            "resume_token": "tok-xyz",
+            "last_rss_bytes": 268435456,
+            "peak_rss_bytes": 335544320,
+            "updated_at": 1767225605000
+          },
+          "metrics": {
+            "session_id": "sess-1",
+            "worktree_id": "wt-auth",
+            "total_rss_bytes": 536870912,
+            "agent_rss_bytes": 268435456,
+            "mcp_rss_bytes": 134217728,
+            "dev_server_rss_bytes": 134217728,
+            "listening_ports": [14010],
+            "processes": [
+              {
+                "pid": 43210,
+                "ppid": 1,
+                "name": "claude",
+                "command": "claude --dangerously-skip-permissions",
+                "category": "agent",
+                "rss_bytes": 268435456,
+                "listening_ports": []
+              },
+              {
+                "pid": 43215,
+                "ppid": 43210,
+                "name": "node",
+                "command": "node server.js",
+                "category": "dev_server",
+                "rss_bytes": 134217728,
+                "listening_ports": [14010]
+              }
+            ],
+            "sampled_at": 1767225605000
+          }
+        }
+        """
+
+        let bundle = try JSONDecoder().decode(WorktreeBundle.self, from: Data(rawJson.utf8))
+        #expect(bundle.worktree.allocatedPort == 14010)
+        #expect(bundle.worktree.status == .active)
+        #expect(bundle.primarySession?.agentKind == .claude)
+        #expect(bundle.primarySession?.state == .waitingPermission)
+        #expect(bundle.primarySession?.streamId == 3)
+        #expect(bundle.metrics?.processes.count == 2)
+        #expect(bundle.metrics?.processes[1].category == .devServer)
+        #expect(bundle.metrics?.processes[1].listeningPorts == [14010])
+    }
+
+    @Test("核对 RPC 方法与事件常量表数量和命名规范")
+    func rpcConstantsIntegrity() {
+        let allMethods = [
+            RpcConstants.Method.daemonPing,
+            RpcConstants.Method.daemonInfo,
+            RpcConstants.Method.repoAdd,
+            RpcConstants.Method.repoList,
+            RpcConstants.Method.repoRemove,
+            RpcConstants.Method.worktreeList,
+            RpcConstants.Method.worktreeCreate,
+            RpcConstants.Method.worktreeArchive,
+            RpcConstants.Method.sessionSpawn,
+            RpcConstants.Method.sessionAttach,
+            RpcConstants.Method.sessionDetach,
+            RpcConstants.Method.sessionSuspend,
+            RpcConstants.Method.sessionResume,
+            RpcConstants.Method.gitStatus,
+            RpcConstants.Method.gitDiff,
+            RpcConstants.Method.gitLog,
+            RpcConstants.Method.gitCommit,
+            RpcConstants.Method.gitMergeToBase,
+            RpcConstants.Method.gitPush,
+            RpcConstants.Method.reviewAddAnnotation,
+            RpcConstants.Method.reviewList,
+            RpcConstants.Method.reviewUpdate,
+            RpcConstants.Method.reviewDelete,
+            RpcConstants.Method.reviewDispatchToAgent,
+            RpcConstants.Method.compareCreateRace,
+            RpcConstants.Method.compareStatus,
+            RpcConstants.Method.compareRunVerify,
+            RpcConstants.Method.comparePickWinner,
+            RpcConstants.Method.permissionRespond,
+            RpcConstants.Method.memorySummary,
+            RpcConstants.Method.extensionStatus,
+            RpcConstants.Method.extensionToggle,
+        ]
+        #expect(allMethods.count == 32)
+        #expect(Set(allMethods).count == 32)
+
+        let allEvents = [
+            RpcConstants.Event.agentState,
+            RpcConstants.Event.processMetrics,
+            RpcConstants.Event.globalMemory,
+            RpcConstants.Event.gitChanged,
+            RpcConstants.Event.permissionRequested,
+            RpcConstants.Event.ptyResync,
+            RpcConstants.Event.raceUpdated,
+        ]
+        #expect(allEvents.count == 7)
+        #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
+    }
+
+    @Test("DaemonInfo 与 PtyResyncEvent 多形态字段兼容解码")
+    func daemonInfoAndPtyResyncCompatibility() throws {
+        let webFormatInfo = """
+        {
+          "version": "0.1.0",
+          "pid": 9527,
+          "uptime_sec": 3600,
+          "daemon_rss_bytes": 19922944,
+          "socket_path": "/Users/test/Library/Application Support/Keel/keel.sock",
+          "listening_tcp_ports": 0
+        }
+        """
+        let info = try JSONDecoder().decode(DaemonInfo.self, from: Data(webFormatInfo.utf8))
+        #expect(info.pid == 9527)
+        #expect(info.uptimeSec == 3600)
+        #expect(info.daemonRssBytes == 19_922_944)
+        #expect(info.listeningTcpPorts == .integer(0))
+
+        // uds_server.rs 慢消费者提示格式（无 session_id，仅 stream_id 与 reason）
+        let slowConsumerResync = """
+        {
+          "stream_id": 5,
+          "reason": "slow_consumer_dropped_old_frames"
+        }
+        """
+        let ev1 = try JSONDecoder().decode(PtyResyncEvent.self, from: Data(slowConsumerResync.utf8))
+        #expect(ev1.streamId == 5)
+        #expect(ev1.sessionId == nil)
+        #expect(ev1.decodedData == nil)
+
+        // Base64 重放快照格式
+        let b64 = Data("hello replay".utf8).base64EncodedString()
+        let snapshotResync = """
+        {
+          "session_id": "sess-1",
+          "stream_id": 5,
+          "data_base64": "\(b64)"
+        }
+        """
+        let ev2 = try JSONDecoder().decode(PtyResyncEvent.self, from: Data(snapshotResync.utf8))
+        #expect(ev2.sessionId == "sess-1")
+        #expect(ev2.decodedData == Data("hello replay".utf8))
+    }
+}

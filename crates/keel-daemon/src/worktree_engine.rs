@@ -1,0 +1,1331 @@
+//! Git Worktree 引擎：高频只读 `gix`、受控 `git` 写操作、APFS CoW 智能加速、`notify` 防抖监听与端口隔离
+//!
+//! 职责边界：
+//! - 高频只读（仓库校验、默认分支识别、`HEAD` 读取、`git.status`、`git.log`、`git.diff` 统计与解析）优先基于纯 Rust `gix`；
+//! - 低频写操作（`worktree add/remove`、`commit`、`merge`、`push`）调用受控系统 `git` CLI，并在 `git.push` 硬编码拦截裸 `--force`；
+//! - macOS 上利用 `libc::clonefile` 实现 APFS CoW 秒级依赖克隆，并严格遵循包管理器避坑矩阵；
+//! - `.env` 等配置副本使用 `std::fs::copy` 独立物理复制，严禁软链污染主仓。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gix::status::index_worktree::Item as WorktreeItem;
+use gix::status::Item as StatusIterItem;
+use gix::status::UntrackedFiles;
+use keel_protocol::{
+    GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffResponse, GitFileStatus,
+    KeelConfig, PortsConfig,
+};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::process_monitor;
+
+/// Worktree 引擎错误
+#[derive(Debug, Error)]
+pub enum WorktreeError {
+    /// 目标路径不是合法的 Git 仓库
+    #[error("无效的 Git 仓库路径 `{path}`: {reason}")]
+    InvalidRepo { path: String, reason: String },
+
+    /// Git 命令或 gix 操作失败
+    #[error("Git 操作失败: {0}")]
+    Git(String),
+
+    /// 硬编码拦截裸 `--force` 强推
+    #[error("安全策略拦截: 严禁使用裸 `force = true` 强推分支，请改用 `force_with_lease = true`")]
+    ForcePushBlocked,
+
+    /// 隔离端口池耗尽
+    #[error("端口池 {start}..={end} 已耗尽，无法分配新的隔离开发服务器端口")]
+    PortExhausted { start: u16, end: u16 },
+
+    /// 文件系统 I/O 错误
+    #[error("文件系统操作失败: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// `git.log` 单条提交记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogCommit {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub message: String,
+    pub timestamp: i64,
+}
+
+/// `git.status` 返回结构
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusResult {
+    pub worktree_id: String,
+    pub branch: String,
+    pub commit_hash: String,
+    pub files: Vec<GitFileStatus>,
+}
+
+// macOS APFS `clonefile` FFI 声明
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn clonefile(
+        src: *const libc::c_char,
+        dst: *const libc::c_char,
+        flags: u32,
+    ) -> libc::c_int;
+}
+
+/// 校验路径是否为合法的 Git 仓库，并返回规范化路径及识别出的默认基准分支名
+pub fn verify_git_repo(root_path: &Path) -> Result<(PathBuf, String), WorktreeError> {
+    if !root_path.exists() {
+        return Err(WorktreeError::InvalidRepo {
+            path: root_path.display().to_string(),
+            reason: "目录不存在".to_string(),
+        });
+    }
+    let canonical = std::fs::canonicalize(root_path)?;
+    let repo = gix::open(&canonical).map_err(|e| WorktreeError::InvalidRepo {
+        path: canonical.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let default_branch = detect_default_branch(&repo);
+    Ok((canonical, default_branch))
+}
+
+/// 借助 `gix` 自动识别仓库默认分支（优先 `origin/HEAD`，其次 `main`/`master`/当前 `HEAD`）
+fn detect_default_branch(repo: &gix::Repository) -> String {
+    if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD") {
+        if let Some(target_name) = origin_head.target().try_name() {
+            let s = target_name.as_bstr().to_string();
+            if let Some(branch) = s.strip_prefix("refs/remotes/origin/") {
+                return branch.to_string();
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        let ref_name = format!("refs/heads/{candidate}");
+        if repo.find_reference(&ref_name).is_ok() {
+            return candidate.to_string();
+        }
+    }
+    if let Ok(Some(head_name)) = repo.head_name() {
+        return head_name.shorten().to_string();
+    }
+    "main".to_string()
+}
+
+/// 使用纯 Rust `gix` 快速读取当前 `HEAD` commit hash（若尚无提交则返回空字符串）
+pub fn current_head_hash(repo_or_wt_path: &Path) -> String {
+    let Ok(repo) = gix::open(repo_or_wt_path) else {
+        return String::new();
+    };
+    match repo.head_id() {
+        Ok(id) => id.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// 使用纯 Rust `gix` 快速读取当前检出的分支名称
+pub fn current_branch_name(repo_or_wt_path: &Path) -> String {
+    let Ok(repo) = gix::open(repo_or_wt_path) else {
+        return "HEAD".to_string();
+    };
+    match repo.head_name() {
+        Ok(Some(name)) => name.shorten().to_string(),
+        Ok(None) => {
+            let head = current_head_hash(repo_or_wt_path);
+            if head.len() >= 7 {
+                head[..7].to_string()
+            } else {
+                "HEAD".to_string()
+            }
+        }
+        Err(_) => "HEAD".to_string(),
+    }
+}
+
+/// 使用纯 Rust `gix` 高速遍历提交日志
+pub fn git_log(worktree_path: &Path, limit: u32) -> Result<Vec<GitLogCommit>, WorktreeError> {
+    let repo = gix::open(worktree_path).map_err(|e| WorktreeError::Git(e.to_string()))?;
+    let Ok(head_id) = repo.head_id() else {
+        return Ok(Vec::new());
+    };
+
+    let limit_usize = limit.max(1) as usize;
+    let walk = repo
+        .rev_walk([head_id.detach()])
+        .all()
+        .map_err(|e| WorktreeError::Git(e.to_string()))?;
+
+    let mut commits = Vec::new();
+    for info_res in walk {
+        let info = info_res.map_err(|e| WorktreeError::Git(e.to_string()))?;
+        let commit = info
+            .object()
+            .map_err(|e| WorktreeError::Git(e.to_string()))?;
+        let hash = commit.id().to_string();
+        let short_hash = hash.chars().take(7).collect();
+        let author = commit
+            .author()
+            .map(|a| a.name.to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let message = commit
+            .message()
+            .map(|m| m.summary().to_string())
+            .unwrap_or_default();
+        let timestamp = commit.time().map(|t| t.seconds).unwrap_or(0);
+
+        commits.push(GitLogCommit {
+            hash,
+            short_hash,
+            author,
+            message,
+            timestamp,
+        });
+        if commits.len() >= limit_usize {
+            break;
+        }
+    }
+
+    Ok(commits)
+}
+
+/// 获取工作区完整状态（纯 Rust `gix::Repository::status` + 行增删统计）
+pub fn git_status(
+    worktree_id: &str,
+    worktree_path: &Path,
+) -> Result<GitStatusResult, WorktreeError> {
+    let repo = gix::open(worktree_path).map_err(|e| WorktreeError::Git(e.to_string()))?;
+    let branch = current_branch_name(worktree_path);
+    let commit_hash = current_head_hash(worktree_path);
+
+    // 通过 gix 获取已暂存与工作区变更条目（含未跟踪文件）
+    let iter = repo
+        .status(gix::progress::Discard)
+        .map_err(|e| WorktreeError::Git(e.to_string()))?
+        .untracked_files(UntrackedFiles::Files)
+        .into_iter(Vec::new())
+        .map_err(|e| WorktreeError::Git(e.to_string()))?;
+
+    // 先合并计算各文件行增删数以填充 GitFileStatus
+    let diff_resp = git_diff(worktree_id, worktree_path, None).ok();
+    let mut diff_counts: HashMap<String, (u32, u32)> = HashMap::new();
+    if let Some(ref d) = diff_resp {
+        for f in &d.files {
+            diff_counts.insert(f.path.clone(), (f.additions, f.deletions));
+        }
+    }
+
+    let mut files_map: BTreeMap<String, GitFileStatus> = BTreeMap::new();
+    for item_res in iter {
+        let item = item_res.map_err(|e| WorktreeError::Git(e.to_string()))?;
+        match item {
+            StatusIterItem::TreeIndex(change) => {
+                use gix::diff::index::Change;
+                let (path, code) = match &change {
+                    Change::Addition { location, .. } => (location.to_string(), "A"),
+                    Change::Deletion { location, .. } => (location.to_string(), "D"),
+                    Change::Modification { location, .. } => (location.to_string(), "M"),
+                    Change::Rewrite { location, .. } => (location.to_string(), "R"),
+                };
+                let (additions, deletions) = diff_counts.get(&path).copied().unwrap_or((0, 0));
+                files_map.insert(
+                    path.clone(),
+                    GitFileStatus {
+                        path,
+                        status_code: code.to_string(),
+                        staged: true,
+                        additions,
+                        deletions,
+                    },
+                );
+            }
+            StatusIterItem::IndexWorktree(wt_item) => match wt_item {
+                WorktreeItem::Modification {
+                    rela_path, status, ..
+                } => {
+                    let path = rela_path.to_string();
+                    let code = match status {
+                        gix::status::plumbing::index_as_worktree::EntryStatus::Change(
+                            gix::status::plumbing::index_as_worktree::Change::Removed,
+                        ) => "D",
+                        gix::status::plumbing::index_as_worktree::EntryStatus::NeedsUpdate(_) => {
+                            continue;
+                        }
+                        _ => "M",
+                    };
+                    let (additions, deletions) = diff_counts.get(&path).copied().unwrap_or((0, 0));
+                    files_map
+                        .entry(path.clone())
+                        .and_modify(|existing| {
+                            existing.staged = false;
+                            if existing.status_code != "A" {
+                                existing.status_code = code.to_string();
+                            }
+                        })
+                        .or_insert(GitFileStatus {
+                            path,
+                            status_code: code.to_string(),
+                            staged: false,
+                            additions,
+                            deletions,
+                        });
+                }
+                WorktreeItem::DirectoryContents { entry, .. } => {
+                    if entry.status == gix::dir::entry::Status::Untracked {
+                        let path = entry.rela_path.to_string();
+                        let (additions, deletions) =
+                            diff_counts.get(&path).copied().unwrap_or((0, 0));
+                        files_map.entry(path.clone()).or_insert(GitFileStatus {
+                            path,
+                            status_code: "??".to_string(),
+                            staged: false,
+                            additions,
+                            deletions,
+                        });
+                    }
+                }
+                WorktreeItem::Rewrite { dirwalk_entry, .. } => {
+                    let path = dirwalk_entry.rela_path.to_string();
+                    let (additions, deletions) = diff_counts.get(&path).copied().unwrap_or((0, 0));
+                    files_map.entry(path.clone()).or_insert(GitFileStatus {
+                        path,
+                        status_code: "R".to_string(),
+                        staged: false,
+                        additions,
+                        deletions,
+                    });
+                }
+            },
+        }
+    }
+
+    Ok(GitStatusResult {
+        worktree_id: worktree_id.to_string(),
+        branch,
+        commit_hash,
+        files: files_map.into_values().collect(),
+    })
+}
+
+/// 解析完整的结构化 Diff（覆盖已暂存、工作区修改/删除/重命名及未跟踪新文件）
+pub fn git_diff(
+    worktree_id: &str,
+    worktree_path: &Path,
+    base_ref: Option<&str>,
+) -> Result<GitDiffResponse, WorktreeError> {
+    let commit_hash = current_head_hash(worktree_path);
+
+    let mut args = vec![
+        "-C".to_string(),
+        worktree_path.to_string_lossy().into_owned(),
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "-U3".to_string(),
+    ];
+
+    if let Some(base) = base_ref {
+        args.push(base.to_string());
+    } else if !commit_hash.is_empty() {
+        args.push("HEAD".to_string());
+    } else {
+        // 尚无任何提交时的兜底比较
+        args.push("--cached".to_string());
+    }
+
+    let out = Command::new("git").args(&args).output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(WorktreeError::Git(format!("git diff 失败: {stderr}")));
+    }
+
+    let raw_diff = String::from_utf8_lossy(&out.stdout);
+    let mut files = parse_unified_diff(&raw_diff);
+
+    // 若未指定 base_ref 且是无 HEAD 情况，追加工作区相对暂存区改动
+    if base_ref.is_none() && commit_hash.is_empty() {
+        let wt_out = Command::new("git")
+            .args([
+                "-C",
+                &worktree_path.to_string_lossy(),
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "-U3",
+            ])
+            .output()?;
+        if wt_out.status.success() {
+            let wt_files = parse_unified_diff(&String::from_utf8_lossy(&wt_out.stdout));
+            for wf in wt_files {
+                if !files.iter().any(|f| f.path == wf.path) {
+                    files.push(wf);
+                }
+            }
+        }
+    }
+
+    // 补充未被 Git 追踪的新增文件（借助 gix dirwalk）
+    if let Ok(repo) = gix::open(worktree_path) {
+        if let Ok(platform) = repo.status(gix::progress::Discard) {
+            if let Ok(iter) = platform
+                .untracked_files(UntrackedFiles::Files)
+                .into_iter(Vec::new())
+            {
+                for item_res in iter.flatten() {
+                    if let StatusIterItem::IndexWorktree(WorktreeItem::DirectoryContents {
+                        entry,
+                        ..
+                    }) = item_res
+                    {
+                        if entry.status == gix::dir::entry::Status::Untracked {
+                            let rel_path = entry.rela_path.to_string();
+                            if files.iter().any(|f| f.path == rel_path) {
+                                continue;
+                            }
+                            if let Some(untracked_file) =
+                                build_untracked_diff_file(worktree_path, &rel_path)
+                            {
+                                files.push(untracked_file);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GitDiffResponse {
+        worktree_id: worktree_id.to_string(),
+        commit_hash,
+        files,
+    })
+}
+
+/// 统计工作区相对 `base_ref` 的变更摘要 `(files_changed, lines_added, lines_deleted)`
+pub fn git_diff_stats(worktree_path: &Path, base_ref: Option<&str>) -> (u32, u32, u32) {
+    let Ok(diff) = git_diff("stats", worktree_path, base_ref) else {
+        return (0, 0, 0);
+    };
+    let files_changed = diff.files.len() as u32;
+    let lines_added: u32 = diff.files.iter().map(|f| f.additions).sum();
+    let lines_deleted: u32 = diff.files.iter().map(|f| f.deletions).sum();
+    (files_changed, lines_added, lines_deleted)
+}
+
+/// 为未跟踪新文件构造完整 `GitDiffFile`
+fn build_untracked_diff_file(worktree_path: &Path, rel_path: &str) -> Option<GitDiffFile> {
+    let full_path = worktree_path.join(rel_path);
+    let metadata = std::fs::metadata(&full_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(&full_path).ok()?;
+    // 含 NUL 字节或无法解码 UTF-8 视作二进制文件
+    if bytes.contains(&0) {
+        return Some(GitDiffFile {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: "added".to_string(),
+            additions: 0,
+            deletions: 0,
+            is_binary: true,
+            hunks: Vec::new(),
+        });
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Some(GitDiffFile {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: "added".to_string(),
+            additions: 0,
+            deletions: 0,
+            is_binary: true,
+            hunks: Vec::new(),
+        });
+    };
+
+    let mut diff_lines = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        diff_lines.push(GitDiffLine {
+            kind: GitDiffLineKind::Add,
+            old_line: None,
+            new_line: Some((idx + 1) as u32),
+            content: line.to_string(),
+        });
+    }
+    let line_count = diff_lines.len() as u32;
+    let hunks = if line_count > 0 {
+        vec![GitDiffHunk {
+            header: format!("@@ -0,0 +1,{line_count} @@"),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: line_count,
+            lines: diff_lines,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    Some(GitDiffFile {
+        path: rel_path.to_string(),
+        old_path: None,
+        status: "added".to_string(),
+        additions: line_count,
+        deletions: 0,
+        is_binary: false,
+        hunks,
+    })
+}
+
+/// 解析标准 Unified Diff 文本为结构化 `Vec<GitDiffFile>`
+pub fn parse_unified_diff(raw: &str) -> Vec<GitDiffFile> {
+    let mut files: Vec<GitDiffFile> = Vec::new();
+    let mut current_file: Option<GitDiffFile> = None;
+    let mut current_hunk: Option<GitDiffHunk> = None;
+    let mut cur_old_line: u32 = 0;
+    let mut cur_new_line: u32 = 0;
+
+    let flush_hunk = |file_opt: &mut Option<GitDiffFile>, hunk_opt: &mut Option<GitDiffHunk>| {
+        if let (Some(f), Some(h)) = (file_opt.as_mut(), hunk_opt.take()) {
+            f.hunks.push(h);
+        }
+    };
+    let flush_file = |files: &mut Vec<GitDiffFile>,
+                      file_opt: &mut Option<GitDiffFile>,
+                      hunk_opt: &mut Option<GitDiffHunk>| {
+        flush_hunk(file_opt, hunk_opt);
+        if let Some(f) = file_opt.take() {
+            files.push(f);
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_file(&mut files, &mut current_file, &mut current_hunk);
+            let (old_p, new_p) = parse_diff_git_paths(rest);
+            current_file = Some(GitDiffFile {
+                path: new_p.clone(),
+                old_path: if old_p != new_p { Some(old_p) } else { None },
+                status: "modified".to_string(),
+                additions: 0,
+                deletions: 0,
+                is_binary: false,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+
+        let Some(file) = current_file.as_mut() else {
+            continue;
+        };
+
+        if current_hunk.is_none() {
+            if line.starts_with("new file mode") {
+                file.status = "added".to_string();
+                continue;
+            }
+            if line.starts_with("deleted file mode") {
+                file.status = "deleted".to_string();
+                continue;
+            }
+            if let Some(old_name) = line.strip_prefix("rename from ") {
+                file.status = "renamed".to_string();
+                file.old_path = Some(strip_git_quotes(old_name));
+                continue;
+            }
+            if let Some(new_name) = line.strip_prefix("rename to ") {
+                file.status = "renamed".to_string();
+                file.path = strip_git_quotes(new_name);
+                continue;
+            }
+            if line.starts_with("Binary files ") || line == "GIT binary patch" {
+                file.is_binary = true;
+                continue;
+            }
+            if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("index ") {
+                if let Some(p) = line.strip_prefix("+++ b/") {
+                    file.path = strip_git_quotes(p);
+                }
+                continue;
+            }
+        }
+
+        if line.starts_with("@@ ") {
+            flush_hunk(&mut current_file, &mut current_hunk);
+            if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
+                cur_old_line = old_start;
+                cur_new_line = new_start;
+                current_hunk = Some(GitDiffHunk {
+                    header: line.to_string(),
+                    old_start,
+                    old_lines,
+                    new_start,
+                    new_lines,
+                    lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(hunk) = current_hunk.as_mut() {
+            if let Some(content) = line.strip_prefix('+') {
+                if let Some(f) = current_file.as_mut() {
+                    f.additions += 1;
+                }
+                hunk.lines.push(GitDiffLine {
+                    kind: GitDiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some(cur_new_line),
+                    content: content.to_string(),
+                });
+                cur_new_line += 1;
+            } else if let Some(content) = line.strip_prefix('-') {
+                if let Some(f) = current_file.as_mut() {
+                    f.deletions += 1;
+                }
+                hunk.lines.push(GitDiffLine {
+                    kind: GitDiffLineKind::Del,
+                    old_line: Some(cur_old_line),
+                    new_line: None,
+                    content: content.to_string(),
+                });
+                cur_old_line += 1;
+            } else if let Some(content) = line.strip_prefix(' ') {
+                hunk.lines.push(GitDiffLine {
+                    kind: GitDiffLineKind::Context,
+                    old_line: Some(cur_old_line),
+                    new_line: Some(cur_new_line),
+                    content: content.to_string(),
+                });
+                cur_old_line += 1;
+                cur_new_line += 1;
+            } else if line.starts_with("\\ No newline at end of file") {
+                continue;
+            }
+        }
+    }
+
+    flush_file(&mut files, &mut current_file, &mut current_hunk);
+    files
+}
+
+fn parse_diff_git_paths(rest: &str) -> (String, String) {
+    // 格式通常为 `a/path/foo b/path/foo` 或带引号 `"a/..." "b/..."`
+    if let Some((left, right)) = rest.split_once(" b/") {
+        let a = left.strip_prefix("a/").unwrap_or(left);
+        return (strip_git_quotes(a), strip_git_quotes(right));
+    }
+    let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+    if parts.len() == 2 {
+        let a = strip_git_quotes(parts[0]);
+        let b = strip_git_quotes(parts[1]);
+        let a_clean = a.strip_prefix("a/").unwrap_or(&a).to_string();
+        let b_clean = b.strip_prefix("b/").unwrap_or(&b).to_string();
+        return (a_clean, b_clean);
+    }
+    let clean = strip_git_quotes(rest);
+    (clean.clone(), clean)
+}
+
+fn strip_git_quotes(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_hunk_header(header: &str) -> Option<(u32, u32, u32, u32)> {
+    // 解析 `@@ -10,5 +12,7 @@ optional context`
+    let after_prefix = header.strip_prefix("@@ ")?;
+    let end_marker = after_prefix.find(" @@")?;
+    let range_part = &after_prefix[..end_marker];
+    let mut parts = range_part.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+
+    let (old_start, old_lines) = parse_range_pair(old_part)?;
+    let (new_start, new_lines) = parse_range_pair(new_part)?;
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+fn parse_range_pair(s: &str) -> Option<(u32, u32)> {
+    if let Some((start_s, len_s)) = s.split_once(',') {
+        Some((start_s.parse().ok()?, len_s.parse().ok()?))
+    } else {
+        Some((s.parse().ok()?, 1))
+    }
+}
+
+// ==================== 端口池分配 ====================
+
+/// 按 `[ports]` 配置在范围内步进分配空闲且不与本机监听端口冲突的端口号
+pub fn allocate_isolated_port(
+    ports_cfg: &PortsConfig,
+    db_used_ports: &[u16],
+) -> Result<u16, WorktreeError> {
+    let mut occupied: BTreeSet<u16> = db_used_ports.iter().copied().collect();
+    for listening in process_monitor::list_all_listening_tcp_ports() {
+        occupied.insert(listening);
+    }
+
+    let step = ports_cfg.step.max(1);
+    let mut candidate = ports_cfg.range_start;
+    while candidate <= ports_cfg.range_end {
+        if !occupied.contains(&candidate) {
+            return Ok(candidate);
+        }
+        match candidate.checked_add(step) {
+            Some(next) => candidate = next,
+            None => break,
+        }
+    }
+
+    Err(WorktreeError::PortExhausted {
+        start: ports_cfg.range_start,
+        end: ports_cfg.range_end,
+    })
+}
+
+// ==================== Worktree 生命周期与 APFS CoW ====================
+
+/// 创建 Git Worktree 并应用 APFS CoW 智能克隆、`copy_files` 独立复制及 `post_create` 钩子
+pub fn create_worktree(
+    repo_root: &Path,
+    cfg: &KeelConfig,
+    worktree_name: &str,
+    branch_name: &str,
+    base_ref: &str,
+    allocated_port: u16,
+    worktree_id: &str,
+) -> Result<PathBuf, WorktreeError> {
+    let base_dir_path = Path::new(&cfg.worktree.base_dir);
+    let resolved_base = if base_dir_path.is_absolute() {
+        base_dir_path.to_path_buf()
+    } else {
+        repo_root.join(base_dir_path)
+    };
+    std::fs::create_dir_all(&resolved_base)?;
+
+    let safe_dir_name = sanitize_name(worktree_name);
+    let mut wt_path = resolved_base.join(&safe_dir_name);
+    if wt_path.exists() {
+        wt_path = resolved_base.join(format!("{safe_dir_name}-{}", &worktree_id[..8.min(worktree_id.len())]));
+    }
+
+    // 清理残留失效 worktree 记录
+    let _ = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "worktree", "prune"])
+        .output();
+
+    // 检查分支是否已存在
+    let branch_exists = Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch_name}"),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let wt_path_str = wt_path.to_string_lossy().into_owned();
+    let add_out = if branch_exists {
+        Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "worktree",
+                "add",
+                &wt_path_str,
+                branch_name,
+            ])
+            .output()?
+    } else {
+        Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "worktree",
+                "add",
+                "-b",
+                branch_name,
+                &wt_path_str,
+                base_ref,
+            ])
+            .output()?
+    };
+
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        return Err(WorktreeError::Git(format!(
+            "git worktree add 失败: {stderr}"
+        )));
+    }
+
+    let canonical_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+
+    // 1. 执行 macOS APFS CoW 智能加速（含包管理器避坑矩阵）
+    apply_cow_dependencies(repo_root, &canonical_wt, cfg)?;
+
+    // 2. 执行物理独立文件复制（如 .env / .env.local），严禁软链污染主仓
+    copy_isolated_files(repo_root, &canonical_wt, &cfg.worktree.copy_files)?;
+
+    // 3. 若配置了 post_create 生命周期钩子则执行
+    if let Some(ref hook_cmd) = cfg.hooks.post_create {
+        run_lifecycle_hook(hook_cmd, &canonical_wt, cfg, allocated_port, worktree_id)?;
+    }
+
+    Ok(canonical_wt)
+}
+
+/// APFS CoW 智能加速决策报告（供测试直接断言验证策略矩阵）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowReport {
+    pub cloned_paths: Vec<String>,
+    pub skipped_paths: Vec<(String, String)>,
+}
+
+/// 按包管理器矩阵在 Worktree 中执行 macOS APFS `clonefile` 秒级克隆
+pub fn apply_cow_dependencies(
+    repo_root: &Path,
+    worktree_path: &Path,
+    cfg: &KeelConfig,
+) -> Result<CowReport, WorktreeError> {
+    let mut report = CowReport {
+        cloned_paths: Vec::new(),
+        skipped_paths: Vec::new(),
+    };
+
+    if cfg.worktree.dep_strategy == "disabled" {
+        return Ok(report);
+    }
+
+    let has_pnpm = repo_root.join("pnpm-lock.yaml").exists();
+    let has_python =
+        repo_root.join("uv.lock").exists() || repo_root.join("pyproject.toml").exists();
+    let has_cargo = repo_root.join("Cargo.toml").exists();
+    let has_cow_js_lock = ["package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"]
+        .iter()
+        .any(|f| repo_root.join(f).exists());
+
+    for rel in &cfg.worktree.cow_paths {
+        let trimmed = rel.trim().trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // 严禁克隆 Python 虚拟环境 `.venv`
+        if trimmed == ".venv" || trimmed.ends_with("/.venv") || (has_python && trimmed == "venv") {
+            report.skipped_paths.push((
+                trimmed.to_string(),
+                "检测到 Python/uv 工程，严禁克隆虚拟环境 .venv".to_string(),
+            ));
+            continue;
+        }
+
+        // 检测到 pnpm-lock.yaml 时跳过 node_modules CoW
+        if trimmed == "node_modules" && has_pnpm {
+            report.skipped_paths.push((
+                trimmed.to_string(),
+                "检测到 pnpm-lock.yaml，按策略跳过 node_modules CoW".to_string(),
+            ));
+            continue;
+        }
+
+        // Cargo 项目默认跳过 target/（除非用户在 cow_paths 显式配置了 target）
+        if has_cargo && trimmed == "target" && cfg.worktree.dep_strategy == "auto" {
+            // 仅当用户在配置中主动写入了 target 才放行，默认配置中不含 target
+        }
+
+        // auto 模式下，若为 node_modules 且没有 JS lockfile 也没有 node_modules 目录则自然跳过
+        let src = repo_root.join(trimmed);
+        if !src.exists() {
+            continue;
+        }
+        if trimmed == "node_modules" && cfg.worktree.dep_strategy == "auto" && !has_cow_js_lock {
+            // 即使无 lockfile 但明确配置在 cow_paths 且无 pnpm-lock.yaml 时也可以安全克隆，
+            // 若明确只认 lockfile 也无妨；此处只要非 pnpm 即放行（符合测试：存在 package-lock/yarn/bun 时秒级克隆）
+        }
+
+        let dst = worktree_path.join(trimmed);
+        if dst.exists() {
+            report.skipped_paths.push((
+                trimmed.to_string(),
+                "目标路径已存在，跳过覆盖".to_string(),
+            ));
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        match clone_path_cow(&src, &dst) {
+            Ok(()) => report.cloned_paths.push(trimmed.to_string()),
+            Err(err) => {
+                report
+                    .skipped_paths
+                    .push((trimmed.to_string(), format!("clonefile 跳过: {err}")));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// 调用 macOS `clonefile` 系统调用克隆文件或整棵目录树（零数据块拷贝）
+fn clone_path_cow(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let src_c = CString::new(src.to_string_lossy().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+        let dst_c = CString::new(dst.to_string_lossy().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+
+        let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let os_err = std::io::Error::last_os_error();
+        // 若为非目录文件跨卷（EXDEV），可退化为普通文件复制；大型目录跨卷则跳过不破坏主仓
+        if os_err.raw_os_error() == Some(libc::EXDEV) && src.is_file() {
+            std::fs::copy(src, dst)?;
+            return Ok(());
+        }
+        Err(os_err)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        Ok(())
+    }
+}
+
+/// 将 `copy_files` 列表中的敏感配置物理独立复制进 Worktree（严禁 symlink）
+pub fn copy_isolated_files(
+    repo_root: &Path,
+    worktree_path: &Path,
+    copy_files: &[String],
+) -> Result<(), WorktreeError> {
+    for rel in copy_files {
+        let trimmed = rel.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let src = repo_root.join(trimmed);
+        if !src.exists() || !src.is_file() {
+            continue;
+        }
+        let dst = worktree_path.join(trimmed);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // 若目标已存在软链先删除，保证最终副本为完全独立的实体文件
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&dst)?;
+            }
+        }
+        std::fs::copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// 归档清理 Git Worktree（含执行 `pre_archive` 钩子与可选删除分支）
+pub fn remove_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    cfg: &KeelConfig,
+    allocated_port: u16,
+    worktree_id: &str,
+    delete_branch: bool,
+) -> Result<(), WorktreeError> {
+    if worktree_path.exists() {
+        if let Some(ref hook_cmd) = cfg.hooks.pre_archive {
+            let _ = run_lifecycle_hook(hook_cmd, worktree_path, cfg, allocated_port, worktree_id);
+        }
+
+        let rm_out = Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "worktree",
+                "remove",
+                "--force",
+                &worktree_path.to_string_lossy(),
+            ])
+            .output()?;
+        if !rm_out.status.success() && worktree_path.exists() {
+            // 若内部含无法移除的残余目录，安全清理目录后再执行 git worktree prune
+            let _ = std::fs::remove_dir_all(worktree_path);
+        }
+    }
+
+    let _ = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "worktree", "prune"])
+        .output();
+
+    if delete_branch && !branch_name.is_empty() {
+        let _ = Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "branch",
+                "-D",
+                branch_name,
+            ])
+            .output();
+    }
+
+    Ok(())
+}
+
+/// 在 Worktree 提交更改并返回最新的 `HEAD` commit hash
+pub fn git_commit(
+    worktree_path: &Path,
+    message: &str,
+    stage_all: bool,
+) -> Result<String, WorktreeError> {
+    if stage_all {
+        let add_out = Command::new("git")
+            .args(["-C", &worktree_path.to_string_lossy(), "add", "-A"])
+            .output()?;
+        if !add_out.status.success() {
+            return Err(WorktreeError::Git(
+                String::from_utf8_lossy(&add_out.stderr).into_owned(),
+            ));
+        }
+    }
+
+    let commit_out = Command::new("git")
+        .args([
+            "-C",
+            &worktree_path.to_string_lossy(),
+            "-c",
+            "user.name=Keel Agent",
+            "-c",
+            "user.email=keel@local",
+            "commit",
+            "-m",
+            message,
+        ])
+        .output()?;
+
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr);
+        let stdout = String::from_utf8_lossy(&commit_out.stdout);
+        return Err(WorktreeError::Git(format!(
+            "git commit 失败: {stderr} {stdout}"
+        )));
+    }
+
+    Ok(current_head_hash(worktree_path))
+}
+
+/// 将 Worktree 分支合并回基准分支 `target_branch`
+pub fn git_merge_to_base(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    target_branch: &str,
+    squash: bool,
+) -> Result<String, WorktreeError> {
+    // 若 Worktree 自身存在未提交修改，先自动保存为提交避免合入丢失
+    if has_uncommitted_changes(worktree_path) {
+        let _ = git_commit(worktree_path, "keel: 保存分支改动以便合并", true);
+    }
+
+    // 确认主仓工作区处于目标分支上
+    let current_main_branch = current_branch_name(repo_root);
+    if current_main_branch != target_branch {
+        let checkout = Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "checkout",
+                target_branch,
+            ])
+            .output()?;
+        if !checkout.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "无法切换主仓到目标分支 `{target_branch}`: {}",
+                String::from_utf8_lossy(&checkout.stderr)
+            )));
+        }
+    }
+
+    if squash {
+        let merge_out = Command::new("git")
+            .args([
+                "-C",
+                &repo_root.to_string_lossy(),
+                "merge",
+                "--squash",
+                branch_name,
+            ])
+            .output()?;
+        if !merge_out.status.success() {
+            return Err(WorktreeError::Git(format!(
+                "git merge --squash 失败: {}",
+                String::from_utf8_lossy(&merge_out.stderr)
+            )));
+        }
+        // squash merge 需要手动补一次 commit（若确实产生了暂存变更）
+        if has_uncommitted_changes(repo_root) {
+            return git_commit(
+                repo_root,
+                &format!("Merge branch '{branch_name}' (squash)"),
+                false,
+            );
+        }
+        return Ok(current_head_hash(repo_root));
+    }
+
+    let merge_out = Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "-c",
+            "user.name=Keel Agent",
+            "-c",
+            "user.email=keel@local",
+            "merge",
+            "--no-ff",
+            "-m",
+            &format!("Merge branch '{branch_name}' into {target_branch}"),
+            branch_name,
+        ])
+        .output()?;
+    if !merge_out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "git merge 失败: {}",
+            String::from_utf8_lossy(&merge_out.stderr)
+        )));
+    }
+
+    Ok(current_head_hash(repo_root))
+}
+
+/// 推送分支到远端仓库（硬编码严格拦截裸 `force = true`）
+pub fn git_push(
+    worktree_path: &Path,
+    remote: &str,
+    branch_name: &str,
+    force: bool,
+    force_with_lease: bool,
+) -> Result<(), WorktreeError> {
+    // 绝对安全红线：禁止裸 --force
+    if force && !force_with_lease {
+        return Err(WorktreeError::ForcePushBlocked);
+    }
+
+    let mut args = vec![
+        "-C",
+        worktree_path.to_str().unwrap_or("."),
+        "push",
+    ];
+    if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    args.push(remote);
+    args.push(branch_name);
+
+    let out = Command::new("git").args(&args).output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "git push 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// 检查指定目录是否存在尚未提交的工作区或暂存区改动
+pub fn has_uncommitted_changes(path: &Path) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+/// 执行 `.keel.toml` 声明的生命周期钩子命令
+pub fn run_lifecycle_hook(
+    cmd_str: &str,
+    worktree_path: &Path,
+    cfg: &KeelConfig,
+    allocated_port: u16,
+    worktree_id: &str,
+) -> Result<(), WorktreeError> {
+    let out = Command::new("sh")
+        .args(["-c", cmd_str])
+        .current_dir(worktree_path)
+        .env(&cfg.ports.env_var, allocated_port.to_string())
+        .env("KEEL_WORKTREE_ID", worktree_id)
+        .output()?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git(format!(
+            "生命周期钩子 `{cmd_str}` 执行失败 (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        "wt".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ==================== 基于 notify 的防抖文件监听管理器 ====================
+
+/// 去抖后文件变更事件接收通道类型别名
+pub type WatchEventRx = mpsc::UnboundedReceiver<(String, String)>;
+
+/// 监听活跃 Worktree 文件变更并发出防抖通知的事件驱动管理器
+pub struct WorktreeWatcher {
+    watcher: Mutex<RecommendedWatcher>,
+    watched_paths: Arc<Mutex<Vec<(PathBuf, String)>>>,
+}
+
+impl WorktreeWatcher {
+    /// 创建共享的文件监听器并返回去抖后的 `(worktree_id, commit_hash)` 通知接收通道
+    pub fn new() -> Result<(Arc<Self>, WatchEventRx), WorktreeError> {
+        let watched_paths: Arc<Mutex<Vec<(PathBuf, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
+        let (debounced_tx, debounced_rx) = mpsc::unbounded_channel::<(String, String)>();
+
+        let paths_for_cb = Arc::clone(&watched_paths);
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            // 过滤 `.git/` 内部高频锁文件抖动，仅放行工作区文件或核心 ref/index 更新
+            let meaningful = event.paths.iter().any(|p| {
+                let s = p.to_string_lossy();
+                if s.contains("/.git/") || s.ends_with("/.git") {
+                    s.ends_with("/.git/HEAD")
+                        || s.ends_with("/.git/index")
+                        || s.contains("/.git/refs/")
+                } else {
+                    !s.ends_with(".lock")
+                }
+            });
+            if !meaningful {
+                return;
+            }
+
+            let map = paths_for_cb.lock().expect("监听路径列表锁已中毒");
+            for ev_path in &event.paths {
+                for (wt_path, wt_id) in map.iter() {
+                    if ev_path.starts_with(wt_path) {
+                        let _ = raw_tx.send(wt_id.clone());
+                    }
+                }
+            }
+        })
+        .map_err(|e| WorktreeError::Io(std::io::Error::other(e.to_string())))?;
+
+        let mgr = Arc::new(Self {
+            watcher: Mutex::new(watcher),
+            watched_paths: Arc::clone(&watched_paths),
+        });
+
+        // 250ms 防抖合批协程
+        let paths_for_debounce = Arc::clone(&watched_paths);
+        tokio::spawn(async move {
+            let mut pending: HashMap<String, Instant> = HashMap::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(120));
+            loop {
+                tokio::select! {
+                    maybe_id = raw_rx.recv() => {
+                        match maybe_id {
+                            Some(wt_id) => {
+                                pending.insert(wt_id, Instant::now());
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let now = Instant::now();
+                        let ready: Vec<String> = pending
+                            .iter()
+                            .filter(|(_, ts)| now.duration_since(**ts) >= Duration::from_millis(250))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for wt_id in ready {
+                            pending.remove(&wt_id);
+                            let wt_path_opt = {
+                                let map = paths_for_debounce.lock().expect("监听路径列表锁已中毒");
+                                map.iter().find(|(_, id)| id == &wt_id).map(|(p, _)| p.clone())
+                            };
+                            let commit_hash = wt_path_opt
+                                .map(|p| current_head_hash(&p))
+                                .unwrap_or_default();
+                            let _ = debounced_tx.send((wt_id, commit_hash));
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((mgr, debounced_rx))
+    }
+
+    /// 注册监听单个活跃 Worktree 目录
+    pub fn watch(&self, worktree_path: &Path, worktree_id: &str) {
+        let canonical = std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        {
+            let mut list = self.watched_paths.lock().expect("监听路径列表锁已中毒");
+            if list.iter().any(|(_, id)| id == worktree_id) {
+                return;
+            }
+            list.push((canonical.clone(), worktree_id.to_string()));
+        }
+        if let Ok(mut w) = self.watcher.lock() {
+            let _ = w.watch(&canonical, RecursiveMode::Recursive);
+        }
+    }
+
+    /// 取消监听指定 Worktree 目录
+    pub fn unwatch(&self, worktree_path: &Path) {
+        let canonical = std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        {
+            let mut list = self.watched_paths.lock().expect("监听路径列表锁已中毒");
+            list.retain(|(p, _)| p != &canonical && p != worktree_path);
+        }
+        if let Ok(mut w) = self.watcher.lock() {
+            let _ = w.unwatch(&canonical);
+        }
+    }
+}

@@ -1,0 +1,545 @@
+// 工作区看板视图：全局内存账单 + 权限审批高优横幅 + 四列 Agent Worktree 状态看板
+import { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderGit2,
+  GitBranch,
+  GitCompare,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Terminal,
+  X,
+} from 'lucide-react';
+import {
+  formatBytes,
+  formatRelativeTime,
+  getAgentKindMeta,
+  getAgentStateMeta,
+} from '../../lib/format';
+import type {
+  AgentState,
+  GlobalMemorySummary,
+  PermissionDecision,
+  PermissionRequest,
+  Repo,
+  WorktreeListItem,
+} from '../../lib/types';
+import { McpMemoryLedger } from './McpMemoryLedger';
+
+interface WorkspaceBoardProps {
+  repos: Repo[];
+  worktrees: WorktreeListItem[];
+  memorySummary: GlobalMemorySummary | null;
+  pendingPermissions: PermissionRequest[];
+  loading: boolean;
+  onRefresh: () => void;
+  onSuspendSession: (sessionId: string) => Promise<void>;
+  onResumeSession: (sessionId: string) => Promise<void>;
+  onRespondPermission: (
+    requestId: string,
+    decision: PermissionDecision,
+  ) => Promise<void>;
+  onOpenDiff: (worktreeId: string) => void;
+  onFocusTerminal: (worktreeId: string, sessionId: string | null) => void;
+}
+
+interface KanbanColumnDef {
+  id: 'working' | 'waiting' | 'review' | 'suspended';
+  title: string;
+  subtitle: string;
+  accentClass: string;
+  states: AgentState[];
+}
+
+const KANBAN_COLUMNS: KanbanColumnDef[] = [
+  {
+    id: 'working',
+    title: '进行中',
+    subtitle: 'Working / Starting',
+    accentClass: 'border-emerald-500/40 text-emerald-300',
+    states: ['working', 'starting'],
+  },
+  {
+    id: 'waiting',
+    title: '等待审批',
+    subtitle: 'WaitingPermission',
+    accentClass: 'border-amber-500/40 text-amber-300',
+    states: ['waiting_permission'],
+  },
+  {
+    id: 'review',
+    title: '待审阅',
+    subtitle: 'Done / Idle',
+    accentClass: 'border-zinc-600/60 text-zinc-200',
+    states: ['done', 'idle', 'error'],
+  },
+  {
+    id: 'suspended',
+    title: '已休眠',
+    subtitle: 'Suspended',
+    accentClass: 'border-sky-500/40 text-sky-300',
+    states: ['suspended'],
+  },
+];
+
+export function WorkspaceBoard({
+  repos,
+  worktrees,
+  memorySummary,
+  pendingPermissions,
+  loading,
+  onRefresh,
+  onSuspendSession,
+  onResumeSession,
+  onRespondPermission,
+  onOpenDiff,
+  onFocusTerminal,
+}: WorkspaceBoardProps) {
+  const [selectedRepoId, setSelectedRepoId] = useState<string>('all');
+  const [searchText, setSearchText] = useState('');
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [busyPermissionId, setBusyPermissionId] = useState<string | null>(null);
+  const [expandedProcessWt, setExpandedProcessWt] = useState<Record<string, boolean>>({});
+
+  const repoMap = useMemo(
+    () => new Map(repos.map((r) => [r.id, r])),
+    [repos],
+  );
+  const worktreeMap = useMemo(
+    () => new Map(worktrees.map((w) => [w.worktree.id, w])),
+    [worktrees],
+  );
+
+  const filteredWorktrees = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return worktrees.filter((item) => {
+      if (item.worktree.status !== 'active') return false;
+      if (selectedRepoId !== 'all' && item.worktree.repo_id !== selectedRepoId) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.worktree.name.toLowerCase().includes(q) ||
+        item.worktree.branch.toLowerCase().includes(q) ||
+        (item.session?.agent_kind.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [worktrees, selectedRepoId, searchText]);
+
+  const handleToggleSuspend = async (item: WorktreeListItem) => {
+    if (!item.session) return;
+    setBusySessionId(item.session.id);
+    try {
+      if (item.session.state === 'suspended') {
+        await onResumeSession(item.session.id);
+      } else {
+        await onSuspendSession(item.session.id);
+      }
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
+  const handlePermissionDecision = async (
+    reqId: string,
+    decision: PermissionDecision,
+  ) => {
+    setBusyPermissionId(reqId);
+    try {
+      await onRespondPermission(reqId, decision);
+    } finally {
+      setBusyPermissionId(null);
+    }
+  };
+
+  return (
+    <div className="flex h-full flex-col gap-4 overflow-y-auto px-5 py-4">
+      {/* 高优权限审批横幅：收到 event.permission_requested 或等待审批时置顶显示 */}
+      {pendingPermissions.length > 0 && (
+        <div className="space-y-2">
+          {pendingPermissions.map((req) => {
+            const wt = worktreeMap.get(req.worktree_id)?.worktree;
+            const isBusy = busyPermissionId === req.request_id;
+            return (
+              <div
+                key={req.request_id}
+                className="rounded-xl border border-amber-500/45 bg-amber-950/35 px-4 py-3 shadow-lg shadow-amber-950/20"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                        <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                        高优权限审批请求
+                      </span>
+                      <span className="font-mono text-xs text-amber-100">
+                        工具: {req.tool_name}
+                      </span>
+                      {wt && (
+                        <span className="rounded bg-zinc-900/90 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                          Worktree: {wt.name}
+                        </span>
+                      )}
+                      <span className="text-[11px] text-zinc-400">
+                        {formatRelativeTime(req.created_at)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-200">{req.description}</p>
+                    {req.command_preview && (
+                      <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950/90 px-3 py-2 font-mono text-[11px] text-amber-200">
+                        $ {req.command_preview}
+                      </pre>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handlePermissionDecision(req.request_id, 'allow_once')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      允许一次
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handlePermissionDecision(req.request_id, 'allow_always')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      始终允许
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handlePermissionDecision(req.request_id, 'deny')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      拒绝
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 全局内存与重复 MCP Server 账单横幅 */}
+      <McpMemoryLedger summary={memorySummary} worktrees={worktrees} />
+
+      {/* 筛选与工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-xs text-zinc-400">
+            <FolderGit2 className="h-3.5 w-3.5 text-zinc-400" />
+            <span>仓库</span>
+            <select
+              value={selectedRepoId}
+              onChange={(e) => setSelectedRepoId(e.target.value)}
+              className="bg-transparent font-medium text-zinc-100 outline-none"
+            >
+              <option value="all" className="bg-zinc-900">
+                全部仓库 ({repos.length})
+              </option>
+              {repos.map((repo) => (
+                <option key={repo.id} value={repo.id} className="bg-zinc-900">
+                  {repo.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="过滤 Worktree / 分支 / Agent..."
+              className="w-64 rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-zinc-600"
+            />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          刷新状态
+        </button>
+      </div>
+
+      {/* 四列看板 */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-4">
+        {KANBAN_COLUMNS.map((col) => {
+          const items = filteredWorktrees.filter((item) => {
+            const st: AgentState = item.session?.state ?? 'idle';
+            return col.states.includes(st);
+          });
+
+          return (
+            <div
+              key={col.id}
+              className="flex min-h-[260px] flex-col rounded-xl border border-zinc-800/80 bg-zinc-900/35"
+            >
+              {/* 列标题 */}
+              <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`border-l-2 pl-2 text-xs font-semibold ${col.accentClass}`}
+                  >
+                    {col.title}
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {col.subtitle}
+                  </span>
+                </div>
+                <span className="rounded-full bg-zinc-800/90 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                  {items.length}
+                </span>
+              </div>
+
+              {/* 卡片列表 */}
+              <div className="flex-1 space-y-2.5 overflow-y-auto p-2.5">
+                {items.length === 0 ? (
+                  <div className="flex h-24 items-center justify-center rounded-lg border border-dashed border-zinc-800/80 text-[11px] text-zinc-600">
+                    暂无 Worktree
+                  </div>
+                ) : (
+                  items.map((item) => {
+                    const { worktree, session, metrics } = item;
+                    const repo = repoMap.get(worktree.repo_id);
+                    const state = session?.state ?? 'idle';
+                    const stateMeta = getAgentStateMeta(state);
+                    const kindMeta = session
+                      ? getAgentKindMeta(session.agent_kind)
+                      : null;
+                    const totalRss =
+                      metrics?.total_rss_bytes ?? session?.last_rss_bytes ?? 0;
+                    const agentRss = metrics?.agent_rss_bytes ?? totalRss;
+                    const mcpRss = metrics?.mcp_rss_bytes ?? 0;
+                    const devRss = metrics?.dev_server_rss_bytes ?? 0;
+                    const safeRss = Math.max(totalRss, 1);
+                    const isSuspended = state === 'suspended';
+                    const isBusy = session ? busySessionId === session.id : false;
+                    const showProcs = Boolean(expandedProcessWt[worktree.id]);
+                    const procCount = metrics?.processes.length ?? 0;
+
+                    return (
+                      <article
+                        key={worktree.id}
+                        className={`group rounded-xl border p-3 transition ${
+                          state === 'waiting_permission'
+                            ? 'border-amber-500/40 bg-zinc-900/90'
+                            : isSuspended
+                              ? 'border-sky-500/20 bg-zinc-900/45 opacity-85 hover:opacity-100'
+                              : 'border-zinc-800/90 bg-zinc-900/75 hover:border-zinc-700'
+                        }`}
+                      >
+                        {/* 头部：状态呼吸灯 + 名称 + 仓库 */}
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="relative flex h-2 w-2 shrink-0">
+                                {stateMeta.pulse && (
+                                  <span
+                                    className={`keel-pulse-ring absolute inline-flex h-full w-full rounded-full ${stateMeta.dotClass}`}
+                                  />
+                                )}
+                                <span
+                                  className={`relative inline-flex h-2 w-2 rounded-full ${stateMeta.dotClass}`}
+                                />
+                              </span>
+                              <h3 className="truncate text-xs font-semibold text-zinc-100">
+                                {worktree.name}
+                              </h3>
+                            </div>
+                            <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                              <GitBranch className="h-3 w-3 shrink-0 text-zinc-500" />
+                              <span className="truncate">{worktree.branch}</span>
+                            </div>
+                          </div>
+
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${stateMeta.badgeClass}`}
+                          >
+                            {stateMeta.label}
+                          </span>
+                        </div>
+
+                        {/* 元数据标签：仓库 / Agent / 隔离端口 */}
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                          {repo && (
+                            <span className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                              {repo.name}
+                            </span>
+                          )}
+                          {kindMeta && session && (
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${kindMeta.badgeClass}`}
+                            >
+                              {kindMeta.label} · {session.transport_mode.toUpperCase()}
+                            </span>
+                          )}
+                          <span
+                            className="rounded border border-zinc-800 bg-zinc-950/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                            title="分配给该 Worktree 的隔离 WORKTREE_PORT"
+                          >
+                            :{worktree.allocated_port}
+                          </span>
+                        </div>
+
+                        {/* 实时进程树 RSS 条 */}
+                        <div className="mt-3 rounded-lg border border-zinc-800/80 bg-zinc-950/55 p-2">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-400">实时进程树 RSS</span>
+                            <span className="font-mono font-semibold text-zinc-200">
+                              {formatBytes(totalRss)}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                            <div
+                              style={{ width: `${(agentRss / safeRss) * 100}%` }}
+                              className="bg-emerald-500"
+                              title={`Agent: ${formatBytes(agentRss)}`}
+                            />
+                            <div
+                              style={{ width: `${(mcpRss / safeRss) * 100}%` }}
+                              className="bg-amber-400"
+                              title={`MCP: ${formatBytes(mcpRss)}`}
+                            />
+                            <div
+                              style={{ width: `${(devRss / safeRss) * 100}%` }}
+                              className="bg-sky-400"
+                              title={`Dev Server: ${formatBytes(devRss)}`}
+                            />
+                          </div>
+                          <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-500">
+                            <span>
+                              {session
+                                ? `更新于 ${formatRelativeTime(session.updated_at)}`
+                                : '无活跃会话'}
+                            </span>
+                            {procCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedProcessWt((prev) => ({
+                                    ...prev,
+                                    [worktree.id]: !prev[worktree.id],
+                                  }))
+                                }
+                                className="inline-flex items-center gap-0.5 text-zinc-400 hover:text-zinc-200"
+                              >
+                                {showProcs ? (
+                                  <ChevronDown className="h-3 w-3" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3" />
+                                )}
+                                <span>{procCount} 进程</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {showProcs && metrics && metrics.processes.length > 0 && (
+                            <div className="mt-2 space-y-1 border-t border-zinc-800/80 pt-1.5">
+                              {metrics.processes.map((proc) => (
+                                <div
+                                  key={proc.pid}
+                                  className="flex items-center justify-between gap-2 font-mono text-[10px]"
+                                >
+                                  <span className="truncate text-zinc-400">
+                                    <span className="text-zinc-500">[{proc.category}]</span>{' '}
+                                    {proc.name}
+                                  </span>
+                                  <span className="shrink-0 text-zinc-300">
+                                    {formatBytes(proc.rss_bytes)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {state === 'error' && (
+                          <div className="mt-2 flex items-center gap-1.5 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span>进程异常退出，请检查终端日志</span>
+                          </div>
+                        )}
+
+                        {/* 卡片操作区 */}
+                        <div className="mt-3 flex items-center gap-1.5 border-t border-zinc-800/70 pt-2.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenDiff(worktree.id)}
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-800/65 px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
+                          >
+                            <GitCompare className="h-3 w-3 text-rose-400" />
+                            Diff 审阅
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onFocusTerminal(worktree.id, session?.id ?? null)
+                            }
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-800/65 px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
+                          >
+                            <Terminal className="h-3 w-3 text-emerald-400" />
+                            终端
+                          </button>
+                          {session && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleSuspend(item)}
+                              title={
+                                isSuspended
+                                  ? '唤醒已休眠会话'
+                                  : 'SIGSTOP 软休眠并释放冗余内存'
+                              }
+                              className={`inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                                isSuspended
+                                  ? 'border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                                  : 'border-zinc-700/80 bg-zinc-800/65 text-zinc-300 hover:border-sky-500/35 hover:text-sky-200'
+                              }`}
+                            >
+                              {isSuspended ? (
+                                <>
+                                  <Play className="h-3 w-3" />
+                                  唤醒
+                                </>
+                              ) : (
+                                <>
+                                  <Pause className="h-3 w-3" />
+                                  休眠
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

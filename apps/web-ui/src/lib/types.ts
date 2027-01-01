@@ -1,0 +1,291 @@
+// Keel Web UI 核心类型定义
+// 严格对齐 crates/keel-protocol/src/models.rs 与 crates/keel-protocol/src/rpc.rs
+
+/** 支持托管的编程 Agent 类型 */
+export type AgentKind = 'claude' | 'codex' | 'acp' | 'shell';
+
+/** Agent 会话底层传输模式 */
+export type TransportMode = 'pty' | 'acp';
+
+/** Agent 运行时生命周期状态 */
+export type AgentState =
+  | 'starting'
+  | 'working'
+  | 'waiting_permission'
+  | 'idle'
+  | 'done'
+  | 'suspended'
+  | 'error';
+
+/** 已注册的 Git 仓库元数据 */
+export interface Repo {
+  id: string;
+  name: string;
+  root_path: string;
+  default_branch: string;
+  created_at: number;
+}
+
+/** Worktree 生命周期状态 */
+export type WorktreeStatus = 'active' | 'archived';
+
+/** 隔离的 Git Worktree 实例及其端口分配信息 */
+export interface Worktree {
+  id: string;
+  repo_id: string;
+  name: string;
+  branch: string;
+  base_ref: string;
+  worktree_path: string;
+  allocated_port: number;
+  status: WorktreeStatus;
+  created_at: number;
+}
+
+/** 与 Worktree 绑定的 Agent 会话记录 */
+export interface Session {
+  id: string;
+  stream_id: number;
+  worktree_id: string;
+  agent_kind: AgentKind;
+  transport_mode: TransportMode;
+  state: AgentState;
+  pgid: number | null;
+  resume_token: string | null;
+  last_rss_bytes: number;
+  peak_rss_bytes: number;
+  updated_at: number;
+}
+
+/** 进程树节点分类（用于资源画像与 MCP 重复检测） */
+export type ProcessCategory = 'agent' | 'mcp' | 'dev_server' | 'other';
+
+/** 单个进程树节点采样指标 */
+export interface ProcessTreeNode {
+  pid: number;
+  ppid: number;
+  name: string;
+  command: string;
+  category: ProcessCategory;
+  rss_bytes: number;
+  listening_ports: number[];
+}
+
+/** 跨 Worktree 重复拉起的 MCP Server 统计分组 */
+export interface McpDuplicateGroup {
+  server_signature: string;
+  instance_count: number;
+  total_rss_bytes: number;
+  wasted_rss_bytes: number;
+  worktree_ids: string[];
+}
+
+/** 单个会话及 Worktree 的进程与内存实时指标 */
+export interface ProcessMetrics {
+  session_id: string;
+  worktree_id: string;
+  total_rss_bytes: number;
+  agent_rss_bytes: number;
+  mcp_rss_bytes: number;
+  dev_server_rss_bytes: number;
+  listening_ports: number[];
+  processes: ProcessTreeNode[];
+  sampled_at: number;
+}
+
+/** 全局内存概览汇总（含重复 MCP 检测） */
+export interface GlobalMemorySummary {
+  daemon_rss_bytes: number;
+  total_worktrees_rss_bytes: number;
+  duplicate_mcp_groups: McpDuplicateGroup[];
+  sampled_at: number;
+}
+
+/** Diff 批注所在的代码侧（旧版本 / 新版本） */
+export type DiffSide = 'old' | 'new';
+
+/** 代码审阅批注流转状态 */
+export type AnnotationStatus = 'open' | 'dispatched' | 'resolved' | 'outdated';
+
+/** 绑定在具体文件行号上的代码审阅批注 */
+export interface ReviewAnnotation {
+  id: string;
+  worktree_id: string;
+  commit_hash: string;
+  file_path: string;
+  side: DiffSide;
+  line_start: number;
+  line_end: number;
+  code_snippet: string;
+  comment_body: string;
+  status: AnnotationStatus;
+  created_at: number;
+}
+
+/** 单个文件的 Git 状态摘要 */
+export interface GitFileStatus {
+  path: string;
+  status_code: string;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+}
+
+/** Diff 区块内单行变更类型 */
+export type GitDiffLineKind = 'context' | 'add' | 'del';
+
+/** Diff 区块中的单行内容 */
+export interface GitDiffLine {
+  kind: GitDiffLineKind;
+  old_line: number | null;
+  new_line: number | null;
+  content: string;
+}
+
+/** Diff 中的单个 Hunk 区块 */
+export interface GitDiffHunk {
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: GitDiffLine[];
+}
+
+/** 单个文件的完整 Diff 结构 */
+export interface GitDiffFile {
+  path: string;
+  old_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  is_binary: boolean;
+  hunks: GitDiffHunk[];
+}
+
+/** git.diff RPC 方法返回体 */
+export interface GitDiffResponse {
+  worktree_id: string;
+  commit_hash: string;
+  files: GitDiffFile[];
+}
+
+/** 自动验收门禁执行状态 */
+export type VerifyStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
+
+/** 多模型赛马对比分组状态 */
+export type RaceStatus = 'running' | 'completed' | 'cancelled';
+
+/** 赛马对比中单个参赛 Agent 的实时状态与指标 */
+export interface RaceEntry {
+  race_id: string;
+  worktree_id: string;
+  session_id: string;
+  agent_kind: AgentKind;
+  state: AgentState;
+  verify_status: VerifyStatus;
+  verify_output: string | null;
+  duration_ms: number;
+  peak_rss_bytes: number;
+  files_changed: number;
+  lines_added: number;
+  lines_deleted: number;
+  estimated_cost_usd: number | null;
+}
+
+/** 多模型并行赛马（Compare Race）任务组 */
+export interface RaceGroup {
+  id: string;
+  repo_id: string;
+  prompt_text: string;
+  base_ref: string;
+  verify_cmd: string | null;
+  winner_wt_id: string | null;
+  status: RaceStatus;
+  entries: RaceEntry[];
+  created_at: number;
+}
+
+/** Agent 工具调用权限审批请求 */
+export interface PermissionRequest {
+  request_id: string;
+  session_id: string;
+  worktree_id: string;
+  tool_name: string;
+  description: string;
+  command_preview: string | null;
+  created_at: number;
+}
+
+/** 用户对权限请求的审批决策 */
+export type PermissionDecision = 'allow_once' | 'allow_always' | 'deny';
+
+/** daemon.info 返回体 */
+export interface DaemonInfo {
+  version: string;
+  pid: number;
+  uptime_sec: number;
+  daemon_rss_bytes: number;
+  socket_path: string;
+  listening_tcp_ports: number | number[];
+}
+
+/** worktree.list 返回的聚合项 */
+export interface WorktreeListItem {
+  worktree: Worktree;
+  session: Session | null;
+  metrics: ProcessMetrics | null;
+}
+
+/** review.list 返回体 */
+export interface ReviewListResponse {
+  current_head: string;
+  annotations: ReviewAnnotation[];
+}
+
+/** review.dispatch_to_agent 返回体 */
+export interface DispatchAnnotationsResponse {
+  dispatched_count: number;
+  prompt_sent: string;
+  head_drifted: boolean;
+}
+
+/** compare.pick_winner 返回体 */
+export interface PickWinnerResponse {
+  race: RaceGroup;
+  merged_commit: string;
+  archived_worktree_ids: string[];
+}
+
+/** permission.respond 返回体 */
+export interface PermissionRespondResponse {
+  accepted: boolean;
+}
+
+/** 前端主导航视图标识 */
+export type ViewTab = 'kanban' | 'diff' | 'race';
+
+/** 原生 Swift 壳下发的页面导航消息 */
+export interface NativeNavigateMessage {
+  type: 'navigate';
+  view: ViewTab;
+  worktree_id?: string;
+  race_id?: string;
+}
+
+/** 服务端推送事件名（与 rpc.rs::events 对齐） */
+export type KeelEventMethod =
+  | 'event.agent_state'
+  | 'event.process_metrics'
+  | 'event.global_memory'
+  | 'event.git_changed'
+  | 'event.permission_requested'
+  | 'event.pty_resync'
+  | 'event.race_updated';
+
+/** JSON-RPC 2.0 错误对象 */
+export interface RpcErrorPayload {
+  code: number;
+  message: string;
+  data?: unknown;
+}

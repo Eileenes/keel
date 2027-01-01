@@ -1,0 +1,262 @@
+<div align="center">
+
+# Keel
+
+**极轻、零端口、进程树可观测的多 Agent 编程工作台**
+
+*跨平台 Rust 常驻控制面 · macOS 原生 Swift/AppKit + `libghostty` 纯流式终端 · 带自动验收门禁的多 Agent 赛马与红笔 Diff 审阅*
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
+[![Swift](https://img.shields.io/badge/Swift-6.2%20%7C%20macOS%2014%2B-blue.svg)](apps/macos/Package.swift)
+[![Zero Ports](https://img.shields.io/badge/%E9%BB%98%E8%AE%A4%E7%9B%91%E5%90%AC%E7%AB%AF%E5%8F%A3%E6%95%B0-0-brightgreen.svg)](#默认安全红线)
+
+[English](README.md) | **简体中文**
+
+</div>
+
+---
+
+## 为什么做 Keel？
+
+当你同时开 3～6 个命令行编程 Agent（`Claude Code`、`Codex`、ACP Agent）并行干活时，现有的多 Agent 工作台（ADE）普遍存在两类痛点：
+
+1. **Electron 重型壳子吃爆资源**：空载动辄占掉 **1～2 GB+ 内存**，多终端高频刷屏容易掉帧，部分工具还会改写 `~/.claude` 全局配置，或者在 `localhost` 裸开 HTTP/WebSocket 端口带来跨站安全隐患。
+2. **只换原生外壳治标不治本**：不少轻量替代品只换了前端壳，但底下 5 个 Agent + 5 份重复拉起的 MCP Server + 3 个开发服务器依然是个“内存黑盒”；而且 PTY 生命周期绑定在桌面窗口上，一关 App 后台任务就断，也无法把重型 Worktree 无缝卸载到远端 Linux 服务器。
+
+**Keel** 站在 **「跨平台常驻 Rust 控制面」** 与 **「macOS 原生 GPU 混合体验」** 的交叉点上：
+
+| 实测指标（Apple Silicon macOS Release 版） | Keel | 典型 Electron 工作台 |
+| :--- | :---: | :---: |
+| **`keel-daemon` 空载物理内存 (RSS)** | **~10.5 MiB**（二进制仅 12 MB） | 800 MB – 2 GB+ |
+| **完整 `Keel.app` 应用包体积** | **30 MB**（含 App + Daemon + CLI + Web UI） | 300 – 500 MB+ |
+| **默认监听 TCP/UDP 端口数** | **0**（`0o600` UDS + `keel-ui://` 内存加载） | 1+ 本地 HTTP/WS 端口 |
+| **修改全局配置（如 `~/.claude`）** | **0 侵入**（临时隔离 Hook 目录，退出即删） | 写入用户全局配置 |
+| **关闭主窗口 / 重开恢复** | **后台任务不断** + 2 MiB 环形缓冲秒还原 | 容易中断或需手动套 tmux |
+| **远端 Linux 算力卸载** | **原生支持**（SSH `-L` 转发远端 UDS） | 强绑定本机 |
+
+### 与主流方案定位对比
+
+| 能力维度 | 重型 Electron ADE（Orca / Conductor） | 原生 Ghostty 终端（cmux / Zentty） | 纯 Rust Daemon + TUI（Herdr） | **Keel** |
+| :--- | :---: | :---: | :---: | :---: |
+| 120fps 原生 `libghostty` 终端 | 否（`xterm.js`） | 是 | 仅 TUI | **是（`InMemoryTerminalSession`）** |
+| 关窗后台保活与断线秒恢复 | 部分 | 通常绑定本机窗口 | 是 | **是（Rust Daemon + 2 MiB 回放）** |
+| 图形化红笔 Diff 批注 & 赛马比稿 | 是 | 部分 | 否 | **是（单实例 `WKWebView` / `keel-ui://`）** |
+| 进程树真实 RSS & 重复 MCP 内存账单 | 否 | 否 | 否 | **是（macOS `libproc` / Linux `/proc`）** |
+| 赛马自动验收门禁（`verify_cmd` 成绩单） | 否 | 否 | 否 | **是（自动跑测 + 耗时/内存对比）** |
+| 默认零监听 TCP/UDP 端口 | 否 | 不一 | 是 | **是（严格 `0o600` AF_UNIX）** |
+
+---
+
+## 核心特性
+
+- **真正的 C/S 分离与关窗保活**
+  `keel-daemon` 独立进程组独占托管全部 PTY（`setsid` / `PGID` 隔离）、Git 状态机与 SQLite 数据库。`KeelApp` 只是纯展示客户端：通过 `libghostty-spm` 的 `InMemoryTerminalSession` 走多路复用二进制帧直通原始字节流（绝不经过 JSON/Base64 编解码），重开窗口时调用 `receiveReplay` 静默秒还原 2 MiB 终端现场。
+- **进程树真实内存治理 + 重复 MCP Server 浪费账单**
+  底层直接调用 macOS `libproc`（Linux 自动切换 `/proc`）零子进程开销遍历每个 Worktree 的整棵进程树，精确拆解 **Agent / MCP / DevServer** 各自物理内存（RSS）与监听端口：
+  - 自动发现跨多个 Worktree **重复拉起的同类 MCP Server**，量化可节省的冗余内存。
+  - **带安全守卫的软休眠**：休眠前自动检测进程树是否存在监听端口的 Dev Server（防止误杀本地服务现场），无冲突时记录 `--resume` 令牌优雅释放内存。
+  - **按 PGID 零孤儿清场**：归档 Worktree 时按进程组递归终止父子进程，绝不留僵尸子进程。
+- **零容器秒级 Worktree 隔离**
+  - **Git 读写分离**：高频只读（`status` / `log` / `HEAD`）走纯 Rust `gix` + `notify` 防抖监听；低频写操作走原生 `git` CLI，完整兼容 LFS、GPG 与用户自定义 Hook。
+  - **macOS APFS `clonefile` 智能避坑矩阵**：`npm`/`yarn`/`bun` 毫秒级零增量克隆 `node_modules`；遇到 `pnpm-lock.yaml` 自动跳过保护硬链 store；遇到 `uv.lock`/`pyproject.toml` 严禁克隆 `.venv` 避免绝对路径 shebang 失效；Rust 默认跳过 `target/`。
+  - `.env` / `.env.local` 采用物理独立复制（绝不软链污染主仓），并自动分配互不冲突的 `WORKTREE_PORT`。
+- **带自动验收门禁的多 Agent 赛马 & `commit_hash` 锚定红笔审阅**
+  - 一条 Prompt 同时拉起 `Claude Code`、`Codex`、`ACP` 多个隔离 Worktree 并发赛马（`compare.create_race`）。
+  - 自动执行 `.keel.toml` 或自定义 `verify_cmd` 验收门禁，生成并排成绩单：**验收 PASS/FAIL 与日志、耗时、峰值 RSS 内存、修改文件数、增删行数、估算成本**。
+  - 在 Diff 视图行内点击/框选留下**红笔批注**（强绑定 `commit_hash`，若 HEAD 变化自动告警防行号漂移），一键拼接结构化修改清单打回 Agent 修复。
+  - 一键**选定优胜者**：自动合入基准分支，并按 PGID 彻底归档清理其余落败分支。
+- **无侵入三层 Agent 状态机**
+  1. 隔离态临时 Hook 目录（`/tmp/keel-hooks-<session>/`，退出自动销毁，绝不触碰 `~/.claude`）；
+  2. 原生 **ACP（Agent Client Protocol）** stdio JSON-RPC 适配与可视化权限审批弹窗（允许一次 / 始终允许 / 拒绝）；
+  3. `vt100` / OSC 9/99/777 与提示词启发式兜底。
+- **远端 Linux 算力卸载**
+  内置 `SshTunnelManager` 与原生远端主机配置弹窗，通过 `ssh -N -L <本地.sock>:<远端.sock>` 将重型多 Worktree 任务卸载到高配 Linux 开发机，本地 MacBook 保持冰凉安静。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph macOS["KeelApp — macOS 原生混合壳 (Swift 6 / AppKit)"]
+        Sidebar["原生 NSOutlineView 侧边栏（状态灯 · 真实 RSS · 重复 MCP 告警）"]
+        Terminal["TerminalSurfaceView 纯流式统一协议"]
+        Ghostty["GhosttySurfaceAdapter（libghostty-spm InMemoryTerminalSession）"]
+        SwiftTerm["SwiftTermSurfaceAdapter（降级兜底）"]
+        WebView["单实例 WKWebView（工作区看板 · 红笔 Diff · 赛马评审台）"]
+        Scheme["KeelSchemeHandler（keel-ui:// 零端口离线加载）"]
+        UdsCli["UdsClient（AF_UNIX 多路复用二进制帧客户端）"]
+        Ssh["SshTunnelManager（SSH -L 远端 Linux UDS 隧道）"]
+
+        Sidebar --> UdsCli
+        Terminal --> Ghostty
+        Terminal --> SwiftTerm
+        Terminal --> UdsCli
+        WebView --> Scheme
+        WebView --> UdsCli
+        Ssh -.-> UdsCli
+    end
+
+    UdsCli <-->|"本机 0o600 Unix Domain Socket\n或 SSH -L 远端转发 UDS\n9B 帧头: RPC(0x01) · PTY(0x02/0x03/0x04) · 心跳(0x05)"| UdsSrv
+
+    subgraph Daemon["keel-daemon — 跨平台 Rust 控制面 (~10.5 MiB 空载 RSS)"]
+        UdsSrv["UDS 多路复用服务（1 MiB 帧上限 · 慢消费背压保护）"]
+        PtyMgr["PTY 托管中心（portable-pty · setsid/PGID · 2 MiB 环形缓冲）"]
+        ProcMon["进程树监控（macOS libproc / Linux /proc · 重复 MCP 审计）"]
+        WtEng["Worktree 引擎（gix 只读 · git 写 · APFS clonefile · 端口池）"]
+        Tracker["无侵入三层状态机（临时 Hook · ACP · vt100/OSC · 安全软休眠）"]
+        Store["SQLite 存储（WAL · commit_hash 锚定红笔批注）"]
+        Race["赛马管理器（并行拉起 · verify_cmd 自动门禁 · 合入清场）"]
+        ExtGw["扩展网关（默认关闭 · 按需开启随机 32B 配对 Token）"]
+
+        UdsSrv --> PtyMgr
+        UdsSrv --> WtEng
+        UdsSrv --> Tracker
+        UdsSrv --> Store
+        UdsSrv --> Race
+        UdsSrv --> ExtGw
+        PtyMgr --> ProcMon
+        PtyMgr --> Tracker
+    end
+```
+
+---
+
+## 默认安全红线
+
+- **零监听网络端口**：默认运行时 `keel-daemon` 与 `KeelApp` 监听的 TCP/UDP 端口数为 **0**；本机通信仅通过 `0o600` 权限 UDS；`WKWebView` 走自定义 `keel-ui://` scheme，内置严格路径穿越（`../`、`%2e%2e`）与符号链接逃逸拦截。
+- **零全局配置污染**：绝不修改 `~/.claude/settings.json` 等用户全局文件。
+- **危险 Git 操作硬拦截**：代码层面拒绝裸 `git push --force`，强制要求 `--force-with-lease`。
+- **帧上限与反压防护**：单帧硬上限 `1 MiB`，超限立即断开防 OOM；慢消费者自动丢弃旧块并补发 `event.pty_resync`，绝不拖垮 Daemon。
+- **按需扩展网关**：默认彻底关闭；仅在显式调用 `extension.toggle` 后才在 `127.0.0.1:0` 临时启停，并生成 32 字节随机配对 Token + 恒定时间比对 + 严格 `Host`/`Origin` 校验。
+
+随时执行一键安全审计：
+
+```bash
+make check-security
+# 或直接通过 CLI 检查：
+./target/release/keel security-check
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **macOS 14+** + **Xcode 26 / Swift 6.2+**（编译 `KeelApp`）
+- **Rust 1.85+**（`keel-daemon` 与 `keel` CLI 同时支持 Linux 远端部署）
+- **Node.js 20+** 与 **pnpm 9+**（构建 `apps/web-ui`）
+- 可选安装 `claude`（Claude Code）、`codex`（OpenAI Codex CLI）或任意 ACP 兼容 Agent
+
+### 一键编译并打包 `Keel.app`
+
+```bash
+git clone https://github.com/Eileenes/keel.git
+cd keel
+
+# 编译 Release 版 Rust 控制面、CLI、Web UI、macOS 原生壳并组装 build/Keel.app
+make bundle-app
+
+# 启动原生 macOS 应用
+open build/Keel.app
+```
+
+> **终端引擎切换**：默认使用 `libghostty-spm`（`GhosttyTerminal`），如需切换至 `SwiftTerm` 降级后端调试：
+> ```bash
+> KEEL_TERMINAL_BACKEND=swiftterm ./build/Keel.app/Contents/MacOS/KeelApp
+> ```
+
+### 浏览器独立预览 Web 审阅与赛马界面（Mock 演示模式）
+
+```bash
+cd apps/web-ui
+pnpm install
+pnpm dev
+```
+
+在普通浏览器打开时会自动进入全交互演示模式，可直接体验 **工作区看板、重复 MCP 内存账单、红笔行内 Diff 批注与多 Agent 赛马成绩单**。
+
+### 命令行伴侣工具（`keel`）
+
+```bash
+# 启动 / 查看守护进程状态 / 安全基线审计
+./target/release/keel daemon start
+./target/release/keel daemon status
+./target/release/keel security-check
+
+# 注册仓库并创建隔离 Worktree 与 Agent 会话
+./target/release/keel repo add /path/to/your/repo
+./target/release/keel wt create <repo_id> feat-auth --agent claude --base main
+./target/release/keel wt ls
+
+# 从任意终端直接 Attach 到后台会话（按 Ctrl+] 脱离，后台任务继续运行）
+./target/release/keel attach <session_id>
+
+# 发起带自动验收门禁的多 Agent 并行赛马
+./target/release/keel race create <repo_id> \
+  --prompt "实现限流中间件并补全单元测试" \
+  --agents claude,codex \
+  --verify "cargo test"
+./target/release/keel race verify <race_id>
+./target/release/keel race status <race_id>
+./target/release/keel race pick <race_id> <winner_wt_id>
+
+# 查看全局真实进程树 RSS 与重复 MCP 浪费内存账单
+./target/release/keel memory
+
+# 归档 Worktree 并按 PGID 彻底清理整棵进程树
+./target/release/keel wt archive <wt_id>
+```
+
+---
+
+## 项目级配置（`.keel.toml`）
+
+可在目标仓库根目录放置可选的 `.keel.toml`（完整模板见 [`.keel.toml.example`](.keel.toml.example)）：
+
+```toml
+[worktree]
+base_dir = ".keel/worktrees"
+auto_prune = false
+cow_paths = ["node_modules"]          # macOS APFS clonefile 零增量克隆白名单
+copy_files = [".env", ".env.local"]   # 独立物理复制（严禁软链防污染主仓）
+dep_strategy = "auto"                 # auto | cow_only | disabled
+
+[ports]
+range_start = 14000
+range_end = 14999
+step = 10
+env_var = "WORKTREE_PORT"
+
+[verify]
+command = "cargo test --workspace"    # 赛马自动验收门禁命令
+timeout_sec = 120
+
+[hooks]
+post_create = ""
+pre_archive = ""
+pre_merge = ""
+```
+
+---
+
+## 测试与验收
+
+```bash
+# 一键运行全量测试（Rust 23 个单元/集成测试 + Web 类型检查/构建 + Swift 13 个测试）
+make test
+
+# Rust 严格静态检查
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 对打包后的 Keel.app 执行无头自检
+./build/Keel.app/Contents/MacOS/KeelApp --smoke-test
+```
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源。

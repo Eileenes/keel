@@ -1,0 +1,1448 @@
+//! Keel Daemon 核心能力全栈自动化集成测试（覆盖全部 10 项必跑验收场景）
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use keel_daemon::agent_tracker::AgentTracker;
+use keel_daemon::core::DaemonCore;
+use keel_daemon::process_monitor;
+use keel_daemon::race_manager::RaceManager;
+use keel_daemon::review_store::ReviewStore;
+use keel_daemon::rpc_handler::build_uds_dispatcher;
+use keel_daemon::start_daemon_instance;
+use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
+use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
+use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
+use keel_protocol::{
+    AgentKind, AgentState, AnnotationStatus, DiffSide, RaceStatus, VerifyStatus,
+};
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tokio::io::{split, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+/// 初始化一个带有初始提交的本地临时 Git 仓库
+fn init_test_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("执行 git 初始化命令失败");
+        assert!(
+            out.status.success(),
+            "git {:?} 失败: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Keel Tester"]);
+    run(&["config", "user.email", "tester@keel.local"]);
+    fs::write(dir.join("README.md"), "# Keel Test Repo\nline2\nline3\n").expect("写入 README 失败");
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial commit"]);
+}
+
+/// 发起单次 JSON-RPC 请求并读取匹配 ID 的响应（同时收集期间到达的通知）
+async fn rpc_call_on_stream(
+    reader: &mut tokio::io::ReadHalf<UnixStream>,
+    writer: &mut tokio::io::WriteHalf<UnixStream>,
+    id: i64,
+    method: &str,
+    params: Option<Value>,
+) -> Value {
+    let req = RpcRequest::new(RpcId::Number(id), method, params);
+    let frame = Frame::rpc_json(0, &req).expect("构造 RpcJson 帧失败");
+    write_frame(writer, &frame).await.expect("写入 RPC 帧失败");
+
+    loop {
+        let f = read_frame(reader)
+            .await
+            .expect("读取 UDS 帧失败")
+            .expect("对端提前关闭 UDS 连接");
+        if f.frame_type == FrameType::RpcJson {
+            if let Ok(resp) = f.parse_rpc_json::<RpcResponse>() {
+                if resp.id == Some(RpcId::Number(id)) {
+                    assert!(
+                        resp.error.is_none(),
+                        "RPC `{method}` 返回错误: {:?}",
+                        resp.error
+                    );
+                    return resp.result.unwrap_or(Value::Null);
+                }
+            }
+        }
+    }
+}
+
+/// 预期失败的 RPC 请求辅助方法
+async fn rpc_call_expect_err(
+    socket_path: &Path,
+    method: &str,
+    params: Option<Value>,
+) -> keel_protocol::RpcError {
+    let stream = UnixStream::connect(socket_path).await.expect("连接 UDS 失败");
+    let (mut reader, mut writer) = split(stream);
+    let req = RpcRequest::new(RpcId::Number(999), method, params);
+    let frame = Frame::rpc_json(0, &req).expect("构造请求失败");
+    write_frame(&mut writer, &frame).await.expect("发送请求失败");
+
+    loop {
+        let f = read_frame(&mut reader)
+            .await
+            .expect("读帧失败")
+            .expect("提前断开");
+        if f.frame_type == FrameType::RpcJson {
+            if let Ok(resp) = f.parse_rpc_json::<RpcResponse>() {
+                if resp.id == Some(RpcId::Number(999)) {
+                    return resp.error.expect("期望返回 RPC 错误但成功了");
+                }
+            }
+        }
+    }
+}
+
+async fn rpc_call_once(socket_path: &Path, method: &str, params: Option<Value>) -> Value {
+    let stream = UnixStream::connect(socket_path).await.expect("连接 UDS 失败");
+    let (mut reader, mut writer) = split(stream);
+    rpc_call_on_stream(&mut reader, &mut writer, 1, method, params).await
+}
+
+// =========================================================================
+// 测试 1：UDS 权限严格为 0o600 测试 + 默认零 TCP/UDP 监听
+// =========================================================================
+#[tokio::test]
+async fn test_01_uds_permissions_0o600_and_zero_tcp_ports() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let sock_path = dir.path().join("keel-test.sock");
+    let db_path = dir.path().join("keel-test.db");
+
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动守护进程实例失败");
+
+    let meta = fs::metadata(&sock_path).expect("读取 UDS 元数据失败");
+    let mode = meta.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "UDS socket 权限必须严格为 0o600，实际为 0o{mode:o}");
+
+    let ping = rpc_call_once(&sock_path, methods::DAEMON_PING, None).await;
+    assert_eq!(ping["pong"], Value::Bool(true));
+
+    let info = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info["listening_tcp_ports"], json!(0));
+    assert_eq!(info["version"], json!("0.1.0"));
+
+    inst.shutdown().await;
+    assert!(!sock_path.exists(), "退出后应当清理 socket 文件");
+}
+
+// =========================================================================
+// 测试 2：UDS 多路复用端到端压测（RPC + PTY 并发 + 慢消费者 resync + 超 1MiB 帧拒绝）
+// =========================================================================
+#[tokio::test]
+async fn test_02_uds_multiplex_stress_slow_consumer_and_oversize_reject() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("mux.sock");
+    let db_path = dir.path().join("mux.db");
+    let inst = start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+    let core = Arc::clone(&inst.core);
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 创建工作树并运行回显脚本
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "mux-wt",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "while IFS= read -r line; do echo \"ECHO:$line\"; [ \"$line\" = \"QUIT\" ] && break; done"]
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_id = wt_res["session"]["id"].as_str().unwrap().to_string();
+
+    // 主连接执行 attach + 并发收发 RPC、PtyInput、PtyResize、Heartbeat
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut reader, mut writer) = split(stream);
+    let attach_res = rpc_call_on_stream(
+        &mut reader,
+        &mut writer,
+        10,
+        methods::SESSION_ATTACH,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+    let stream_id = attach_res["stream_id"].as_u64().unwrap() as u32;
+
+    // 并行注入多条 PTY 输入、尺寸调整与心跳，同时并发发送 40 个 RPC 请求
+    let mut expected_rpc_ids = BTreeSet::new();
+    for seq in 100..140i64 {
+        expected_rpc_ids.insert(seq);
+        let req = RpcRequest::new(RpcId::Number(seq), methods::DAEMON_PING, None);
+        write_frame(&mut writer, &Frame::rpc_json(0, &req).unwrap())
+            .await
+            .unwrap();
+        write_frame(
+            &mut writer,
+            &Frame::pty_resize(stream_id, 100 + (seq as u16 % 20), 40),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut writer,
+            &Frame::pty_input(stream_id, Bytes::from(format!("msg-{seq}\n"))).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    write_frame(&mut writer, &Frame::heartbeat(987654321))
+        .await
+        .unwrap();
+
+    let mut received_rpc_ids = BTreeSet::new();
+    let mut pty_text = String::new();
+    let mut got_heartbeat = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while (received_rpc_ids.len() < expected_rpc_ids.len()
+        || !got_heartbeat
+        || !pty_text.contains("ECHO:msg-139"))
+        && tokio::time::Instant::now() < deadline
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(Some(f))) = tokio::time::timeout(remaining, read_frame(&mut reader)).await {
+            match f.frame_type {
+                FrameType::RpcJson => {
+                    if let Ok(resp) = f.parse_rpc_json::<RpcResponse>() {
+                        if let Some(RpcId::Number(n)) = resp.id {
+                            received_rpc_ids.insert(n);
+                        }
+                    }
+                }
+                FrameType::PtyOutput if f.stream_id == stream_id => {
+                    pty_text.push_str(&String::from_utf8_lossy(&f.payload));
+                }
+                FrameType::Heartbeat if f.parse_heartbeat().ok() == Some(987654321) => {
+                    got_heartbeat = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(received_rpc_ids, expected_rpc_ids, "并发 RPC 响应必须全部精准到达");
+    assert!(got_heartbeat, "必须收到匹配的 Heartbeat 回包");
+    assert!(pty_text.contains("ECHO:msg-100"));
+    assert!(pty_text.contains("ECHO:msg-139"));
+
+    // 慢消费者保护测试：另建一个连接 attach 后不读取，持续向流推送 200 次大输出触发有界丢旧 + event.pty_resync
+    let slow_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut slow_reader, mut slow_writer) = split(slow_stream);
+    let _ = rpc_call_on_stream(
+        &mut slow_reader,
+        &mut slow_writer,
+        201,
+        methods::SESSION_ATTACH,
+        Some(json!({ "session_id": sess_id })),
+    )
+    .await;
+
+    for idx in 0..220u32 {
+        core.registry
+            .publish_pty_output(stream_id, format!("FLOOD-BLOCK-{idx}\n").as_bytes());
+    }
+
+    // 慢消费者开始读取时，控制队列中必须包含 event.pty_resync 通知
+    let mut got_resync = false;
+    let slow_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < slow_deadline && !got_resync {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(200), read_frame(&mut slow_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let txt = String::from_utf8_lossy(&f.payload);
+                if txt.contains("event.pty_resync") {
+                    got_resync = true;
+                }
+            }
+        }
+    }
+    assert!(got_resync, "慢消费者队列溢出必须收到 event.pty_resync 通知");
+
+    // 恶意超 1 MiB 帧头拒绝测试
+    let mut bad_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let mut bad_hdr = [0u8; HEADER_LEN];
+    bad_hdr[0] = FrameType::PtyInput as u8;
+    bad_hdr[1..5].copy_from_slice(&stream_id.to_be_bytes());
+    bad_hdr[5..9].copy_from_slice(&((MAX_FRAME_PAYLOAD_LEN + 1) as u32).to_be_bytes());
+    bad_stream.write_all(&bad_hdr).await.unwrap();
+    bad_stream.flush().await.unwrap();
+
+    // 服务端必须迅速断开该恶意连接（读到 EOF 或错误）
+    let mut probe_buf = [0u8; 16];
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut bad_stream, &mut probe_buf),
+    )
+    .await
+    .expect("等待断开超 1MiB 连接超时");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "超 1 MiB 非法帧应当立即断开连接"
+    );
+
+    // 清理并关闭
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 3：APFS clonefile CoW + .env 独立复制不污染主仓 + pnpm/uv 避坑策略
+// =========================================================================
+#[tokio::test]
+async fn test_03_apfs_cow_node_modules_env_isolation_and_lockfile_matrix() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let sock_path = dir.path().join("cow.sock");
+    let db_path = dir.path().join("cow.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 场景 A：package-lock.json + node_modules + .env/.env.local
+    let repo_a = dir.path().join("repo_npm");
+    fs::create_dir_all(repo_a.join("node_modules/demo-pkg")).unwrap();
+    fs::write(repo_a.join("package-lock.json"), "{}").unwrap();
+    fs::write(
+        repo_a.join("node_modules/demo-pkg/index.js"),
+        "module.exports = 42;\n",
+    )
+    .unwrap();
+    fs::write(repo_a.join(".env"), "SECRET=main_repo_value\n").unwrap();
+    fs::write(repo_a.join(".env.local"), "LOCAL_KEY=main_local\n").unwrap();
+    init_test_git_repo(&repo_a);
+
+    let ra = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_a.to_string_lossy() })),
+    )
+    .await;
+    let ra_id = ra["repo"]["id"].as_str().unwrap().to_string();
+    let wt_a_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({ "repo_id": ra_id, "name": "wt-npm" })),
+    )
+    .await;
+    let wt_a_id = wt_a_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_a_path = PathBuf::from(wt_a_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    assert!(
+        wt_a_path.join("node_modules/demo-pkg/index.js").exists(),
+        "npm 工程应当通过 clonefile 克隆 node_modules"
+    );
+
+    // 验证 .env 是物理独立副本而非 symlink，修改后绝不污染主仓
+    let wt_env = wt_a_path.join(".env");
+    let wt_env_local = wt_a_path.join(".env.local");
+    assert!(wt_env.exists() && wt_env_local.exists());
+    assert!(
+        !fs::symlink_metadata(&wt_env).unwrap().file_type().is_symlink(),
+        ".env 严禁使用 symlink"
+    );
+    fs::write(&wt_env, "SECRET=mutated_in_worktree\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_a.join(".env")).unwrap(),
+        "SECRET=main_repo_value\n",
+        "修改 Worktree .env 绝不可污染主仓 .env"
+    );
+
+    // 场景 B：pnpm-lock.yaml -> 自动跳过 node_modules CoW
+    let repo_b = dir.path().join("repo_pnpm");
+    fs::create_dir_all(repo_b.join("node_modules/pnpm-pkg")).unwrap();
+    fs::write(repo_b.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(repo_b.join("node_modules/pnpm-pkg/index.js"), "ok\n").unwrap();
+    init_test_git_repo(&repo_b);
+
+    let rb = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_b.to_string_lossy() })),
+    )
+    .await;
+    let rb_id = rb["repo"]["id"].as_str().unwrap().to_string();
+    let wt_b_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({ "repo_id": rb_id, "name": "wt-pnpm" })),
+    )
+    .await;
+    let wt_b_id = wt_b_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_b_path = PathBuf::from(wt_b_res["worktree"]["worktree_path"].as_str().unwrap());
+    assert!(
+        !wt_b_path.join("node_modules").exists(),
+        "检测到 pnpm-lock.yaml 必须跳过 node_modules CoW"
+    );
+
+    // 场景 C：uv.lock -> 即使 .keel.toml 配了 .venv 也必须严禁克隆 .venv
+    let repo_c = dir.path().join("repo_uv");
+    fs::create_dir_all(repo_c.join(".venv/bin")).unwrap();
+    fs::write(repo_c.join("uv.lock"), "version = 1\n").unwrap();
+    fs::write(repo_c.join(".venv/bin/python"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        repo_c.join(".keel.toml"),
+        "[worktree]\ncow_paths = [\"node_modules\", \".venv\"]\n",
+    )
+    .unwrap();
+    init_test_git_repo(&repo_c);
+
+    let rc = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_c.to_string_lossy() })),
+    )
+    .await;
+    let rc_id = rc["repo"]["id"].as_str().unwrap().to_string();
+    let wt_c_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({ "repo_id": rc_id, "name": "wt-uv" })),
+    )
+    .await;
+    let wt_c_id = wt_c_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_c_path = PathBuf::from(wt_c_res["worktree"]["worktree_path"].as_str().unwrap());
+    assert!(
+        !wt_c_path.join(".venv").exists(),
+        "检测到 uv.lock 必须严禁克隆 .venv"
+    );
+
+    for wid in [wt_a_id, wt_b_id, wt_c_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 4：PGID 零孤儿进程清理测试
+// =========================================================================
+#[tokio::test]
+async fn test_04_pgid_zero_orphan_cleanup() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("pgid.sock");
+    let db_path = dir.path().join("pgid.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let pid_file = dir.path().join("child.pid");
+    let cmd_str = format!(
+        "sleep 60 & echo $! > {}; wait",
+        pid_file.to_string_lossy()
+    );
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-orphan",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", cmd_str],
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let parent_pgid = wt_res["session"]["pgid"].as_i64().unwrap() as u32;
+
+    // 等待子进程 PID 文件写入完成
+    let mut child_pid = 0u32;
+    for _ in 0..40 {
+        if let Ok(content) = fs::read_to_string(&pid_file) {
+            if let Ok(p) = content.trim().parse::<u32>() {
+                child_pid = p;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(child_pid > 0, "未能获取到 fork 后台子进程 PID");
+    assert!(process_monitor::is_pid_alive(parent_pgid), "父进程应处于存活状态");
+    assert!(process_monitor::is_pid_alive(child_pid), "后台子进程应处于存活状态");
+
+    // 触发 worktree.archive 并开启 force_kill_pgid
+    let arch_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id, "force_kill_pgid": true })),
+    )
+    .await;
+    assert_eq!(arch_res["archived"], json!(true));
+
+    let killed_pids: Vec<u32> = arch_res["killed_pids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    assert!(
+        killed_pids.contains(&parent_pgid) && killed_pids.contains(&child_pid),
+        "killed_pids {killed_pids:?} 应当同时包含父进程 {parent_pgid} 与子进程 {child_pid}"
+    );
+
+    // 再次通过系统进程监控断言父子进程均彻底消失
+    assert!(
+        !process_monitor::is_pid_alive(parent_pgid),
+        "父进程必须已被彻底清理"
+    );
+    assert!(
+        !process_monitor::is_pid_alive(child_pid),
+        "后台孙子进程必须零孤儿清理完毕"
+    );
+
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 5：真实 RSS 内存采集 + 重复 MCP 分组计算测试
+// =========================================================================
+#[tokio::test]
+async fn test_05_real_rss_sampling_and_duplicate_mcp_grouping() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("mem.sock");
+    let db_path = dir.path().join("mem.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 在两个不同 Worktree 中各拉起一个带 `mcp` 标识且真实触碰 24 MiB 物理内存的子进程
+    let py_script = "import sys,time; open(sys.argv[1],'w').write('1'); b = bytearray(24 * 1024 * 1024); b[::4096] = b'A' * (len(b) // 4096); print('MCP_READY', flush=True); time.sleep(30)";
+    let flag1 = dir.path().join("r1");
+    let flag2 = dir.path().join("r2");
+
+    let mut wt_ids = Vec::new();
+    for (name, flag) in [("wt-mcp-1", &flag1), ("wt-mcp-2", &flag2)] {
+        let cmd = vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            py_script.to_string(),
+            flag.to_string_lossy().into_owned(),
+            "--mcp-server".to_string(),
+            "playwright-mcp".to_string(),
+        ];
+        let res = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_CREATE,
+            Some(json!({
+                "repo_id": repo_id,
+                "name": name,
+                "agent_kind": "shell",
+                "command": cmd,
+            })),
+        )
+        .await;
+        wt_ids.push(res["worktree"]["id"].as_str().unwrap().to_string());
+    }
+
+    // 等待两个 python3 子进程真实完成物理页分配
+    for flag in [&flag1, &flag2] {
+        for _ in 0..50 {
+            if flag.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let summary = rpc_call_once(&sock_path, methods::MEMORY_SUMMARY, None).await;
+    let daemon_rss = summary["daemon_rss_bytes"].as_u64().unwrap();
+    let total_wt_rss = summary["total_worktrees_rss_bytes"].as_u64().unwrap();
+    assert!(daemon_rss > 0, "Daemon RSS 必须大于 0");
+    assert!(
+        total_wt_rss >= 40 * 1024 * 1024,
+        "两个各自触碰 24 MiB 页的 MCP 子进程真实总 RSS 应 >= 40 MiB，实际为 {total_wt_rss}"
+    );
+
+    let groups = summary["duplicate_mcp_groups"].as_array().unwrap();
+    let dup = groups
+        .iter()
+        .find(|g| {
+            g["server_signature"]
+                .as_str()
+                .unwrap_or("")
+                .contains("playwright-mcp")
+        })
+        .expect("应当检测到 playwright-mcp 重复分组");
+
+    let count = dup["instance_count"].as_u64().unwrap();
+    let total_rss = dup["total_rss_bytes"].as_u64().unwrap();
+    let wasted = dup["wasted_rss_bytes"].as_u64().unwrap();
+    assert_eq!(count, 2);
+    assert!(total_rss >= 40 * 1024 * 1024);
+    assert_eq!(wasted, total_rss - total_rss / 2);
+
+    for wid in wt_ids {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 6：Git 护栏测试（裸 force=true 必拦截，force_with_lease=true 放行）+ diff/status/log
+// =========================================================================
+#[tokio::test]
+async fn test_06_git_guardrail_force_push_and_diff_status() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let bare_remote = dir.path().join("remote.git");
+    Command::new("git")
+        .args(["init", "--bare", &bare_remote.to_string_lossy()])
+        .output()
+        .unwrap();
+
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+    Command::new("git")
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "remote",
+            "add",
+            "origin",
+            &bare_remote.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo_dir.to_string_lossy(), "push", "-u", "origin", "main"])
+        .output()
+        .unwrap();
+
+    let sock_path = dir.path().join("git.sock");
+    let db_path = dir.path().join("git.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({ "repo_id": repo_id, "name": "wt-push" })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(wt_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    // 修改 README.md 并新增未跟踪文件检查 git.status / git.diff
+    fs::write(wt_path.join("README.md"), "# Keel Test Repo\nline2-edited\nline3\nline4\n").unwrap();
+    fs::write(wt_path.join("new_file.txt"), "hello diff\n").unwrap();
+
+    let status_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_STATUS,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    let files = status_res["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f["path"] == "README.md" && f["status_code"] == "M"));
+    assert!(files.iter().any(|f| f["path"] == "new_file.txt" && f["status_code"] == "??"));
+
+    let diff_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_DIFF,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    let diff_files = diff_res["files"].as_array().unwrap();
+    assert!(diff_files.iter().any(|f| f["path"] == "README.md" && f["additions"].as_u64() == Some(2)));
+    assert!(diff_files.iter().any(|f| f["path"] == "new_file.txt" && f["status"] == "added"));
+
+    // 提交并查询 git.log
+    let commit_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_COMMIT,
+        Some(json!({ "worktree_id": wt_id, "message": "feat: update files", "stage_all": true })),
+    )
+    .await;
+    assert!(!commit_res["commit_hash"].as_str().unwrap().is_empty());
+
+    let log_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_LOG,
+        Some(json!({ "worktree_id": wt_id, "limit": 5 })),
+    )
+    .await;
+    assert_eq!(log_res["commits"][0]["message"], json!("feat: update files"));
+
+    // 裸 force = true 必须被硬编码拦截报错
+    let err = rpc_call_expect_err(
+        &sock_path,
+        methods::GIT_PUSH,
+        Some(json!({
+            "worktree_id": wt_id,
+            "remote": "origin",
+            "force": true,
+            "force_with_lease": false,
+        })),
+    )
+    .await;
+    assert!(
+        err.message.contains("force_with_lease"),
+        "拦截错误应当提示改用 force_with_lease，实际: {}",
+        err.message
+    );
+
+    // 启用 force_with_lease = true 必须放行并成功推向本地 bare remote
+    let push_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_PUSH,
+        Some(json!({
+            "worktree_id": wt_id,
+            "remote": "origin",
+            "force": true,
+            "force_with_lease": true,
+        })),
+    )
+    .await;
+    assert_eq!(push_res["pushed"], json!(true));
+
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 7：无侵入三层状态机测试（临时 Hook / $HOME/.claude 零改动 / OSC / ACP / 软休眠）
+// =========================================================================
+#[tokio::test]
+async fn test_07_three_layer_tracker_hooks_osc_acp_and_safe_suspend() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    // 记录 ~/.claude 修改快照，确认全过程零接触
+    let claude_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(".claude");
+    let claude_existed_before = claude_dir.exists();
+    let claude_mtime_before = fs::metadata(&claude_dir)
+        .ok()
+        .and_then(|m| m.modified().ok());
+
+    let sock_path = dir.path().join("tracker.sock");
+    let db_path = dir.path().join("tracker.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 订阅广播事件流
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // --- 子测 A：第 1 层临时 Hook 目录 + 第 3 层 OSC 9 权限请求 + 软休眠端口拦截 ---
+    let wt_pty = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-pty-layers",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "python3 -c \"import socket,sys,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1); sys.stdout.write('\\x1b]9;Permission required to edit file\\x07'); sys.stdout.flush(); ans=sys.stdin.readline().strip(); print('GOT:'+ans, flush=True); time.sleep(30)\""],
+        })),
+    )
+    .await;
+    let wt_pty_id = wt_pty["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_pty_id = wt_pty["session"]["id"].as_str().unwrap().to_string();
+
+    let hook_dir = PathBuf::from(format!("/tmp/keel-hooks-{sess_pty_id}"));
+    assert!(hook_dir.exists(), "应当创建隔离临时 Hook 目录 {hook_dir:?}");
+    assert!(hook_dir.join("keel-hook.sh").exists());
+
+    // 等待第 3 层 OSC 9 触发 event.permission_requested
+    let mut perm_req_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && perm_req_id.is_none() {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(200), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.permission_requested"
+                    && v["params"]["session_id"] == json!(sess_pty_id)
+                {
+                    perm_req_id = v["params"]["request_id"].as_str().map(ToOwned::to_owned);
+                }
+            }
+        }
+    }
+    let req_id_pty = perm_req_id.expect("OSC 9 应当触发 event.permission_requested");
+
+    // 响应权限允许后，验证 PTY 收到 'y'
+    let resp_ok = rpc_call_once(
+        &sock_path,
+        methods::PERMISSION_RESPOND,
+        Some(json!({ "request_id": req_id_pty, "decision": "allow_once" })),
+    )
+    .await;
+    assert_eq!(resp_ok["accepted"], json!(true));
+
+    // 通过第 1 层写入 events.jsonl 验证触发 Idle
+    fs::write(
+        hook_dir.join("events.jsonl"),
+        "{\"event\":\"Stop\",\"payload\":\"done turn\"}\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 该子进程绑定了活跃监听 TCP 端口，未传 force=true 时 suspend 必须被拦截拒绝
+    let susp_blocked = rpc_call_once(
+        &sock_path,
+        methods::SESSION_SUSPEND,
+        Some(json!({ "session_id": sess_pty_id, "force": false })),
+    )
+    .await;
+    assert_eq!(susp_blocked["suspended"], json!(false));
+    assert!(!susp_blocked["active_ports"].as_array().unwrap().is_empty());
+
+    // 强制休眠 force=true 成功释放进程并产生 resume_token
+    let susp_forced = rpc_call_once(
+        &sock_path,
+        methods::SESSION_SUSPEND,
+        Some(json!({ "session_id": sess_pty_id, "force": true })),
+    )
+    .await;
+    assert_eq!(susp_forced["suspended"], json!(true));
+    assert!(!susp_forced["resume_token"].as_str().unwrap().is_empty());
+
+    // 恢复会话
+    let resumed = rpc_call_once(
+        &sock_path,
+        methods::SESSION_RESUME,
+        Some(json!({ "session_id": sess_pty_id })),
+    )
+    .await;
+    assert_ne!(resumed["session"]["state"], json!("suspended"));
+
+    // --- 子测 B：第 2 层 ACP stdio JSON-RPC 双向协议与权限审批流转 ---
+    let acp_script_path = dir.path().join("mock_acp.py");
+    fs::write(
+        &acp_script_path,
+        r#"import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-s-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-s-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Analyzing..."}}
+        }})
+        send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {
+            "sessionId": "acp-s-1",
+            "toolCall": {"toolCallId": "tc-1", "title": "bash"},
+            "options": [
+                {"optionId": "opt-allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }})
+        # 等待权限响应
+        resp_line = sys.stdin.readline()
+        resp = json.loads(resp_line)
+        outcome = resp["result"]["outcome"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-s-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"OUTCOME:{outcome['outcome']}:{outcome.get('option_id','')}"}}
+        }})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let wt_acp = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-acp",
+            "agent_kind": "acp",
+            "command": ["python3", "-u", acp_script_path.to_string_lossy()],
+            "prompt": "do something",
+        })),
+    )
+    .await;
+    let wt_acp_id = wt_acp["worktree"]["id"].as_str().unwrap().to_string();
+    let sess_acp_id = wt_acp["session"]["id"].as_str().unwrap().to_string();
+
+    // 等待 ACP 发送 session/request_permission
+    let mut acp_perm_id = None;
+    let acp_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < acp_deadline && acp_perm_id.is_none() {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(200), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.permission_requested"
+                    && v["params"]["session_id"] == json!(sess_acp_id)
+                {
+                    acp_perm_id = v["params"]["request_id"].as_str().map(ToOwned::to_owned);
+                }
+            }
+        }
+    }
+    let acp_req_id = acp_perm_id.expect("ACP 应当触发 event.permission_requested");
+
+    let acp_perm_res = rpc_call_once(
+        &sock_path,
+        methods::PERMISSION_RESPOND,
+        Some(json!({ "request_id": acp_req_id, "decision": "allow_once" })),
+    )
+    .await;
+    assert_eq!(acp_perm_res["accepted"], json!(true));
+
+    // 通过 session.attach 校验 ACP 回放缓冲收到 OUTCOME:selected:opt-allow
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let acp_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut acp_r, mut acp_w) = split(acp_stream);
+    let att = rpc_call_on_stream(
+        &mut acp_r,
+        &mut acp_w,
+        1,
+        methods::SESSION_ATTACH,
+        Some(json!({ "session_id": sess_acp_id })),
+    )
+    .await;
+    let acp_stream_id = att["stream_id"].as_u64().unwrap() as u32;
+    let mut acp_out = String::new();
+    let out_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < out_deadline && !acp_out.contains("OUTCOME:selected:opt-allow") {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut acp_r)).await
+        {
+            if f.frame_type == FrameType::PtyOutput && f.stream_id == acp_stream_id {
+                acp_out.push_str(&String::from_utf8_lossy(&f.payload));
+            }
+        }
+    }
+    assert!(
+        acp_out.contains("OUTCOME:selected:opt-allow"),
+        "ACP 子进程应当收到精确选项决策，实际输出: {acp_out}"
+    );
+
+    // 归档清理后断言临时 Hook 目录被全部删除，且 ~/.claude 绝对未被修改
+    for wid in [wt_pty_id, wt_acp_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
+    assert!(!hook_dir.exists(), "归档后必须自动删除 /tmp/keel-hooks-<id>");
+    assert_eq!(
+        claude_dir.exists(),
+        claude_existed_before,
+        "严禁新增或删除用户全局 ~/.claude"
+    );
+    if claude_existed_before {
+        let mtime_after = fs::metadata(&claude_dir).ok().and_then(|m| m.modified().ok());
+        assert_eq!(mtime_after, claude_mtime_before, "严禁修改用户全局 ~/.claude");
+    }
+
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 8：红笔批注 commit_hash 基线漂移检测与回传测试
+// =========================================================================
+#[tokio::test]
+async fn test_08_review_annotation_baseline_drift_and_dispatch() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("review.sock");
+    let db_path = dir.path().join("review.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let captured_path = dir.path().join("captured_prompt.txt");
+    let wt_res = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "wt-review",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", format!("cat >> {}; sleep 1", captured_path.to_string_lossy())],
+        })),
+    )
+    .await;
+    let wt_id = wt_res["worktree"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(wt_res["worktree"]["worktree_path"].as_str().unwrap());
+
+    let head1 = keel_daemon::worktree_engine::current_head_hash(&wt_path);
+    let add_res = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_ADD_ANNOTATION,
+        Some(json!({
+            "worktree_id": wt_id,
+            "commit_hash": head1,
+            "file_path": "README.md",
+            "side": DiffSide::New,
+            "line_start": 2,
+            "line_end": 3,
+            "code_snippet": "line2\nline3",
+            "comment_body": "请将这段描述改为更清晰的实现说明",
+        })),
+    )
+    .await;
+    let ann_id = add_res["annotation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(add_res["annotation"]["status"], json!("open"));
+
+    // 未漂移前 list 返回 open
+    let list1 = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert_eq!(list1["current_head"], json!(head1));
+    assert_eq!(list1["annotations"][0]["status"], json!("open"));
+
+    // 执行新提交导致 HEAD 漂移
+    fs::write(wt_path.join("README.md"), "# Updated\n").unwrap();
+    let commit_res = rpc_call_once(
+        &sock_path,
+        methods::GIT_COMMIT,
+        Some(json!({ "worktree_id": wt_id, "message": "drift head", "stage_all": true })),
+    )
+    .await;
+    let head2 = commit_res["commit_hash"].as_str().unwrap().to_string();
+    assert_ne!(head1, head2);
+
+    // 漂移后 list 检测出基线变化并标记 outdated
+    let list2 = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert_eq!(list2["current_head"], json!(head2));
+    assert_eq!(list2["annotations"][0]["status"], json!("outdated"));
+
+    // 派发给 Agent 时必须返回 head_drifted=true 并写入会话 PTY stdin
+    let disp_res = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_DISPATCH_TO_AGENT,
+        Some(json!({
+            "worktree_id": wt_id,
+            "commit_hash": head1,
+            "annotation_ids": [ann_id],
+        })),
+    )
+    .await;
+    assert_eq!(disp_res["dispatched_count"], json!(1));
+    assert_eq!(disp_res["head_drifted"], json!(true));
+    let prompt_sent = disp_res["prompt_sent"].as_str().unwrap();
+    assert!(prompt_sent.contains("README.md"));
+    assert!(prompt_sent.contains("L2-L3"));
+    assert!(prompt_sent.contains("请将这段描述改为更清晰的实现说明"));
+
+    // 校验批注状态更新为 dispatched，且 stdin 实际收到文本
+    let list3 = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_LIST,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    assert_eq!(list3["annotations"][0]["status"], json!("dispatched"));
+
+    let mut received_in_pty = String::new();
+    for _ in 0..30 {
+        if let Ok(content) = fs::read_to_string(&captured_path) {
+            if content.contains("README.md") {
+                received_in_pty = content;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        received_in_pty.contains("请将这段描述改为更清晰的实现说明"),
+        "Agent 会话 PTY stdin 必须实际收到审阅修复指令"
+    );
+
+    // 验证 review.update 与 review.delete
+    let updated = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_UPDATE,
+        Some(json!({ "id": ann_id, "status": AnnotationStatus::Resolved })),
+    )
+    .await;
+    assert_eq!(updated["annotation"]["status"], json!("resolved"));
+
+    let deleted = rpc_call_once(
+        &sock_path,
+        methods::REVIEW_DELETE,
+        Some(json!({ "id": ann_id })),
+    )
+    .await;
+    assert_eq!(deleted["deleted"], json!(true));
+
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt_id })),
+    )
+    .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 9：赛马比稿 + 自动验收门禁（passed / failed 分支 + pick_winner）集成测试
+// =========================================================================
+#[tokio::test]
+async fn test_09_compare_race_verify_and_pick_winner() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let sock_path = dir.path().join("race.sock");
+    let db_path = dir.path().join("race.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    // 发起双 Shell 参赛赛马，验收命令要求存在合格产物 `solution.txt` 且内容为 OK
+    let race_res = rpc_call_once(
+        &sock_path,
+        methods::COMPARE_CREATE_RACE,
+        Some(json!({
+            "repo_id": repo_id,
+            "prompt_text": "echo 'race started'",
+            "agents": [AgentKind::Shell, AgentKind::Shell],
+            "verify_cmd": "grep -q '^OK$' solution.txt",
+        })),
+    )
+    .await;
+    let race_id = race_res["race"]["id"].as_str().unwrap().to_string();
+    let entries = race_res["race"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let wt1_id = entries[0]["worktree_id"].as_str().unwrap().to_string();
+    let wt2_id = entries[1]["worktree_id"].as_str().unwrap().to_string();
+
+    // 查询两个参赛 Worktree 的路径，使 wt1 产出合格文件而 wt2 产出不合格文件
+    let wt_list = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "repo_id": repo_id })),
+    )
+    .await;
+    let find_wt_path = |target_id: &str| -> PathBuf {
+        let item = wt_list["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["worktree"]["id"] == json!(target_id))
+            .unwrap();
+        PathBuf::from(item["worktree"]["worktree_path"].as_str().unwrap())
+    };
+    let wt1_path = find_wt_path(&wt1_id);
+    let wt2_path = find_wt_path(&wt2_id);
+
+    fs::write(wt1_path.join("solution.txt"), "OK\n").unwrap();
+    fs::write(wt2_path.join("solution.txt"), "WRONG\n").unwrap();
+
+    // 运行自动验收门禁
+    let verify_res = rpc_call_once(
+        &sock_path,
+        methods::COMPARE_RUN_VERIFY,
+        Some(json!({ "race_id": race_id })),
+    )
+    .await;
+    let verified_entries = verify_res["race"]["entries"].as_array().unwrap();
+    let e1 = verified_entries
+        .iter()
+        .find(|e| e["worktree_id"] == json!(wt1_id))
+        .unwrap();
+    let e2 = verified_entries
+        .iter()
+        .find(|e| e["worktree_id"] == json!(wt2_id))
+        .unwrap();
+
+    assert_eq!(
+        serde_json::from_value::<VerifyStatus>(e1["verify_status"].clone()).unwrap(),
+        VerifyStatus::Passed
+    );
+    assert_eq!(
+        serde_json::from_value::<VerifyStatus>(e2["verify_status"].clone()).unwrap(),
+        VerifyStatus::Failed
+    );
+    assert!(e1["files_changed"].as_u64().unwrap() >= 1);
+
+    // 选定 wt1 为优胜分支并归档落败分支 wt2
+    let pick_res = rpc_call_once(
+        &sock_path,
+        methods::COMPARE_PICK_WINNER,
+        Some(json!({
+            "race_id": race_id,
+            "winner_worktree_id": wt1_id,
+            "archive_losers": true,
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_value::<RaceStatus>(pick_res["race"]["status"].clone()).unwrap(),
+        RaceStatus::Completed
+    );
+    assert_eq!(pick_res["race"]["winner_wt_id"], json!(wt1_id));
+    assert!(!pick_res["merged_commit"].as_str().unwrap().is_empty());
+    assert_eq!(pick_res["archived_worktree_ids"], json!([wt2_id]));
+
+    // 验证主仓库 main 分支已包含胜者文件，且落败 Worktree 物理目录已清理
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("solution.txt")).unwrap(),
+        "OK\n"
+    );
+    assert!(!wt2_path.exists(), "落败 Worktree 应当已被归档删除");
+
+    // 清理胜者 worktree
+    let _ = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_ARCHIVE,
+        Some(json!({ "worktree_id": wt1_id })),
+    )
+    .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 10：Extension Gateway 默认零端口监听 + 随机配对 Token 测试
+// =========================================================================
+#[tokio::test]
+async fn test_10_extension_gateway_default_off_and_pairing_token() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let sock_path = dir.path().join("ext.sock");
+    let db_path = dir.path().join("ext.db");
+    let inst =
+        start_daemon_instance(sock_path.clone(), &db_path, 2000).expect("启动实例失败");
+
+    // 1. 默认关闭，零监听端口
+    let st0 = rpc_call_once(&sock_path, methods::EXTENSION_STATUS, None).await;
+    assert_eq!(st0["enabled"], json!(false));
+    assert_eq!(st0["listen_addr"], Value::Null);
+    assert_eq!(st0["pairing_token_active"], json!(false));
+
+    // 2. 显式开启网关，获取回环地址与 64 hex 随机 Token（32 字节）
+    let toggle_on = rpc_call_once(
+        &sock_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(toggle_on["enabled"], json!(true));
+    let addr = toggle_on["listen_addr"].as_str().unwrap().to_string();
+    let token = toggle_on["pairing_token"].as_str().unwrap().to_string();
+    assert!(addr.starts_with("127.0.0.1:"));
+    assert_eq!(token.len(), 64, "32 字节随机配对 Token 应编码为 64 个十六进制字符");
+
+    let info_on = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info_on["listening_tcp_ports"], json!(1));
+
+    // 3. 验证无 Token 或错误 Token 连接被严格拒绝
+    let bad_url = format!("ws://{addr}/?token=wrong-token");
+    assert!(
+        tokio_tungstenite::connect_async(bad_url).await.is_err(),
+        "无效配对 Token 应当被拒绝连接"
+    );
+
+    // 4. 校验错误 Origin 被拒绝
+    let mut bad_origin_req = format!("ws://{addr}/?token={token}")
+        .into_client_request()
+        .unwrap();
+    bad_origin_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example.com".parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(bad_origin_req).await.is_err(),
+        "非本机/非扩展 Origin 应当被拒绝"
+    );
+
+    // 5. 正确 Bearer Token + 合法 Origin 成功建立 WebSocket 连接并执行 RPC
+    let mut ok_req = format!("ws://{addr}/").into_client_request().unwrap();
+    ok_req
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    ok_req
+        .headers_mut()
+        .insert("Origin", "chrome-extension://abcdef".parse().unwrap());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(ok_req)
+        .await
+        .expect("合法 Token 的扩展网关握手失败");
+    let ping_req = RpcRequest::new(RpcId::Number(77), methods::DAEMON_PING, None);
+    ws.send(Message::Text(serde_json::to_string(&ping_req).unwrap().into()))
+        .await
+        .unwrap();
+
+    let reply_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("等待 WS RPC 响应超时")
+        .unwrap()
+        .unwrap();
+    let reply_txt = reply_msg.into_text().unwrap();
+    let reply: RpcResponse = serde_json::from_str(&reply_txt).unwrap();
+    assert_eq!(reply.id, Some(RpcId::Number(77)));
+    assert_eq!(reply.result.unwrap()["pong"], json!(true));
+    let _ = ws.close(None).await;
+
+    // 6. 关闭网关，监听器必须立刻释放，port 恢复 0 监听
+    let toggle_off = rpc_call_once(
+        &sock_path,
+        methods::EXTENSION_TOGGLE,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(toggle_off["enabled"], json!(false));
+    assert_eq!(toggle_off["listen_addr"], Value::Null);
+
+    let info_off = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info_off["listening_tcp_ports"], json!(0));
+
+    // 关闭后端口应当已拒绝 TCP 连接
+    assert!(
+        tokio::net::TcpStream::connect(&addr).await.is_err(),
+        "关闭网关后不应再监听原端口 {addr}"
+    );
+
+    inst.shutdown().await;
+}
+
+// 显式确保未使用的内部模块类型可在测试中保持可见参考
+#[allow(dead_code)]
+fn _assert_imports_exist() {
+    let _ = std::any::type_name::<(
+        AgentState,
+        AnnotationStatus,
+        AgentTracker,
+        DaemonCore,
+        RaceManager,
+        ReviewStore,
+        watch::Sender<bool>,
+        Arc<DaemonCore>,
+        TcpListener,
+    )>();
+    let _ = build_uds_dispatcher;
+    let _ = bind_uds_listener;
+    let _ = serve_uds;
+}

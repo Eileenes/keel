@@ -1,0 +1,21 @@
+[package]
+name = "keel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keel 轻量级多 Agent 编程工作台命令行客户端"
+
+[[bin]]
+name = "keel"
+path = "src/main.rs"
+
+[dependencies]
+keel-protocol = { path = "../keel-protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
+libc = "0.2"

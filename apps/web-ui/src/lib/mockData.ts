@@ -1,0 +1,1289 @@
+// 独立浏览器预览高仿真本地 Mock 数据引擎
+// 当 Web UI 运行在普通浏览器（非 WKWebView keelBridge 环境）时无缝接管 JSON-RPC 2.0 调用
+
+import type {
+  AgentKind,
+  DaemonInfo,
+  DispatchAnnotationsResponse,
+  GitDiffResponse,
+  GlobalMemorySummary,
+  KeelEventMethod,
+  PermissionDecision,
+  PermissionRequest,
+  PermissionRespondResponse,
+  PickWinnerResponse,
+  RaceGroup,
+  Repo,
+  ReviewAnnotation,
+  ReviewListResponse,
+  WorktreeListItem,
+} from './types';
+
+const MB = 1024 * 1024;
+const now = Date.now();
+
+/** 模拟本地 Daemon 完整状态机 */
+class KeelMockEngine {
+  private eventListener: ((method: KeelEventMethod, params: unknown) => void) | null = null;
+
+  private daemonInfo: DaemonInfo = {
+    version: '0.1.0-alpha',
+    pid: 48219,
+    uptime_sec: 5420,
+    daemon_rss_bytes: 19 * MB,
+    socket_path: '~/.keel/keel.sock',
+    listening_tcp_ports: 0,
+  };
+
+  private repos: Repo[] = [
+    {
+      id: 'repo-keel',
+      name: 'keel',
+      root_path: '/Users/dev/workspace/keel',
+      default_branch: 'main',
+      created_at: now - 1000 * 60 * 60 * 48,
+    },
+    {
+      id: 'repo-gateway',
+      name: 'nexus-gateway',
+      root_path: '/Users/dev/workspace/nexus-gateway',
+      default_branch: 'main',
+      created_at: now - 1000 * 60 * 60 * 96,
+    },
+  ];
+
+  private worktrees: WorktreeListItem[] = [
+    {
+      worktree: {
+        id: 'wt-auth-refactor',
+        repo_id: 'repo-keel',
+        name: 'feat/uds-token-guard',
+        branch: 'keel/feat-uds-token-guard',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/keel/.keel/worktrees/feat-uds-token-guard',
+        allocated_port: 14010,
+        status: 'active',
+        created_at: now - 1000 * 60 * 42,
+      },
+      session: {
+        id: 'sess-claude-01',
+        stream_id: 101,
+        worktree_id: 'wt-auth-refactor',
+        agent_kind: 'claude',
+        transport_mode: 'pty',
+        state: 'working',
+        pgid: 49100,
+        resume_token: 'res_claude_881a',
+        last_rss_bytes: 342 * MB,
+        peak_rss_bytes: 418 * MB,
+        updated_at: now - 1000 * 14,
+      },
+      metrics: {
+        session_id: 'sess-claude-01',
+        worktree_id: 'wt-auth-refactor',
+        total_rss_bytes: 342 * MB,
+        agent_rss_bytes: 168 * MB,
+        mcp_rss_bytes: 132 * MB,
+        dev_server_rss_bytes: 42 * MB,
+        listening_ports: [14010],
+        processes: [
+          {
+            pid: 49100,
+            ppid: 48219,
+            name: 'claude',
+            command: 'claude --dangerously-skip-permissions',
+            category: 'agent',
+            rss_bytes: 168 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49118,
+            ppid: 49100,
+            name: 'node',
+            command: 'npx -y @modelcontextprotocol/server-filesystem /Users/dev/workspace/keel',
+            category: 'mcp',
+            rss_bytes: 94 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49125,
+            ppid: 49100,
+            name: 'uvx',
+            command: 'uvx mcp-server-git --repository .',
+            category: 'mcp',
+            rss_bytes: 38 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49141,
+            ppid: 49100,
+            name: 'vite',
+            command: 'vite --port 14010',
+            category: 'dev_server',
+            rss_bytes: 42 * MB,
+            listening_ports: [14010],
+          },
+        ],
+        sampled_at: now - 2500,
+      },
+    },
+    {
+      worktree: {
+        id: 'wt-frame-codec',
+        repo_id: 'repo-keel',
+        name: 'perf/zero-copy-frame',
+        branch: 'keel/perf-zero-copy-frame',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/keel/.keel/worktrees/perf-zero-copy-frame',
+        allocated_port: 14020,
+        status: 'active',
+        created_at: now - 1000 * 60 * 35,
+      },
+      session: {
+        id: 'sess-codex-02',
+        stream_id: 102,
+        worktree_id: 'wt-frame-codec',
+        agent_kind: 'codex',
+        transport_mode: 'pty',
+        state: 'working',
+        pgid: 49210,
+        resume_token: 'res_codex_120f',
+        last_rss_bytes: 276 * MB,
+        peak_rss_bytes: 312 * MB,
+        updated_at: now - 1000 * 9,
+      },
+      metrics: {
+        session_id: 'sess-codex-02',
+        worktree_id: 'wt-frame-codec',
+        total_rss_bytes: 276 * MB,
+        agent_rss_bytes: 144 * MB,
+        mcp_rss_bytes: 132 * MB,
+        dev_server_rss_bytes: 0,
+        listening_ports: [],
+        processes: [
+          {
+            pid: 49210,
+            ppid: 48219,
+            name: 'codex',
+            command: 'codex --full-auto',
+            category: 'agent',
+            rss_bytes: 144 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49222,
+            ppid: 49210,
+            name: 'node',
+            command: 'npx -y @modelcontextprotocol/server-filesystem /Users/dev/workspace/keel',
+            category: 'mcp',
+            rss_bytes: 94 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49231,
+            ppid: 49210,
+            name: 'uvx',
+            command: 'uvx mcp-server-git --repository .',
+            category: 'mcp',
+            rss_bytes: 38 * MB,
+            listening_ports: [],
+          },
+        ],
+        sampled_at: now - 2500,
+      },
+    },
+    {
+      worktree: {
+        id: 'wt-webhook-retry',
+        repo_id: 'repo-gateway',
+        name: 'fix/webhook-backoff',
+        branch: 'keel/fix-webhook-backoff',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/nexus-gateway/.keel/worktrees/fix-webhook-backoff',
+        allocated_port: 14030,
+        status: 'active',
+        created_at: now - 1000 * 60 * 28,
+      },
+      session: {
+        id: 'sess-claude-03',
+        stream_id: 103,
+        worktree_id: 'wt-webhook-retry',
+        agent_kind: 'claude',
+        transport_mode: 'acp',
+        state: 'waiting_permission',
+        pgid: 49312,
+        resume_token: 'res_claude_901c',
+        last_rss_bytes: 318 * MB,
+        peak_rss_bytes: 364 * MB,
+        updated_at: now - 1000 * 52,
+      },
+      metrics: {
+        session_id: 'sess-claude-03',
+        worktree_id: 'wt-webhook-retry',
+        total_rss_bytes: 318 * MB,
+        agent_rss_bytes: 152 * MB,
+        mcp_rss_bytes: 98 * MB,
+        dev_server_rss_bytes: 68 * MB,
+        listening_ports: [14030],
+        processes: [
+          {
+            pid: 49312,
+            ppid: 48219,
+            name: 'claude',
+            command: 'claude --output-format stream-json',
+            category: 'agent',
+            rss_bytes: 152 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49330,
+            ppid: 49312,
+            name: 'node',
+            command: 'npx -y @modelcontextprotocol/server-filesystem /Users/dev/workspace/nexus-gateway',
+            category: 'mcp',
+            rss_bytes: 98 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49345,
+            ppid: 49312,
+            name: 'cargo',
+            command: 'cargo run -- --port 14030',
+            category: 'dev_server',
+            rss_bytes: 68 * MB,
+            listening_ports: [14030],
+          },
+        ],
+        sampled_at: now - 2500,
+      },
+    },
+    {
+      worktree: {
+        id: 'wt-rate-limiter',
+        repo_id: 'repo-gateway',
+        name: 'race-01/acp-limiter',
+        branch: 'keel/race-01-acp-limiter',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/nexus-gateway/.keel/worktrees/race-01-acp-limiter',
+        allocated_port: 14040,
+        status: 'active',
+        created_at: now - 1000 * 60 * 65,
+      },
+      session: {
+        id: 'sess-acp-04',
+        stream_id: 104,
+        worktree_id: 'wt-rate-limiter',
+        agent_kind: 'acp',
+        transport_mode: 'acp',
+        state: 'done',
+        pgid: 49400,
+        resume_token: 'res_acp_774b',
+        last_rss_bytes: 184 * MB,
+        peak_rss_bytes: 295 * MB,
+        updated_at: now - 1000 * 60 * 4,
+      },
+      metrics: {
+        session_id: 'sess-acp-04',
+        worktree_id: 'wt-rate-limiter',
+        total_rss_bytes: 184 * MB,
+        agent_rss_bytes: 92 * MB,
+        mcp_rss_bytes: 92 * MB,
+        dev_server_rss_bytes: 0,
+        listening_ports: [],
+        processes: [
+          {
+            pid: 49400,
+            ppid: 48219,
+            name: 'keel-acp-bridge',
+            command: 'keel-acp-bridge --provider gemini',
+            category: 'agent',
+            rss_bytes: 92 * MB,
+            listening_ports: [],
+          },
+          {
+            pid: 49419,
+            ppid: 49400,
+            name: 'node',
+            command: 'npx -y @modelcontextprotocol/server-filesystem /Users/dev/workspace/nexus-gateway',
+            category: 'mcp',
+            rss_bytes: 92 * MB,
+            listening_ports: [],
+          },
+        ],
+        sampled_at: now - 2500,
+      },
+    },
+    {
+      worktree: {
+        id: 'wt-race-claude',
+        repo_id: 'repo-gateway',
+        name: 'race-01/claude-limiter',
+        branch: 'keel/race-01-claude-limiter',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/nexus-gateway/.keel/worktrees/race-01-claude-limiter',
+        allocated_port: 14050,
+        status: 'active',
+        created_at: now - 1000 * 60 * 65,
+      },
+      session: {
+        id: 'sess-claude-05',
+        stream_id: 105,
+        worktree_id: 'wt-race-claude',
+        agent_kind: 'claude',
+        transport_mode: 'pty',
+        state: 'idle',
+        pgid: 49500,
+        resume_token: 'res_claude_402d',
+        last_rss_bytes: 214 * MB,
+        peak_rss_bytes: 380 * MB,
+        updated_at: now - 1000 * 60 * 6,
+      },
+      metrics: {
+        session_id: 'sess-claude-05',
+        worktree_id: 'wt-race-claude',
+        total_rss_bytes: 214 * MB,
+        agent_rss_bytes: 120 * MB,
+        mcp_rss_bytes: 94 * MB,
+        dev_server_rss_bytes: 0,
+        listening_ports: [],
+        processes: [],
+        sampled_at: now - 2500,
+      },
+    },
+    {
+      worktree: {
+        id: 'wt-legacy-migrator',
+        repo_id: 'repo-keel',
+        name: 'chore/sqlite-wal-prune',
+        branch: 'keel/chore-sqlite-wal-prune',
+        base_ref: 'main',
+        worktree_path: '/Users/dev/workspace/keel/.keel/worktrees/chore-sqlite-wal-prune',
+        allocated_port: 14060,
+        status: 'active',
+        created_at: now - 1000 * 60 * 180,
+      },
+      session: {
+        id: 'sess-codex-06',
+        stream_id: 106,
+        worktree_id: 'wt-legacy-migrator',
+        agent_kind: 'codex',
+        transport_mode: 'pty',
+        state: 'suspended',
+        pgid: 49610,
+        resume_token: 'res_codex_550e',
+        last_rss_bytes: 14 * MB,
+        peak_rss_bytes: 268 * MB,
+        updated_at: now - 1000 * 60 * 32,
+      },
+      metrics: {
+        session_id: 'sess-codex-06',
+        worktree_id: 'wt-legacy-migrator',
+        total_rss_bytes: 14 * MB,
+        agent_rss_bytes: 14 * MB,
+        mcp_rss_bytes: 0,
+        dev_server_rss_bytes: 0,
+        listening_ports: [],
+        processes: [],
+        sampled_at: now - 2500,
+      },
+    },
+  ];
+
+  private pendingPermissions: PermissionRequest[] = [
+    {
+      request_id: 'perm-001',
+      session_id: 'sess-claude-03',
+      worktree_id: 'wt-webhook-retry',
+      tool_name: 'bash',
+      description: '运行集成测试验证 Webhook 指数退避重试与死信队列写入',
+      command_preview: 'cargo test --test webhook_backoff_e2e -- --nocapture',
+      created_at: now - 1000 * 50,
+    },
+  ];
+
+  private diffsByWorktree: Record<string, GitDiffResponse> = {
+    'wt-auth-refactor': {
+      worktree_id: 'wt-auth-refactor',
+      commit_hash: 'a4f83d29c10e77b3',
+      files: [
+        {
+          path: 'crates/keel-daemon/src/uds_server.rs',
+          old_path: null,
+          status: 'modified',
+          additions: 14,
+          deletions: 4,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -42,10 +42,20 @@ pub async fn bind_secure_uds(path: &Path) -> Result<UnixListener> {',
+              old_start: 42,
+              old_lines: 10,
+              new_start: 42,
+              new_lines: 20,
+              lines: [
+                {
+                  kind: 'context',
+                  old_line: 42,
+                  new_line: 42,
+                  content: '    if path.exists() {',
+                },
+                {
+                  kind: 'del',
+                  old_line: 43,
+                  new_line: null,
+                  content: '        std::fs::remove_file(path)?;',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 43,
+                  content: '        // 仅清理僵尸 Socket，避免误删仍在运行中的 Daemon 套接字',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 44,
+                  content: '        ensure_stale_socket_cleanup(path).await?;',
+                },
+                {
+                  kind: 'context',
+                  old_line: 44,
+                  new_line: 45,
+                  content: '    }',
+                },
+                {
+                  kind: 'context',
+                  old_line: 45,
+                  new_line: 46,
+                  content: '    let listener = UnixListener::bind(path)?;',
+                },
+                {
+                  kind: 'del',
+                  old_line: 46,
+                  new_line: null,
+                  content: '    // TODO: tighten permissions',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 47,
+                  content: '    #[cfg(unix)]',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 48,
+                  content: '    {',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 49,
+                  content: '        use std::os::unix::fs::PermissionsExt;',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 50,
+                  content: '        let perms = std::fs::Permissions::from_mode(0o600);',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 51,
+                  content: '        std::fs::set_permissions(path, perms)?;',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 52,
+                  content: '    }',
+                },
+                {
+                  kind: 'context',
+                  old_line: 47,
+                  new_line: 53,
+                  content: '    Ok(listener)',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          path: 'crates/keel-daemon/src/auth_peer.rs',
+          old_path: null,
+          status: 'added',
+          additions: 12,
+          deletions: 0,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -0,0 +1,12 @@',
+              old_start: 0,
+              old_lines: 0,
+              new_start: 1,
+              new_lines: 12,
+              lines: [
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 1,
+                  content: 'use tokio::net::UnixStream;',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 2,
+                  content: '',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 3,
+                  content: '/// 校验 UDS 对端进程 UID 是否与当前用户一致，防止同机越权连接',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 4,
+                  content: 'pub fn verify_peer_uid(stream: &UnixStream) -> std::io::Result<()> {',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 5,
+                  content: '    let cred = stream.peer_cred()?;',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 6,
+                  content: '    let current_uid = unsafe { libc::geteuid() };',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 7,
+                  content: '    if cred.uid() != current_uid {',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 8,
+                  content: '        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "UID mismatch"));',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 9,
+                  content: '    }',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 10,
+                  content: '    Ok(())',
+                },
+                {
+                  kind: 'add',
+                  old_line: null,
+                  new_line: 11,
+                  content: '}',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          path: 'crates/keel-daemon/Cargo.toml',
+          old_path: null,
+          status: 'modified',
+          additions: 2,
+          deletions: 0,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -14,3 +14,5 @@ tokio = { version = "1", features = ["full"] }',
+              old_start: 14,
+              old_lines: 3,
+              new_start: 14,
+              new_lines: 5,
+              lines: [
+                { kind: 'context', old_line: 14, new_line: 14, content: 'serde_json = "1"' },
+                { kind: 'add', old_line: null, new_line: 15, content: 'libc = "0.2"' },
+                { kind: 'add', old_line: null, new_line: 16, content: 'tracing = "0.1"' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    'wt-rate-limiter': {
+      worktree_id: 'wt-rate-limiter',
+      commit_hash: 'e91b42c88d105f01',
+      files: [
+        {
+          path: 'src/middleware/token_bucket.rs',
+          old_path: null,
+          status: 'modified',
+          additions: 11,
+          deletions: 3,
+          is_binary: false,
+          hunks: [
+            {
+              header: '@@ -28,7 +28,15 @@ impl TokenBucket {',
+              old_start: 28,
+              old_lines: 7,
+              new_start: 28,
+              new_lines: 15,
+              lines: [
+                { kind: 'context', old_line: 28, new_line: 28, content: '    pub fn try_acquire(&self, cost: u64) -> RateDecision {' },
+                { kind: 'del', old_line: 29, new_line: null, content: '        let mut guard = self.inner.lock().unwrap();' },
+                { kind: 'add', old_line: null, new_line: 29, content: '        // 使用无锁 CAS 循环避免高并发下线程切换抖动' },
+                { kind: 'add', old_line: null, new_line: 30, content: '        let now_ns = self.clock.monotonic_nanos();' },
+                { kind: 'add', old_line: null, new_line: 31, content: '        self.refill_atomic(now_ns);' },
+                { kind: 'add', old_line: null, new_line: 32, content: '        let prev = self.tokens.fetch_sub_checked(cost);' },
+                { kind: 'context', old_line: 30, new_line: 33, content: '        if prev >= cost {' },
+                { kind: 'context', old_line: 31, new_line: 34, content: '            RateDecision::Allowed' },
+                { kind: 'context', old_line: 32, new_line: 35, content: '        } else {' },
+                { kind: 'add', old_line: null, new_line: 36, content: '            let retry_after_ms = self.estimate_wait_ms(cost - prev);' },
+                { kind: 'add', old_line: null, new_line: 37, content: '            RateDecision::Limited { retry_after_ms }' },
+                { kind: 'del', old_line: 33, new_line: null, content: '            RateDecision::Limited' },
+                { kind: 'context', old_line: 34, new_line: 38, content: '        }' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  private annotationsByWorktree: Record<string, ReviewAnnotation[]> = {
+    'wt-auth-refactor': [
+      {
+        id: 'ann-101',
+        worktree_id: 'wt-auth-refactor',
+        commit_hash: 'a4f83d29c10e77b3',
+        file_path: 'crates/keel-daemon/src/uds_server.rs',
+        side: 'new',
+        line_start: 47,
+        line_end: 52,
+        code_snippet: '    #[cfg(unix)]\n    {\n        use std::os::unix::fs::PermissionsExt;\n        let perms = std::fs::Permissions::from_mode(0o600);\n        std::fs::set_permissions(path, perms)?;\n    }',
+        comment_body: 'UnixListener::bind 之后再 set_permissions 存在极短 TOCTOU 窗口，建议在 bind 前通过 umask 或先绑定临时路径 chmod 0600 再 atomic rename。',
+        status: 'open',
+        created_at: now - 1000 * 60 * 12,
+      },
+      {
+        id: 'ann-102',
+        worktree_id: 'wt-auth-refactor',
+        commit_hash: '7c9e210000aa1122',
+        file_path: 'crates/keel-daemon/src/auth_peer.rs',
+        side: 'new',
+        line_start: 6,
+        line_end: 8,
+        code_snippet: '    let current_uid = unsafe { libc::geteuid() };\n    if cred.uid() != current_uid {',
+        comment_body: '尽量避免直接引入 unsafe libc::geteuid()，可使用 nix 或 rustix crate 包装的安全接口，同时补充单元测试覆盖 UID 拒绝路径。',
+        status: 'open',
+        created_at: now - 1000 * 60 * 26,
+      },
+    ],
+    'wt-rate-limiter': [
+      {
+        id: 'ann-201',
+        worktree_id: 'wt-rate-limiter',
+        commit_hash: 'e91b42c88d105f01',
+        file_path: 'src/middleware/token_bucket.rs',
+        side: 'new',
+        line_start: 31,
+        line_end: 32,
+        code_snippet: '        self.refill_atomic(now_ns);\n        let prev = self.tokens.fetch_sub_checked(cost);',
+        comment_body: '如果 cost > capacity 需要立即返回 Rejected，否则 retry_after_ms 会无限增大。',
+        status: 'open',
+        created_at: now - 1000 * 60 * 8,
+      },
+    ],
+  };
+
+  private races: RaceGroup[] = [
+    {
+      id: 'race-01',
+      repo_id: 'repo-gateway',
+      prompt_text: '将网关 TokenBucket 限流器改造为无锁原子实现，返回精确的 retry_after_ms，并通过并发基准测试与单元测试。',
+      base_ref: 'main',
+      verify_cmd: 'cargo test --package nexus-gateway -- token_bucket',
+      winner_wt_id: null,
+      status: 'completed',
+      created_at: now - 1000 * 60 * 65,
+      entries: [
+        {
+          race_id: 'race-01',
+          worktree_id: 'wt-rate-limiter',
+          session_id: 'sess-acp-04',
+          agent_kind: 'acp',
+          state: 'done',
+          verify_status: 'passed',
+          verify_output:
+            'running 14 tests\ntest middleware::token_bucket::tests::concurrent_cas_burst ... ok\ntest middleware::token_bucket::tests::retry_after_precision ... ok\ntest middleware::token_bucket::tests::zero_cost_noop ... ok\n\ntest result: ok. 14 passed; 0 failed; 0 ignored; finished in 0.42s',
+          duration_ms: 48200,
+          peak_rss_bytes: 295 * MB,
+          files_changed: 3,
+          lines_added: 146,
+          lines_deleted: 42,
+          estimated_cost_usd: 0.038,
+        },
+        {
+          race_id: 'race-01',
+          worktree_id: 'wt-race-claude',
+          session_id: 'sess-claude-05',
+          agent_kind: 'claude',
+          state: 'idle',
+          verify_status: 'failed',
+          verify_output:
+            'running 14 tests\ntest middleware::token_bucket::tests::concurrent_cas_burst ... ok\ntest middleware::token_bucket::tests::retry_after_precision ... FAILED\n\nthread panicked at src/middleware/token_bucket.rs:94:9:\nassertion `left == right` failed: expected retry_after_ms >= 250, got 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
+          duration_ms: 63400,
+          peak_rss_bytes: 380 * MB,
+          files_changed: 4,
+          lines_added: 218,
+          lines_deleted: 65,
+          estimated_cost_usd: 0.114,
+        },
+        {
+          race_id: 'race-01',
+          worktree_id: 'wt-webhook-retry',
+          session_id: 'sess-codex-race-01',
+          agent_kind: 'codex',
+          state: 'done',
+          verify_status: 'passed',
+          verify_output:
+            'running 14 tests\ntest middleware::token_bucket::tests::concurrent_cas_burst ... ok\ntest middleware::token_bucket::tests::retry_after_precision ... ok\n\ntest result: ok. 14 passed; 0 failed; finished in 0.51s',
+          duration_ms: 54900,
+          peak_rss_bytes: 312 * MB,
+          files_changed: 2,
+          lines_added: 132,
+          lines_deleted: 39,
+          estimated_cost_usd: 0.067,
+        },
+      ],
+    },
+  ];
+
+  /** 注册事件回调（供 bridge.ts 接收 Mock 推送） */
+  setEventSink(listener: (method: KeelEventMethod, params: unknown) => void): void {
+    this.eventListener = listener;
+  }
+
+  private emit(method: KeelEventMethod, params: unknown): void {
+    this.eventListener?.(method, params);
+  }
+
+  /** 动态计算全局内存与重复 MCP Server 账单 */
+  private computeGlobalMemory(): GlobalMemorySummary {
+    const activeItems = this.worktrees.filter((item) => item.worktree.status === 'active');
+    let totalWorktreesRss = 0;
+
+    // 统计各 MCP Server 命令签名 across active worktrees
+    const mcpGroups = new Map<
+      string,
+      { instance_count: number; total_rss: number; worktree_ids: Set<string>; single_rss: number }
+    >();
+
+    for (const item of activeItems) {
+      const isSuspended = item.session?.state === 'suspended';
+      const wtRss = item.metrics?.total_rss_bytes ?? item.session?.last_rss_bytes ?? 0;
+      totalWorktreesRss += wtRss;
+
+      if (isSuspended || !item.metrics) continue;
+
+      for (const proc of item.metrics.processes) {
+        if (proc.category !== 'mcp') continue;
+        // 提取标准化签名（去掉具体仓库路径尾缀以聚合同类 MCP Server）
+        const signature = proc.command.startsWith('npx -y @modelcontextprotocol/server-filesystem')
+          ? 'npx -y @modelcontextprotocol/server-filesystem'
+          : proc.command;
+        const entry = mcpGroups.get(signature) ?? {
+          instance_count: 0,
+          total_rss: 0,
+          worktree_ids: new Set<string>(),
+          single_rss: proc.rss_bytes,
+        };
+        entry.instance_count += 1;
+        entry.total_rss += proc.rss_bytes;
+        entry.worktree_ids.add(item.worktree.id);
+        mcpGroups.set(signature, entry);
+      }
+    }
+
+    const duplicate_mcp_groups = Array.from(mcpGroups.entries())
+      .filter(([, g]) => g.instance_count > 1)
+      .map(([server_signature, g]) => ({
+        server_signature,
+        instance_count: g.instance_count,
+        total_rss_bytes: g.total_rss,
+        wasted_rss_bytes: Math.max(0, g.total_rss - g.single_rss),
+        worktree_ids: Array.from(g.worktree_ids),
+      }))
+      .sort((a, b) => b.wasted_rss_bytes - a.wasted_rss_bytes);
+
+    return {
+      daemon_rss_bytes: this.daemonInfo.daemon_rss_bytes,
+      total_worktrees_rss_bytes: totalWorktreesRss,
+      duplicate_mcp_groups,
+      sampled_at: Date.now(),
+    };
+  }
+
+  /** 获取当前 Mock 待审批列表 */
+  getPendingPermissions(): PermissionRequest[] {
+    return [...this.pendingPermissions];
+  }
+
+  /** 统一处理 JSON-RPC 请求 */
+  async handleRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    // 模拟极短本地 UDS 延迟（18~45ms），体现桌面端原生响应感
+    await new Promise((r) => setTimeout(r, 25));
+
+    switch (method) {
+      case 'daemon.info':
+        return { ...this.daemonInfo };
+
+      case 'repo.list':
+        return { repos: [...this.repos] };
+
+      case 'worktree.list': {
+        const repoId = params.repo_id as string | undefined;
+        const includeArchived = Boolean(params.include_archived);
+        const list = this.worktrees.filter((item) => {
+          if (repoId && item.worktree.repo_id !== repoId) return false;
+          if (!includeArchived && item.worktree.status === 'archived') return false;
+          return true;
+        });
+        return { worktrees: structuredClone(list) };
+      }
+
+      case 'session.suspend': {
+        const sessionId = String(params.session_id ?? '');
+        const target = this.worktrees.find((w) => w.session?.id === sessionId);
+        if (target?.session) {
+          target.session.state = 'suspended';
+          target.session.last_rss_bytes = 14 * MB;
+          target.session.updated_at = Date.now();
+          if (target.metrics) {
+            target.metrics.total_rss_bytes = 14 * MB;
+            target.metrics.agent_rss_bytes = 14 * MB;
+            target.metrics.mcp_rss_bytes = 0;
+            target.metrics.dev_server_rss_bytes = 0;
+          }
+          this.emit('event.agent_state', {
+            session_id: sessionId,
+            worktree_id: target.worktree.id,
+            state: 'suspended',
+          });
+          this.emit('event.global_memory', this.computeGlobalMemory());
+        }
+        return { suspended: true };
+      }
+
+      case 'session.resume': {
+        const sessionId = String(params.session_id ?? '');
+        const target = this.worktrees.find((w) => w.session?.id === sessionId);
+        if (target?.session) {
+          target.session.state = 'idle';
+          target.session.last_rss_bytes = 196 * MB;
+          target.session.updated_at = Date.now();
+          if (target.metrics) {
+            target.metrics.total_rss_bytes = 196 * MB;
+            target.metrics.agent_rss_bytes = 112 * MB;
+            target.metrics.mcp_rss_bytes = 84 * MB;
+          }
+          this.emit('event.agent_state', {
+            session_id: sessionId,
+            worktree_id: target.worktree.id,
+            state: 'idle',
+          });
+          this.emit('event.global_memory', this.computeGlobalMemory());
+        }
+        return { resumed: true };
+      }
+
+      case 'git.diff': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const existing = this.diffsByWorktree[worktreeId];
+        if (existing) {
+          return structuredClone(existing);
+        }
+        // 为赛马或无预设的 Worktree 生成兜底真实感 Diff
+        const fallback: GitDiffResponse = {
+          worktree_id: worktreeId,
+          commit_hash: 'c821f09a3b44d112',
+          files: [
+            {
+              path: 'src/lib.rs',
+              old_path: null,
+              status: 'modified',
+              additions: 6,
+              deletions: 2,
+              is_binary: false,
+              hunks: [
+                {
+                  header: '@@ -12,5 +12,9 @@ pub fn execute_task(ctx: &Context) -> Result<()> {',
+                  old_start: 12,
+                  old_lines: 5,
+                  new_start: 12,
+                  new_lines: 9,
+                  lines: [
+                    { kind: 'context', old_line: 12, new_line: 12, content: '    let started = Instant::now();' },
+                    { kind: 'del', old_line: 13, new_line: null, content: '    ctx.run_blocking()?;' },
+                    { kind: 'add', old_line: null, new_line: 13, content: '    // 使用隔离 PGID 保证超时或取消时整树清理' },
+                    { kind: 'add', old_line: null, new_line: 14, content: '    ctx.run_with_pgid_guard().await?;' },
+                    { kind: 'context', old_line: 14, new_line: 15, content: '    tracing::info!(elapsed_ms = started.elapsed().as_millis(), "done");' },
+                    { kind: 'context', old_line: 15, new_line: 16, content: '    Ok(())' },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        return fallback;
+      }
+
+      case 'review.list': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const diff = await this.handleRpc('git.diff', { worktree_id: worktreeId }) as GitDiffResponse;
+        const annotations = this.annotationsByWorktree[worktreeId] ?? [];
+        const resp: ReviewListResponse = {
+          current_head: diff.commit_hash,
+          annotations: structuredClone(annotations),
+        };
+        return resp;
+      }
+
+      case 'review.add_annotation': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const annotation: ReviewAnnotation = {
+          id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          worktree_id: worktreeId,
+          commit_hash: String(params.commit_hash ?? 'a4f83d29c10e77b3'),
+          file_path: String(params.file_path ?? ''),
+          side: (params.side as ReviewAnnotation['side']) ?? 'new',
+          line_start: Number(params.line_start ?? 1),
+          line_end: Number(params.line_end ?? 1),
+          code_snippet: String(params.code_snippet ?? ''),
+          comment_body: String(params.comment_body ?? ''),
+          status: 'open',
+          created_at: Date.now(),
+        };
+        const list = this.annotationsByWorktree[worktreeId] ?? [];
+        list.push(annotation);
+        this.annotationsByWorktree[worktreeId] = list;
+        return { annotation: structuredClone(annotation) };
+      }
+
+      case 'review.update': {
+        const annId = String(params.annotation_id ?? '');
+        for (const list of Object.values(this.annotationsByWorktree)) {
+          const item = list.find((a) => a.id === annId);
+          if (item) {
+            if (typeof params.comment_body === 'string') {
+              item.comment_body = params.comment_body;
+            }
+            if (typeof params.status === 'string') {
+              item.status = params.status as ReviewAnnotation['status'];
+            }
+            return { annotation: structuredClone(item) };
+          }
+        }
+        throw new Error(`未找到批注 ${annId}`);
+      }
+
+      case 'review.delete': {
+        const annId = String(params.annotation_id ?? '');
+        for (const [wtId, list] of Object.entries(this.annotationsByWorktree)) {
+          const next = list.filter((a) => a.id !== annId);
+          if (next.length !== list.length) {
+            this.annotationsByWorktree[wtId] = next;
+            return { deleted: true };
+          }
+        }
+        return { deleted: false };
+      }
+
+      case 'review.dispatch_to_agent': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const commitHash = String(params.commit_hash ?? '');
+        const ids = (params.annotation_ids as string[]) ?? [];
+        const list = this.annotationsByWorktree[worktreeId] ?? [];
+        const selected = list.filter((a) => ids.includes(a.id));
+
+        let headDrifted = false;
+        const lines: string[] = [
+          `[Keel Code Review 指令 | Worktree: ${worktreeId} | Commit: ${commitHash.slice(0, 7)}]`,
+          '请按以下红笔批注逐条修改代码并确保测试通过：',
+          '',
+        ];
+
+        selected.forEach((ann, idx) => {
+          if (ann.commit_hash !== commitHash) {
+            headDrifted = true;
+          }
+          ann.status = 'dispatched';
+          const range =
+            ann.line_start === ann.line_end
+              ? `L${ann.line_start}`
+              : `L${ann.line_start}-L${ann.line_end}`;
+          lines.push(
+            `${idx + 1}. ${ann.file_path}:${range} (${ann.side === 'new' ? '新代码' : '旧代码'})`,
+          );
+          if (ann.commit_hash !== commitHash) {
+            lines.push(`   [注意] 原锚定基线 ${ann.commit_hash.slice(0, 7)} 已漂移，请先核对上下文代码`);
+          }
+          lines.push(`   意见: ${ann.comment_body}`);
+          lines.push('');
+        });
+
+        // 唤醒关联会话为 working 状态
+        const wtItem = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (wtItem?.session) {
+          wtItem.session.state = 'working';
+          wtItem.session.updated_at = Date.now();
+          this.emit('event.agent_state', {
+            session_id: wtItem.session.id,
+            worktree_id: worktreeId,
+            state: 'working',
+          });
+        }
+
+        const resp: DispatchAnnotationsResponse = {
+          dispatched_count: selected.length,
+          prompt_sent: lines.join('\n'),
+          head_drifted: headDrifted,
+        };
+        return resp;
+      }
+
+      case 'compare.status': {
+        const raceId = params.race_id as string | undefined;
+        const repoId = params.repo_id as string | undefined;
+        const filtered = this.races.filter((r) => {
+          if (raceId && r.id !== raceId) return false;
+          if (repoId && r.repo_id !== repoId) return false;
+          return true;
+        });
+        return { races: structuredClone(filtered) };
+      }
+
+      case 'compare.create_race': {
+        const repoId = String(params.repo_id ?? 'repo-keel');
+        const promptText = String(params.prompt_text ?? '');
+        const baseRef = String(params.base_ref ?? 'main');
+        const agents = (params.agents as AgentKind[]) ?? ['claude', 'codex'];
+        const verifyCmd = (params.verify_cmd as string | undefined) || null;
+        const raceId = `race-${Date.now().toString(36).slice(-4)}`;
+
+        const entries = agents.map((agent, idx) => {
+          const wtId = `wt-${raceId}-${agent}-${idx}`;
+          const sessId = `sess-${raceId}-${agent}-${idx}`;
+          const port = 14100 + idx * 10;
+
+          // 同步在看板中注册对应的隔离 Worktree
+          this.worktrees.unshift({
+            worktree: {
+              id: wtId,
+              repo_id: repoId,
+              name: `${raceId}/${agent}`,
+              branch: `keel/${raceId}-${agent}`,
+              base_ref: baseRef,
+              worktree_path: `/Users/dev/workspace/.keel/worktrees/${raceId}-${agent}`,
+              allocated_port: port,
+              status: 'active',
+              created_at: Date.now(),
+            },
+            session: {
+              id: sessId,
+              stream_id: 200 + idx,
+              worktree_id: wtId,
+              agent_kind: agent,
+              transport_mode: agent === 'acp' ? 'acp' : 'pty',
+              state: 'working',
+              pgid: 51000 + idx * 100,
+              resume_token: null,
+              last_rss_bytes: (140 + idx * 35) * MB,
+              peak_rss_bytes: (180 + idx * 45) * MB,
+              updated_at: Date.now(),
+            },
+            metrics: {
+              session_id: sessId,
+              worktree_id: wtId,
+              total_rss_bytes: (140 + idx * 35) * MB,
+              agent_rss_bytes: (110 + idx * 20) * MB,
+              mcp_rss_bytes: (30 + idx * 15) * MB,
+              dev_server_rss_bytes: 0,
+              listening_ports: [],
+              processes: [],
+              sampled_at: Date.now(),
+            },
+          });
+
+          return {
+            race_id: raceId,
+            worktree_id: wtId,
+            session_id: sessId,
+            agent_kind: agent,
+            state: 'working' as const,
+            verify_status: verifyCmd ? ('pending' as const) : ('skipped' as const),
+            verify_output: null,
+            duration_ms: 1200,
+            peak_rss_bytes: (180 + idx * 45) * MB,
+            files_changed: 0,
+            lines_added: 0,
+            lines_deleted: 0,
+            estimated_cost_usd: null,
+          };
+        });
+
+        const race: RaceGroup = {
+          id: raceId,
+          repo_id: repoId,
+          prompt_text: promptText,
+          base_ref: baseRef,
+          verify_cmd: verifyCmd,
+          winner_wt_id: null,
+          status: 'running',
+          entries,
+          created_at: Date.now(),
+        };
+
+        this.races.unshift(race);
+
+        // 模拟 1.6 秒后赛马陆续完成并自动跑门禁
+        setTimeout(() => {
+          const target = this.races.find((r) => r.id === raceId);
+          if (!target || target.status !== 'running') return;
+          target.status = 'completed';
+          target.entries = target.entries.map((e, i) => {
+            const passed = i !== target.entries.length - 1 || target.entries.length === 1;
+            const wt = this.worktrees.find((w) => w.worktree.id === e.worktree_id);
+            if (wt?.session) {
+              wt.session.state = 'done';
+              wt.session.updated_at = Date.now();
+            }
+            return {
+              ...e,
+              state: 'done',
+              verify_status: target.verify_cmd ? (passed ? 'passed' : 'failed') : 'skipped',
+              verify_output: target.verify_cmd
+                ? passed
+                  ? `执行命令: ${target.verify_cmd}\n全部测试用例通过 (18 passed, 0 failed)`
+                  : `执行命令: ${target.verify_cmd}\n错误: 边界断言失败 (17 passed, 1 failed)`
+                : null,
+              duration_ms: 24500 + i * 9300,
+              peak_rss_bytes: (240 + i * 52) * MB,
+              files_changed: 2 + i,
+              lines_added: 94 + i * 31,
+              lines_deleted: 12 + i * 7,
+              estimated_cost_usd: 0.032 + i * 0.029,
+            };
+          });
+          this.emit('event.race_updated', { race: structuredClone(target) });
+        }, 1600);
+
+        return { race: structuredClone(race) };
+      }
+
+      case 'compare.run_verify': {
+        const raceId = String(params.race_id ?? '');
+        const worktreeId = params.worktree_id as string | undefined;
+        const race = this.races.find((r) => r.id === raceId);
+        if (!race) throw new Error(`未找到赛马任务 ${raceId}`);
+
+        race.entries.forEach((entry) => {
+          if (!worktreeId || entry.worktree_id === worktreeId) {
+            entry.verify_status = 'running';
+          }
+        });
+        const snapshot = structuredClone(race);
+
+        setTimeout(() => {
+          const target = this.races.find((r) => r.id === raceId);
+          if (!target) return;
+          target.entries.forEach((entry) => {
+            if (!worktreeId || entry.worktree_id === worktreeId) {
+              entry.verify_status = 'passed';
+              entry.verify_output = `手动重跑门禁完成 (${target.verify_cmd ?? 'cargo test'})\n退出码: 0 | 全部断言通过`;
+            }
+          });
+          this.emit('event.race_updated', { race: structuredClone(target) });
+        }, 900);
+
+        return { race: snapshot };
+      }
+
+      case 'compare.pick_winner': {
+        const raceId = String(params.race_id ?? '');
+        const winnerWtId = String(params.winner_worktree_id ?? '');
+        const archiveLosers = params.archive_losers !== false;
+        const race = this.races.find((r) => r.id === raceId);
+        if (!race) throw new Error(`未找到赛马任务 ${raceId}`);
+
+        race.winner_wt_id = winnerWtId;
+        race.status = 'completed';
+
+        const archivedIds: string[] = [];
+        if (archiveLosers) {
+          for (const entry of race.entries) {
+            if (entry.worktree_id !== winnerWtId) {
+              archivedIds.push(entry.worktree_id);
+              const wt = this.worktrees.find((w) => w.worktree.id === entry.worktree_id);
+              if (wt) {
+                wt.worktree.status = 'archived';
+                if (wt.session) {
+                  wt.session.state = 'suspended';
+                  wt.session.last_rss_bytes = 0;
+                }
+                if (wt.metrics) {
+                  wt.metrics.total_rss_bytes = 0;
+                }
+              }
+            }
+          }
+        }
+        this.emit('event.global_memory', this.computeGlobalMemory());
+
+        const resp: PickWinnerResponse = {
+          race: structuredClone(race),
+          merged_commit: 'f3d9a81e702c4401',
+          archived_worktree_ids: archivedIds,
+        };
+        return resp;
+      }
+
+      case 'memory.summary':
+        return this.computeGlobalMemory();
+
+      case 'permission.respond': {
+        const requestId = String(params.request_id ?? '');
+        const decision = String(params.decision ?? 'deny') as PermissionDecision;
+        const req = this.pendingPermissions.find((p) => p.request_id === requestId);
+        this.pendingPermissions = this.pendingPermissions.filter((p) => p.request_id !== requestId);
+        if (req) {
+          const wt = this.worktrees.find((w) => w.worktree.id === req.worktree_id);
+          if (wt?.session) {
+            wt.session.state = decision === 'deny' ? 'idle' : 'working';
+            wt.session.updated_at = Date.now();
+            this.emit('event.agent_state', {
+              session_id: wt.session.id,
+              worktree_id: wt.worktree.id,
+              state: wt.session.state,
+            });
+          }
+        }
+        const resp: PermissionRespondResponse = { accepted: true };
+        return resp;
+      }
+
+      default:
+        throw new Error(`Mock 引擎尚未实现 RPC 方法: ${method}`);
+    }
+  }
+}
+
+export const mockEngine = new KeelMockEngine();

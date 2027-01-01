@@ -1,0 +1,40 @@
+[package]
+name = "keel-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keel 轻量级多 Agent 编程工作台核心后台守护进程与控制面"
+
+[lib]
+name = "keel_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keel-daemon"
+path = "src/main.rs"
+
+[dependencies]
+keel-protocol = { path = "../keel-protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+toml.workspace = true
+bytes.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+portable-pty = "0.9"
+rusqlite = { version = "0.44", features = ["bundled"] }
+gix = { version = "0.91", default-features = false, features = ["basic", "status", "revision", "blob-diff", "dirwalk", "max-performance", "sha1", "comfort"] }
+notify = "9"
+vt100 = "0.18"
+libc = "0.2"
+rand = "0.10"
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+http = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,1091 @@
+//! Keel 命令行客户端（`keel`）
+//!
+//! 通过 Unix Domain Socket 二进制多路复用帧协议与 `keel-daemon` 通信，
+//! 提供守护进程管理、仓库/Worktree 管理、原生 PTY 终端附着、
+//! 多模型赛马比稿、真实内存账单与安全基线检查等全部命令。
+
+use std::fs::Permissions;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
+use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
+use keel_protocol::AgentKind;
+use serde_json::{json, Value};
+use tokio::io::{split, ReadHalf, WriteHalf};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+/// 默认 Keel 数据目录（与 `keel-daemon` 保持严格一致）
+fn default_keel_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("Keel")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".local").join("share").join("keel")
+    }
+}
+
+fn default_socket_path() -> PathBuf {
+    default_keel_dir().join("keel.sock")
+}
+
+fn default_db_path() -> PathBuf {
+    default_keel_dir().join("keel.db")
+}
+
+fn pid_lock_path_for_socket(socket_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.pid", socket_path.display()))
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "keel", version, about = "Keel 多 Agent 编程工作台命令行工具")]
+struct Cli {
+    /// 指定连接的 Unix Domain Socket 路径
+    #[arg(long, global = true, env = "KEEL_SOCKET_PATH")]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// 管理 keel-daemon 守护进程（start / stop / status）
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// 管理已注册 Git 仓库（add / ls / rm）
+    Repo {
+        #[command(subcommand)]
+        action: RepoAction,
+    },
+    /// 管理隔离 Worktree（ls / create / archive）
+    Wt {
+        #[command(subcommand)]
+        action: WtAction,
+    },
+    /// 实时附着到指定会话的 PTY 交互终端（按 Ctrl+] 脱离）
+    Attach {
+        /// 目标会话 ID
+        session_id: String,
+    },
+    /// 多模型并行赛马比稿与自动验收（create / status / verify / pick）
+    Race {
+        #[command(subcommand)]
+        action: RaceAction,
+    },
+    /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
+    Memory,
+    /// 安全基线检查（UDS 0o600 权限与 0 监听端口验证）
+    SecurityCheck,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    /// 启动守护进程
+    Start {
+        /// 数据库存储路径
+        #[arg(long, env = "KEEL_DB_PATH")]
+        db: Option<PathBuf>,
+        /// 在前台阻塞运行
+        #[arg(long)]
+        foreground: bool,
+        /// 指定 keel-daemon 可执行文件路径
+        #[arg(long)]
+        daemon_bin: Option<PathBuf>,
+    },
+    /// 优雅停止运行中的守护进程
+    Stop,
+    /// 查看守护进程运行状态
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepoAction {
+    /// 注册本地 Git 仓库
+    Add {
+        /// 仓库根目录路径
+        path: PathBuf,
+        /// 可选展示名称
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 列出已注册仓库
+    Ls,
+    /// 移除已注册仓库
+    Rm {
+        /// 仓库 ID
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAgentKind {
+    Claude,
+    Codex,
+    Acp,
+    Shell,
+}
+
+impl From<CliAgentKind> for AgentKind {
+    fn from(value: CliAgentKind) -> Self {
+        match value {
+            CliAgentKind::Claude => AgentKind::Claude,
+            CliAgentKind::Codex => AgentKind::Codex,
+            CliAgentKind::Acp => AgentKind::Acp,
+            CliAgentKind::Shell => AgentKind::Shell,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum WtAction {
+    /// 列出 Worktree 与关联会话状态
+    Ls {
+        /// 仅筛选指定仓库 ID
+        #[arg(long)]
+        repo: Option<String>,
+        /// 包含已归档 Worktree
+        #[arg(long)]
+        all: bool,
+    },
+    /// 创建新隔离 Worktree 并启动会话
+    Create {
+        /// 所属仓库 ID
+        repo_id: String,
+        /// Worktree 名称
+        name: String,
+        /// 指定 Agent 类型
+        #[arg(long, value_enum, default_value_t = CliAgentKind::Shell)]
+        agent: CliAgentKind,
+        /// 基准 Git 引用（如 main）
+        #[arg(long)]
+        base: Option<String>,
+        /// 启动后自动注入的初始提示词
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    /// 归档清理 Worktree（默认清理 PGID 整棵进程树）
+    Archive {
+        /// Worktree ID
+        wt_id: String,
+        /// 保留进程不强杀 PGID
+        #[arg(long)]
+        keep_pgid: bool,
+        /// 同时删除关联分支
+        #[arg(long)]
+        delete_branch: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RaceAction {
+    /// 发起多模型赛马对比
+    Create(RaceCreateArgs),
+    /// 查询赛马状态
+    Status {
+        /// 可选赛马 ID
+        race_id: Option<String>,
+        /// 可选按仓库 ID 过滤
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// 对赛马参赛分支执行自动验收门禁
+    Verify {
+        /// 赛马 ID
+        race_id: String,
+        /// 可选仅验收指定 Worktree
+        #[arg(long)]
+        wt: Option<String>,
+    },
+    /// 选定优胜分支合入基准并归档其余落败分支
+    Pick {
+        /// 赛马 ID
+        race_id: String,
+        /// 优胜 Worktree ID
+        wt_id: String,
+        /// 保留落败 Worktree 不自动归档
+        #[arg(long)]
+        keep_losers: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RaceCreateArgs {
+    /// 仓库 ID
+    repo_id: String,
+    /// 统一下发给各参赛 Agent 的提示词
+    #[arg(long)]
+    prompt: String,
+    /// 逗号分隔参赛 Agent 列表（如 claude,codex）
+    #[arg(long, value_delimiter = ',', value_enum, required = true)]
+    agents: Vec<CliAgentKind>,
+    /// 基准分支名
+    #[arg(long)]
+    base: Option<String>,
+    /// 自动验收命令
+    #[arg(long)]
+    verify: Option<String>,
+}
+
+/// 终端 Raw Mode 守护结构体，确保任何路径退出都能恢复原始终端状态
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Result<Self, std::io::Error> {
+        enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+
+    if let Err(err) = run_cli(cli.command, &socket_path).await {
+        eprintln!("错误: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
+    match command {
+        Commands::Daemon { action } => match action {
+            DaemonAction::Start {
+                db,
+                foreground,
+                daemon_bin,
+            } => cmd_daemon_start(socket_path, db.as_deref(), foreground, daemon_bin.as_deref()).await,
+            DaemonAction::Stop => cmd_daemon_stop(socket_path).await,
+            DaemonAction::Status => cmd_daemon_status(socket_path).await,
+        },
+        Commands::Repo { action } => match action {
+            RepoAction::Add { path, name } => {
+                let abs = std::fs::canonicalize(&path).unwrap_or(path);
+                let res = rpc_call(
+                    socket_path,
+                    methods::REPO_ADD,
+                    Some(json!({
+                        "root_path": abs.to_string_lossy(),
+                        "name": name,
+                    })),
+                )
+                .await?;
+                let repo = &res["repo"];
+                println!(
+                    "已注册仓库: id={} name={} default_branch={} path={}",
+                    repo["id"].as_str().unwrap_or(""),
+                    repo["name"].as_str().unwrap_or(""),
+                    repo["default_branch"].as_str().unwrap_or(""),
+                    repo["root_path"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+            RepoAction::Ls => {
+                let res = rpc_call(socket_path, methods::REPO_LIST, None).await?;
+                let repos = res["repos"].as_array().cloned().unwrap_or_default();
+                if repos.is_empty() {
+                    println!("暂无已注册仓库。");
+                    return Ok(());
+                }
+                println!("{:<42} {:<20} {:<12} 根目录", "ID", "名称", "默认分支");
+                for r in repos {
+                    println!(
+                        "{:<42} {:<20} {:<12} {}",
+                        r["id"].as_str().unwrap_or("-"),
+                        r["name"].as_str().unwrap_or("-"),
+                        r["default_branch"].as_str().unwrap_or("-"),
+                        r["root_path"].as_str().unwrap_or("-")
+                    );
+                }
+                Ok(())
+            }
+            RepoAction::Rm { id } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::REPO_REMOVE,
+                    Some(json!({ "repo_id": id })),
+                )
+                .await?;
+                println!(
+                    "移除结果: {}",
+                    if res["removed"].as_bool().unwrap_or(false) {
+                        "已删除"
+                    } else {
+                        "未找到对应仓库"
+                    }
+                );
+                Ok(())
+            }
+        },
+        Commands::Wt { action } => match action {
+            WtAction::Ls { repo, all } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::WORKTREE_LIST,
+                    Some(json!({
+                        "repo_id": repo,
+                        "include_archived": all,
+                    })),
+                )
+                .await?;
+                let items = res["worktrees"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    println!("暂无符合条件的 Worktree。");
+                    return Ok(());
+                }
+                println!(
+                    "{:<40} {:<16} {:<8} {:<10} {:<42} {:<16} RSS",
+                    "WT_ID", "名称", "端口", "状态", "SESSION_ID", "AGENT状态"
+                );
+                for item in items {
+                    let wt = &item["worktree"];
+                    let sess = &item["session"];
+                    let metrics = &item["metrics"];
+                    let rss_bytes = metrics["total_rss_bytes"]
+                        .as_u64()
+                        .or_else(|| sess["last_rss_bytes"].as_u64())
+                        .unwrap_or(0);
+                    println!(
+                        "{:<40} {:<16} {:<8} {:<10} {:<42} {:<16} {}",
+                        wt["id"].as_str().unwrap_or("-"),
+                        wt["name"].as_str().unwrap_or("-"),
+                        wt["allocated_port"].as_u64().unwrap_or(0),
+                        wt["status"].as_str().unwrap_or("-"),
+                        sess["id"].as_str().unwrap_or("-"),
+                        sess["state"].as_str().unwrap_or("-"),
+                        format_bytes(rss_bytes),
+                    );
+                }
+                Ok(())
+            }
+            WtAction::Create {
+                repo_id,
+                name,
+                agent,
+                base,
+                prompt,
+            } => {
+                let agent_kind: AgentKind = agent.into();
+                let res = rpc_call(
+                    socket_path,
+                    methods::WORKTREE_CREATE,
+                    Some(json!({
+                        "repo_id": repo_id,
+                        "name": name,
+                        "base_ref": base,
+                        "agent_kind": agent_kind,
+                        "prompt": prompt,
+                    })),
+                )
+                .await?;
+                let wt = &res["worktree"];
+                let sess = &res["session"];
+                println!(
+                    "已创建 Worktree:\n  wt_id      : {}\n  branch     : {}\n  path       : {}\n  port       : {}\n  session_id : {}\n  stream_id  : {}",
+                    wt["id"].as_str().unwrap_or("-"),
+                    wt["branch"].as_str().unwrap_or("-"),
+                    wt["worktree_path"].as_str().unwrap_or("-"),
+                    wt["allocated_port"].as_u64().unwrap_or(0),
+                    sess["id"].as_str().unwrap_or("-"),
+                    sess["stream_id"].as_u64().unwrap_or(0),
+                );
+                Ok(())
+            }
+            WtAction::Archive {
+                wt_id,
+                keep_pgid,
+                delete_branch,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::WORKTREE_ARCHIVE,
+                    Some(json!({
+                        "worktree_id": wt_id,
+                        "force_kill_pgid": !keep_pgid,
+                        "delete_branch": delete_branch,
+                    })),
+                )
+                .await?;
+                let killed = res["killed_pids"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64())
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "归档完成 (archived={})，已清理 PID: [{}]",
+                    res["archived"].as_bool().unwrap_or(false),
+                    killed
+                );
+                Ok(())
+            }
+        },
+        Commands::Attach { session_id } => cmd_attach(socket_path, &session_id).await,
+        Commands::Race { action } => match action {
+            RaceAction::Create(args) => {
+                let agents: Vec<AgentKind> = args.agents.into_iter().map(Into::into).collect();
+                let res = rpc_call(
+                    socket_path,
+                    methods::COMPARE_CREATE_RACE,
+                    Some(json!({
+                        "repo_id": args.repo_id,
+                        "prompt_text": args.prompt,
+                        "base_ref": args.base,
+                        "agents": agents,
+                        "verify_cmd": args.verify,
+                    })),
+                )
+                .await?;
+                print_race(&res["race"]);
+                Ok(())
+            }
+            RaceAction::Status { race_id, repo } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::COMPARE_STATUS,
+                    Some(json!({
+                        "race_id": race_id,
+                        "repo_id": repo,
+                    })),
+                )
+                .await?;
+                let races = res["races"].as_array().cloned().unwrap_or_default();
+                if races.is_empty() {
+                    println!("暂无赛马记录。");
+                    return Ok(());
+                }
+                for r in races {
+                    print_race(&r);
+                    println!();
+                }
+                Ok(())
+            }
+            RaceAction::Verify { race_id, wt } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::COMPARE_RUN_VERIFY,
+                    Some(json!({
+                        "race_id": race_id,
+                        "worktree_id": wt,
+                    })),
+                )
+                .await?;
+                print_race(&res["race"]);
+                Ok(())
+            }
+            RaceAction::Pick {
+                race_id,
+                wt_id,
+                keep_losers,
+            } => {
+                let res = rpc_call(
+                    socket_path,
+                    methods::COMPARE_PICK_WINNER,
+                    Some(json!({
+                        "race_id": race_id,
+                        "winner_worktree_id": wt_id,
+                        "archive_losers": !keep_losers,
+                    })),
+                )
+                .await?;
+                println!(
+                    "已合并优胜分支! merged_commit={}, 已归档落败 Worktree: {:?}",
+                    res["merged_commit"].as_str().unwrap_or("-"),
+                    res["archived_worktree_ids"]
+                );
+                print_race(&res["race"]);
+                Ok(())
+            }
+        },
+        Commands::Memory => cmd_memory(socket_path).await,
+        Commands::SecurityCheck => cmd_security_check(socket_path).await,
+    }
+}
+
+async fn cmd_daemon_start(
+    socket_path: &Path,
+    db_opt: Option<&Path>,
+    foreground: bool,
+    daemon_bin_opt: Option<&Path>,
+) -> Result<(), String> {
+    // 若已在运行直接提示返回
+    if rpc_call(socket_path, methods::DAEMON_PING, None)
+        .await
+        .is_ok()
+    {
+        println!("Keel Daemon 已在运行（socket: {}）", socket_path.display());
+        return Ok(());
+    }
+
+    let db_path = db_opt.map(Path::to_path_buf).unwrap_or_else(default_db_path);
+    let daemon_bin = resolve_daemon_binary(daemon_bin_opt);
+
+    if foreground {
+        let status = Command::new(&daemon_bin)
+            .arg("--socket")
+            .arg(socket_path)
+            .arg("--db")
+            .arg(&db_path)
+            .status()
+            .map_err(|e| format!("启动 `{}` 失败: {e}", daemon_bin.display()))?;
+        if !status.success() {
+            return Err(format!("keel-daemon 异常退出: {status}"));
+        }
+        return Ok(());
+    }
+
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 `{}` 失败: {e}", parent.display()))?;
+        }
+    }
+    let log_path = PathBuf::from(format!("{}.log", socket_path.display()));
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("打开日志文件 `{}` 失败: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("克隆日志句柄失败: {e}"))?;
+
+    let mut cmd = Command::new(&daemon_bin);
+    cmd.arg("--socket")
+        .arg(socket_path)
+        .arg("--db")
+        .arg(&db_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("后台启动 `{}` 失败: {e}", daemon_bin.display()))?;
+
+    // 轮询等待 socket 就绪（最多 5 秒）
+    for _ in 0..50 {
+        if socket_path.exists()
+            && rpc_call(socket_path, methods::DAEMON_PING, None)
+                .await
+                .is_ok()
+        {
+            println!(
+                "Keel Daemon 已后台启动 (pid={}, socket={})",
+                child.id(),
+                socket_path.display()
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Err(format!(
+        "keel-daemon 启动超时，请查看日志: {}",
+        log_path.display()
+    ))
+}
+
+async fn cmd_daemon_stop(socket_path: &Path) -> Result<(), String> {
+    let pid_path = pid_lock_path_for_socket(socket_path);
+    let pid: libc::pid_t = if pid_path.exists() {
+        let raw = std::fs::read_to_string(&pid_path)
+            .map_err(|e| format!("读取 PID 锁文件 `{}` 失败: {e}", pid_path.display()))?;
+        raw.trim()
+            .parse()
+            .map_err(|_| format!("PID 锁文件内容无效: {raw}"))?
+    } else if let Ok(info) = rpc_call(socket_path, methods::DAEMON_INFO, None).await {
+        info["pid"]
+            .as_i64()
+            .ok_or_else(|| "无法从 daemon.info 获取 PID".to_string())? as libc::pid_t
+    } else {
+        println!("未发现正在运行的 Keel Daemon。");
+        return Ok(());
+    };
+
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(format!(
+            "向 PID {pid} 发送 SIGTERM 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    for _ in 0..50 {
+        if !socket_path.exists() && unsafe { libc::kill(pid, 0) } != 0 {
+            println!("Keel Daemon (PID={pid}) 已停止。");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Err(format!("等待 Keel Daemon (PID={pid}) 退出超时"))
+}
+
+async fn cmd_daemon_status(socket_path: &Path) -> Result<(), String> {
+    let _ping = rpc_call(socket_path, methods::DAEMON_PING, None).await?;
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+    println!("Keel Daemon 运行中:");
+    println!("  版本            : {}", info["version"].as_str().unwrap_or("-"));
+    println!("  PID             : {}", info["pid"].as_u64().unwrap_or(0));
+    println!("  运行时长        : {}s", info["uptime_sec"].as_u64().unwrap_or(0));
+    println!(
+        "  Daemon RSS      : {}",
+        format_bytes(info["daemon_rss_bytes"].as_u64().unwrap_or(0))
+    );
+    println!(
+        "  Socket 路径     : {}",
+        info["socket_path"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  TCP 监听端口数  : {}",
+        info["listening_tcp_ports"].as_u64().unwrap_or(0)
+    );
+    Ok(())
+}
+
+async fn cmd_attach(socket_path: &Path, session_id: &str) -> Result<(), String> {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("连接 UDS `{}` 失败: {e}", socket_path.display()))?;
+    let (mut reader, mut writer) = split(stream);
+
+    // 1. 发送 session.attach 并读取精确匹配的 RPC 响应
+    let attach_req = RpcRequest::new(
+        RpcId::Number(1),
+        methods::SESSION_ATTACH,
+        Some(json!({ "session_id": session_id })),
+    );
+    let attach_frame =
+        Frame::rpc_json(0, &attach_req).map_err(|e| format!("构造 attach 请求失败: {e}"))?;
+    write_frame(&mut writer, &attach_frame)
+        .await
+        .map_err(|e| format!("发送 attach 请求失败: {e}"))?;
+
+    let mut pre_pty_chunks: Vec<Vec<u8>> = Vec::new();
+    let stream_id: u32 = loop {
+        let frame = read_frame(&mut reader)
+            .await
+            .map_err(|e| format!("读取 attach 响应失败: {e}"))?
+            .ok_or_else(|| "Daemon 意外断开连接".to_string())?;
+        match frame.frame_type {
+            FrameType::RpcJson => {
+                if let Ok(resp) = frame.parse_rpc_json::<RpcResponse>() {
+                    if resp.id == Some(RpcId::Number(1)) {
+                        if let Some(err) = resp.error {
+                            return Err(format!("attach 失败 ({}): {}", err.code, err.message));
+                        }
+                        let result = resp.result.unwrap_or(Value::Null);
+                        let sid = result["stream_id"]
+                            .as_u64()
+                            .ok_or_else(|| "attach 响应缺少 stream_id".to_string())?;
+                        break sid as u32;
+                    }
+                }
+            }
+            FrameType::PtyOutput => {
+                pre_pty_chunks.push(frame.payload.to_vec());
+            }
+            _ => {}
+        }
+    };
+
+    // 2. 进入终端 Raw Mode，并在 RAII 退出时自动恢复
+    let _raw_guard = RawModeGuard::enter().map_err(|e| format!("进入终端 raw mode 失败: {e}"))?;
+
+    // 先输出任何提前到达的缓冲
+    {
+        let mut stdout = std::io::stdout().lock();
+        for c in pre_pty_chunks {
+            let _ = stdout.write_all(&c);
+        }
+        let _ = stdout.flush();
+    }
+
+    // 发送初始终端窗口尺寸
+    if let Ok((cols, rows)) = crossterm::terminal::size() {
+        let resize_frame = Frame::pty_resize(stream_id, cols, rows);
+        let _ = write_frame(&mut writer, &resize_frame).await;
+    }
+
+    // 启动阻塞式 stdin 读线程，检测 Ctrl+] (0x1d) 脱离
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    #[cfg(unix)]
+    let mut sigwinch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            .map_err(|e| format!("监听 SIGWINCH 失败: {e}"))?;
+    let mut hb_interval = tokio::time::interval(Duration::from_secs(15));
+
+    let mut detached_by_user = false;
+    loop {
+        tokio::select! {
+            res = read_frame(&mut reader) => {
+                match res {
+                    Ok(Some(frame)) => {
+                        match frame.frame_type {
+                            FrameType::PtyOutput if frame.stream_id == stream_id => {
+                                let mut stdout = std::io::stdout().lock();
+                                let _ = stdout.write_all(&frame.payload);
+                                let _ = stdout.flush();
+                            }
+                            FrameType::RpcJson => {
+                                // 若收到服务端事件如 pty_resync 或退出通知，可视需要处理
+                                if let Ok(val) = frame.parse_rpc_json::<Value>() {
+                                    if val.get("method").and_then(|m| m.as_str()) == Some("event.agent_state") {
+                                        let st = val.pointer("/params/state").and_then(|v| v.as_str()).unwrap_or("");
+                                        let sid = val.pointer("/params/session_id").and_then(|v| v.as_str()).unwrap_or("");
+                                        if sid == session_id && (st == "done" || st == "error") {
+                                            // 会话进程已自然结束，稍微等待输出刷完即可退出
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            maybe_bytes = stdin_rx.recv() => {
+                let Some(bytes) = maybe_bytes else {
+                    break;
+                };
+                // 0x1d 为 Ctrl+] 脱离热键
+                if let Some(pos) = bytes.iter().position(|&b| b == 0x1d) {
+                    if pos > 0 {
+                        if let Ok(in_frame) = Frame::pty_input(stream_id, Bytes::copy_from_slice(&bytes[..pos])) {
+                            let _ = write_frame(&mut writer, &in_frame).await;
+                        }
+                    }
+                    detached_by_user = true;
+                    break;
+                }
+                if let Ok(in_frame) = Frame::pty_input(stream_id, Bytes::from(bytes)) {
+                    if write_frame(&mut writer, &in_frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = sigwinch.recv() => {
+                if let Ok((cols, rows)) = crossterm::terminal::size() {
+                    let resize_frame = Frame::pty_resize(stream_id, cols, rows);
+                    let _ = write_frame(&mut writer, &resize_frame).await;
+                }
+            }
+            _ = hb_interval.tick() => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let _ = write_frame(&mut writer, &Frame::heartbeat(ts)).await;
+            }
+        }
+    }
+
+    if detached_by_user {
+        let detach_req = RpcRequest::new(
+            RpcId::Number(2),
+            methods::SESSION_DETACH,
+            Some(json!({ "session_id": session_id })),
+        );
+        if let Ok(f) = Frame::rpc_json(0, &detach_req) {
+            let _ = write_frame(&mut writer, &f).await;
+        }
+    }
+
+    drop(_raw_guard);
+    if detached_by_user {
+        println!("\r\n[keel] 已脱离会话 {session_id}（进程仍在后台运行）。");
+    }
+    Ok(())
+}
+
+async fn cmd_memory(socket_path: &Path) -> Result<(), String> {
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+    let wt_res = rpc_call(
+        socket_path,
+        methods::WORKTREE_LIST,
+        Some(json!({ "include_archived": false })),
+    )
+    .await?;
+    let summary = rpc_call(socket_path, methods::MEMORY_SUMMARY, None).await?;
+
+    println!("=== Keel 全局内存与重复 MCP 账单 ===");
+    println!(
+        "Daemon (PID={}) 真实 RSS : {}",
+        info["pid"].as_u64().unwrap_or(0),
+        format_bytes(summary["daemon_rss_bytes"].as_u64().unwrap_or(0))
+    );
+    println!(
+        "活跃 Worktree 合计 RSS   : {}",
+        format_bytes(summary["total_worktrees_rss_bytes"].as_u64().unwrap_or(0))
+    );
+
+    let items = wt_res["worktrees"].as_array().cloned().unwrap_or_default();
+    if !items.is_empty() {
+        println!("\n--- 各 Worktree 进程树内存明细 ---");
+        for item in items {
+            let wt = &item["worktree"];
+            let m = &item["metrics"];
+            let total = m["total_rss_bytes"].as_u64().unwrap_or(0);
+            let agent = m["agent_rss_bytes"].as_u64().unwrap_or(0);
+            let mcp = m["mcp_rss_bytes"].as_u64().unwrap_or(0);
+            let dev = m["dev_server_rss_bytes"].as_u64().unwrap_or(0);
+            let ports = m["listening_ports"].as_array().cloned().unwrap_or_default();
+            let port_list: Vec<String> = ports
+                .iter()
+                .filter_map(|p| p.as_u64().map(|n| n.to_string()))
+                .collect();
+            println!(
+                "• {} ({}) | 总计: {} [Agent: {}, MCP: {}, DevServer: {}] | 监听端口: [{}]",
+                wt["name"].as_str().unwrap_or("-"),
+                wt["id"].as_str().unwrap_or("-"),
+                format_bytes(total),
+                format_bytes(agent),
+                format_bytes(mcp),
+                format_bytes(dev),
+                port_list.join(", ")
+            );
+        }
+    }
+
+    let dup_groups = summary["duplicate_mcp_groups"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    println!("\n--- 重复 MCP Server 浪费内存审计 ---");
+    if dup_groups.is_empty() {
+        println!("未检测到跨 Worktree 重复拉起的 MCP Server。");
+    } else {
+        for g in dup_groups {
+            println!(
+                "• 签名: {}\n  实例数: {} | 总占用: {} | 可节省浪费: {} | 涉及 Worktrees: {:?}",
+                g["server_signature"].as_str().unwrap_or("-"),
+                g["instance_count"].as_u64().unwrap_or(0),
+                format_bytes(g["total_rss_bytes"].as_u64().unwrap_or(0)),
+                format_bytes(g["wasted_rss_bytes"].as_u64().unwrap_or(0)),
+                g["worktree_ids"],
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_security_check(socket_path: &Path) -> Result<(), String> {
+    println!("==> 正在执行 Keel 安全基线检查...");
+    let mut violations = Vec::new();
+
+    // 1. 检查 UDS socket 文件权限必须严格为 0o600
+    if !socket_path.exists() {
+        violations.push(format!(
+            "UDS socket `{}` 不存在（请先启动 keel-daemon 或检查 --socket 参数）",
+            socket_path.display()
+        ));
+    } else {
+        let meta = std::fs::metadata(socket_path)
+            .map_err(|e| format!("读取 socket 元数据失败: {e}"))?;
+        let mode = Permissions::from_mode(meta.permissions().mode()).mode() & 0o777;
+        if mode != 0o600 {
+            violations.push(format!(
+                "UDS socket `{}` 权限为 0o{:o}，违反严格 0o600 要求！",
+                socket_path.display(),
+                mode
+            ));
+        } else {
+            println!("  [通过] UDS socket `{}` 权限严格为 0o600", socket_path.display());
+        }
+    }
+
+    // 2. 通过 RPC 查询 daemon.info 与 extension.status
+    let info = rpc_call(socket_path, methods::DAEMON_INFO, None).await?;
+    let ext = rpc_call(socket_path, methods::EXTENSION_STATUS, None).await?;
+
+    let reported_ports = info["listening_tcp_ports"].as_u64().unwrap_or(1);
+    let ext_enabled = ext["enabled"].as_bool().unwrap_or(true);
+    let daemon_pid = info["pid"].as_u64().unwrap_or(0);
+
+    if reported_ports != 0 || ext_enabled {
+        violations.push(format!(
+            "Daemon 报告存在活跃 TCP 监听端口 (listening_tcp_ports={reported_ports}, extension_enabled={ext_enabled})"
+        ));
+    } else {
+        println!("  [通过] Extension Gateway 默认关闭，daemon.info 报告监听端口数为 0");
+    }
+
+    // 3. 通过系统工具/内核级检查核实 daemon PID 真实 0 监听端口
+    if daemon_pid > 0 {
+        let lsof_out = Command::new("lsof")
+            .args([
+                "-nP",
+                "-a",
+                "-p",
+                &daemon_pid.to_string(),
+                "-iTCP",
+                "-sTCP:LISTEN",
+            ])
+            .output();
+        if let Ok(out) = lsof_out {
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let listen_lines: Vec<&str> = stdout_s.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+            if !listen_lines.is_empty() {
+                violations.push(format!(
+                    "lsof 检测到 PID {daemon_pid} 存在真实 TCP 监听端口:\n{}",
+                    listen_lines.join("\n")
+                ));
+            } else {
+                println!("  [通过] lsof 实测 keel-daemon (PID={daemon_pid}) 监听端口数为 0");
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!("安全基线检查未通过:\n  - {}", violations.join("\n  - ")));
+    }
+
+    println!("==> 安全检查全部通过！");
+    Ok(())
+}
+
+/// 通过单次 UDS 连接发起 JSON-RPC 2.0 请求并等待对应 ID 响应
+async fn rpc_call(
+    socket_path: &Path,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("无法连接 UDS `{}`: {e}", socket_path.display()))?;
+
+    let req = RpcRequest::new(RpcId::Number(1), method, params);
+    let frame =
+        Frame::rpc_json(0, &req).map_err(|e| format!("构造 RPC 请求帧失败: {e}"))?;
+    write_frame(&mut stream, &frame)
+        .await
+        .map_err(|e| format!("发送 RPC 请求失败: {e}"))?;
+
+    loop {
+        let reply_frame = read_frame(&mut stream)
+            .await
+            .map_err(|e| format!("读取 RPC 响应失败: {e}"))?
+            .ok_or_else(|| "服务端在返回响应前关闭了连接".to_string())?;
+
+        if reply_frame.frame_type != FrameType::RpcJson {
+            continue;
+        }
+        let Ok(resp) = reply_frame.parse_rpc_json::<RpcResponse>() else {
+            continue;
+        };
+        if resp.id != Some(RpcId::Number(1)) {
+            continue;
+        }
+        if let Some(err) = resp.error {
+            return Err(format!("RPC 错误 ({}): {}", err.code, err.message));
+        }
+        return Ok(resp.result.unwrap_or(Value::Null));
+    }
+}
+
+fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("keel-daemon");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("keel-daemon")
+}
+
+fn print_race(race: &Value) {
+    println!(
+        "赛马组: {} | 状态: {} | 基准: {} | 胜者: {}",
+        race["id"].as_str().unwrap_or("-"),
+        race["status"].as_str().unwrap_or("-"),
+        race["base_ref"].as_str().unwrap_or("-"),
+        race["winner_wt_id"].as_str().unwrap_or("-")
+    );
+    if let Some(entries) = race["entries"].as_array() {
+        for e in entries {
+            println!(
+                "  • wt={} agent={} state={} verify={} duration={}ms peak_rss={} diff=(+{} / -{}, files={})",
+                e["worktree_id"].as_str().unwrap_or("-"),
+                e["agent_kind"].as_str().unwrap_or("-"),
+                e["state"].as_str().unwrap_or("-"),
+                e["verify_status"].as_str().unwrap_or("-"),
+                e["duration_ms"].as_u64().unwrap_or(0),
+                format_bytes(e["peak_rss_bytes"].as_u64().unwrap_or(0)),
+                e["lines_added"].as_u64().unwrap_or(0),
+                e["lines_deleted"].as_u64().unwrap_or(0),
+                e["files_changed"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+// 显式保留异步读写半部类型引用以备流分片扩展
+#[allow(dead_code)]
+type _StreamHalves = (ReadHalf<UnixStream>, WriteHalf<UnixStream>);

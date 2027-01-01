@@ -1,0 +1,701 @@
+//! Keel 核心领域模型与配置文件数据结构
+//!
+//! 本模块中的所有数据结构均实现 `Serialize`、`Deserialize`、`Clone`、`Debug` 与 `PartialEq`，
+//! 供 Daemon、CLI、macOS 原生客户端与 Web UI 共享使用。
+
+use serde::{Deserialize, Serialize};
+
+/// 支持托管的编程 Agent 类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    /// Claude Code CLI
+    Claude,
+    /// OpenAI Codex CLI
+    Codex,
+    /// 遵循 Agent Client Protocol 的通用结构化 Agent
+    Acp,
+    /// 原生交互式 Shell 终端
+    Shell,
+}
+
+/// Agent 会话底层传输模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    /// 伪终端字节流模式
+    Pty,
+    /// 结构化 JSON-RPC (ACP) 模式
+    Acp,
+}
+
+/// Agent 运行时生命周期状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// 进程或会话正在初始化
+    Starting,
+    /// 正在执行推理、编辑或工具调用
+    Working,
+    /// 等待用户审批权限请求
+    WaitingPermission,
+    /// 空闲等待下一条指令
+    Idle,
+    /// 任务已完成
+    Done,
+    /// 已通过 SIGSTOP 或持久化挂起以节省内存
+    Suspended,
+    /// 运行出错
+    Error,
+}
+
+/// 已注册的 Git 仓库元数据
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repo {
+    /// 仓库唯一标识
+    pub id: String,
+    /// 仓库展示名称
+    pub name: String,
+    /// 仓库本地根目录绝对路径
+    pub root_path: String,
+    /// 默认基准分支名（如 `main`）
+    pub default_branch: String,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// Worktree 生命周期状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStatus {
+    /// 活跃使用中
+    Active,
+    /// 已归档清理
+    Archived,
+}
+
+/// 隔离的 Git Worktree 实例及其端口分配信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// Worktree 唯一标识
+    pub id: String,
+    /// 所属仓库 ID
+    pub repo_id: String,
+    /// Worktree 名称
+    pub name: String,
+    /// 关联 Git 分支名
+    pub branch: String,
+    /// 派生时的基准引用（如 `main` 或 commit hash）
+    pub base_ref: String,
+    /// Worktree 本地目录绝对路径
+    pub worktree_path: String,
+    /// 自动分配的隔离开发服务器端口号
+    pub allocated_port: u16,
+    /// 当前状态
+    pub status: WorktreeStatus,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// 与 Worktree 绑定的 Agent 会话记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// 会话唯一标识
+    pub id: String,
+    /// 多路复用二进制帧流 ID
+    pub stream_id: u32,
+    /// 关联的 Worktree ID
+    pub worktree_id: String,
+    /// Agent 类型
+    pub agent_kind: AgentKind,
+    /// 传输模式
+    pub transport_mode: TransportMode,
+    /// 当前会话状态
+    pub state: AgentState,
+    /// 进程组 ID（用于整树信号管理、休眠与清理）
+    pub pgid: Option<i32>,
+    /// 断线重连或恢复会话使用的令牌
+    pub resume_token: Option<String>,
+    /// 最近一次采样常驻内存（字节）
+    pub last_rss_bytes: u64,
+    /// 历史峰值常驻内存（字节）
+    pub peak_rss_bytes: u64,
+    /// 最近更新时间（Unix 毫秒时间戳）
+    pub updated_at: i64,
+}
+
+/// 进程树节点分类（用于资源画像与 MCP 重复检测）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessCategory {
+    /// 主 Agent 进程
+    Agent,
+    /// MCP 工具服务子进程
+    Mcp,
+    /// 本地开发服务器或构建监听器
+    DevServer,
+    /// 其他辅助进程
+    Other,
+}
+
+/// 单个进程树节点采样指标
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTreeNode {
+    /// 进程 PID
+    pub pid: u32,
+    /// 父进程 PPID
+    pub ppid: u32,
+    /// 进程名称
+    pub name: String,
+    /// 完整命令行字符串
+    pub command: String,
+    /// 进程分类
+    pub category: ProcessCategory,
+    /// 常驻内存大小（字节）
+    pub rss_bytes: u64,
+    /// 该进程当前监听的端口列表
+    pub listening_ports: Vec<u16>,
+}
+
+/// 跨 Worktree 重复拉起的 MCP Server 统计分组
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDuplicateGroup {
+    /// 用于识别同类 MCP Server 的签名（如命令与关键参数摘要）
+    pub server_signature: String,
+    /// 当前同时运行的重复实例数量
+    pub instance_count: usize,
+    /// 所有重复实例占用的总 RSS（字节）
+    pub total_rss_bytes: u64,
+    /// 若合并为单实例理论上可节省的冗余 RSS（字节）
+    pub wasted_rss_bytes: u64,
+    /// 涉及的 Worktree ID 列表
+    pub worktree_ids: Vec<String>,
+}
+
+/// 单个会话及 Worktree 的进程与内存实时指标
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessMetrics {
+    /// 会话 ID
+    pub session_id: String,
+    /// Worktree ID
+    pub worktree_id: String,
+    /// 该会话进程树总 RSS（字节）
+    pub total_rss_bytes: u64,
+    /// Agent 主进程 RSS（字节）
+    pub agent_rss_bytes: u64,
+    /// MCP 子进程汇总 RSS（字节）
+    pub mcp_rss_bytes: u64,
+    /// 开发服务器汇总 RSS（字节）
+    pub dev_server_rss_bytes: u64,
+    /// 进程树中所有监听端口列表
+    pub listening_ports: Vec<u16>,
+    /// 完整进程树节点明细
+    pub processes: Vec<ProcessTreeNode>,
+    /// 采样时间戳（Unix 毫秒）
+    pub sampled_at: i64,
+}
+
+/// 全局内存概览汇总（含重复 MCP 检测）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalMemorySummary {
+    /// Keel Daemon 自身 RSS（字节）
+    pub daemon_rss_bytes: u64,
+    /// 所有活跃 Worktree 进程树累计 RSS（字节）
+    pub total_worktrees_rss_bytes: u64,
+    /// 检测到的重复 MCP Server 分组列表
+    pub duplicate_mcp_groups: Vec<McpDuplicateGroup>,
+    /// 采样时间戳（Unix 毫秒）
+    pub sampled_at: i64,
+}
+
+/// Diff 批注所在的代码侧（旧版本 / 新版本）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSide {
+    /// 变更前（左侧）
+    Old,
+    /// 变更后（右侧）
+    New,
+}
+
+/// 代码审阅批注流转状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationStatus {
+    /// 待处理批注
+    Open,
+    /// 已派发给 Agent 修复
+    Dispatched,
+    /// 已被修改解决
+    Resolved,
+    /// 代码位置已过期失效
+    Outdated,
+}
+
+/// 绑定在具体文件行号上的代码审阅批注
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewAnnotation {
+    /// 批注唯一标识
+    pub id: String,
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// 关联的基准或当前 Commit Hash
+    pub commit_hash: String,
+    /// 文件相对路径
+    pub file_path: String,
+    /// 批注归属侧（Old / New）
+    pub side: DiffSide,
+    /// 起始行号（从 1 开始）
+    pub line_start: u32,
+    /// 结束行号（闭区间）
+    pub line_end: u32,
+    /// 批注关联的代码片段快照
+    pub code_snippet: String,
+    /// 审阅意见正文
+    pub comment_body: String,
+    /// 当前状态
+    pub status: AnnotationStatus,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// 单个文件的 Git 状态摘要
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileStatus {
+    /// 文件相对路径
+    pub path: String,
+    /// Git 简短状态码（如 `"M"`, `"A"`, `"D"`, `"??"`）
+    pub status_code: String,
+    /// 是否已暂存
+    pub staged: bool,
+    /// 新增行数
+    pub additions: u32,
+    /// 删除行数
+    pub deletions: u32,
+}
+
+/// Diff 区块内单行变更类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffLineKind {
+    /// 上下文未变更行
+    Context,
+    /// 新增行
+    Add,
+    /// 删除行
+    Del,
+}
+
+/// Diff 区块中的单行内容
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffLine {
+    /// 行类型（`"context" | "add" | "del"`）
+    pub kind: GitDiffLineKind,
+    /// 旧文件行号（新增行时为 `None`）
+    pub old_line: Option<u32>,
+    /// 新文件行号（删除行时为 `None`）
+    pub new_line: Option<u32>,
+    /// 该行文本内容（不含前缀 `+/-`）
+    pub content: String,
+}
+
+/// Diff 中的单个 Hunk 区块
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffHunk {
+    /// Hunk 头部标识（如 `@@ -10,5 +10,7 @@`）
+    pub header: String,
+    /// 旧文件起始行
+    pub old_start: u32,
+    /// 旧文件涵盖行数
+    pub old_lines: u32,
+    /// 新文件起始行
+    pub new_start: u32,
+    /// 新文件涵盖行数
+    pub new_lines: u32,
+    /// 逐行 Diff 数据
+    pub lines: Vec<GitDiffLine>,
+}
+
+/// 单个文件的完整 Diff 结构
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffFile {
+    /// 当前文件路径
+    pub path: String,
+    /// 重命名前的旧路径（如有）
+    pub old_path: Option<String>,
+    /// 文件变更状态（如 `"modified"`, `"added"`, `"deleted"`, `"renamed"`）
+    pub status: String,
+    /// 新增总行数
+    pub additions: u32,
+    /// 删除总行数
+    pub deletions: u32,
+    /// 是否为二进制文件
+    pub is_binary: bool,
+    /// Hunk 列表
+    pub hunks: Vec<GitDiffHunk>,
+}
+
+/// `git.diff` RPC 方法返回体
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffResponse {
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// 对应 Commit Hash
+    pub commit_hash: String,
+    /// 文件 Diff 列表
+    pub files: Vec<GitDiffFile>,
+}
+
+/// 自动验收门禁执行状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    /// 尚未执行
+    Pending,
+    /// 正在运行验收命令
+    Running,
+    /// 验收命令退出码为 0（通过）
+    Passed,
+    /// 验收命令失败或超时
+    Failed,
+    /// 未配置验收命令，已跳过
+    Skipped,
+}
+
+/// 多模型赛马对比分组状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaceStatus {
+    /// 赛马正在并行执行
+    Running,
+    /// 赛马已全部结束或已选出胜者
+    Completed,
+    /// 赛马已取消
+    Cancelled,
+}
+
+/// 赛马对比中单个参赛 Agent 的实时状态与指标
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaceEntry {
+    /// 所属赛马分组 ID
+    pub race_id: String,
+    /// 隔离运行的 Worktree ID
+    pub worktree_id: String,
+    /// 对应的会话 ID
+    pub session_id: String,
+    /// 参赛 Agent 类型
+    pub agent_kind: AgentKind,
+    /// Agent 当前状态
+    pub state: AgentState,
+    /// 自动验收状态
+    pub verify_status: VerifyStatus,
+    /// 验收命令标准输出/错误摘要
+    pub verify_output: Option<String>,
+    /// 执行耗时（毫秒）
+    pub duration_ms: u64,
+    /// 峰值常驻内存（字节）
+    pub peak_rss_bytes: u64,
+    /// 修改的文件数
+    pub files_changed: u32,
+    /// 新增代码行数
+    pub lines_added: u32,
+    /// 删除代码行数
+    pub lines_deleted: u32,
+    /// 估算费用（美元，可选）
+    pub estimated_cost_usd: Option<f64>,
+}
+
+/// 多模型并行赛马（Compare Race）任务组
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaceGroup {
+    /// 赛马分组 ID
+    pub id: String,
+    /// 所属仓库 ID
+    pub repo_id: String,
+    /// 下发给所有参赛 Agent 的统一任务提示词
+    pub prompt_text: String,
+    /// 所有分支共同的基准 Git 引用
+    pub base_ref: String,
+    /// 本次赛马指定的自动验收命令（覆盖默认配置）
+    pub verify_cmd: Option<String>,
+    /// 最终胜出的 Worktree ID
+    pub winner_wt_id: Option<String>,
+    /// 赛马整体状态
+    pub status: RaceStatus,
+    /// 各参赛节点条目
+    pub entries: Vec<RaceEntry>,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// Agent 工具调用权限审批请求
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// 权限请求唯一 ID
+    pub request_id: String,
+    /// 发起请求的会话 ID
+    pub session_id: String,
+    /// 所属 Worktree ID
+    pub worktree_id: String,
+    /// 请求的工具名称（如 `bash`, `write_file`）
+    pub tool_name: String,
+    /// 权限操作可读描述
+    pub description: String,
+    /// 待执行命令或变更预览（如有）
+    pub command_preview: Option<String>,
+    /// 创建时间（Unix 毫秒时间戳）
+    pub created_at: i64,
+}
+
+/// 用户对权限请求的审批决策
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    /// 仅本次允许
+    AllowOnce,
+    /// 本会话/规则永久允许
+    AllowAlways,
+    /// 拒绝执行
+    Deny,
+}
+
+/// `.keel.toml` 中 `[worktree]` 配置段
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    /// Worktree 默认存放目录（相对仓库根目录或绝对路径）
+    pub base_dir: String,
+    /// 自动清理已归档 Worktree
+    pub auto_prune: bool,
+    /// 默认基准分支名
+    pub default_base: Option<String>,
+    /// macOS APFS 走 clonefile 秒级零增量克隆的目录白名单
+    pub cow_paths: Vec<String>,
+    /// 独立复制副本的文件列表（严禁软链防污染主仓）
+    pub copy_files: Vec<String>,
+    /// 依赖隔离策略：`"auto"` | `"cow_only"` | `"disabled"`
+    pub dep_strategy: String,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            base_dir: ".keel/worktrees".to_string(),
+            auto_prune: false,
+            default_base: None,
+            cow_paths: vec!["node_modules".to_string()],
+            copy_files: vec![".env".to_string(), ".env.local".to_string()],
+            dep_strategy: "auto".to_string(),
+        }
+    }
+}
+
+/// `.keel.toml` 中 `[ports]` 配置段
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortsConfig {
+    /// 隔离端口池起始端口号
+    pub range_start: u16,
+    /// 隔离端口池结束端口号
+    pub range_end: u16,
+    /// 端口步长（默认 10）
+    pub step: u16,
+    /// 注入给子进程的环境变量名（默认 `WORKTREE_PORT`）
+    pub env_var: String,
+}
+
+impl Default for PortsConfig {
+    fn default() -> Self {
+        Self {
+            range_start: 14000,
+            range_end: 14999,
+            step: 10,
+            env_var: "WORKTREE_PORT".to_string(),
+        }
+    }
+}
+
+/// 默认验收超时秒数（120 秒）
+pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 120;
+
+fn default_verify_timeout_sec() -> u64 {
+    DEFAULT_VERIFY_TIMEOUT_SEC
+}
+
+/// `.keel.toml` 中 `[verify]` 自动验收门禁配置段
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    /// 自动验收执行命令（如 `"cargo test"` 或 `"pnpm test"`）
+    pub command: Option<String>,
+    /// 验收命令超时时间（秒），默认 120
+    #[serde(default = "default_verify_timeout_sec")]
+    pub timeout_sec: u64,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            timeout_sec: DEFAULT_VERIFY_TIMEOUT_SEC,
+        }
+    }
+}
+
+/// `.keel.toml` 中 `[hooks]` 生命周期钩子配置段
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// Worktree 创建完成后执行的命令
+    pub post_create: Option<String>,
+    /// Worktree 归档前执行的清理命令
+    pub pre_archive: Option<String>,
+    /// 赛马选出胜者并合并前执行的钩子命令
+    pub pre_merge: Option<String>,
+}
+
+/// 对应项目根目录 `.keel.toml` 的完整工作台配置
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct KeelConfig {
+    /// Worktree 管理配置
+    pub worktree: WorktreeConfig,
+    /// 端口隔离池配置
+    pub ports: PortsConfig,
+    /// 自动验收门禁配置
+    pub verify: VerifyConfig,
+    /// 生命周期钩子配置
+    pub hooks: HooksConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keel_config_defaults_and_partial_toml() {
+        // 空配置文件应返回完整默认值，且 verify.timeout_sec 默认为 120
+        let empty_cfg: KeelConfig = toml::from_str("").expect("解析空 TOML 失败");
+        assert_eq!(empty_cfg.verify.command, None);
+        assert_eq!(empty_cfg.verify.timeout_sec, 120);
+        assert_eq!(empty_cfg.ports.range_start, 14000);
+        assert_eq!(empty_cfg.ports.env_var, "WORKTREE_PORT");
+        assert_eq!(empty_cfg.worktree.dep_strategy, "auto");
+        assert_eq!(empty_cfg.worktree.cow_paths, vec!["node_modules".to_string()]);
+
+        // 部分配置应正确覆盖指定字段并保留其余默认值
+        let raw_toml = r#"
+[worktree]
+base_dir = ".worktrees"
+auto_prune = true
+
+[ports]
+range_start = 18000
+range_end = 18100
+
+[verify]
+command = "cargo test --workspace"
+
+[hooks]
+post_create = "pnpm install"
+"#;
+        let parsed: KeelConfig = toml::from_str(raw_toml).expect("解析部分 TOML 失败");
+        assert_eq!(parsed.worktree.base_dir, ".worktrees");
+        assert!(parsed.worktree.auto_prune);
+        assert_eq!(parsed.ports.range_start, 18000);
+        assert_eq!(parsed.ports.range_end, 18100);
+        assert_eq!(
+            parsed.verify.command.as_deref(),
+            Some("cargo test --workspace")
+        );
+        assert_eq!(parsed.verify.timeout_sec, 120);
+        assert_eq!(parsed.hooks.post_create.as_deref(), Some("pnpm install"));
+        assert_eq!(parsed.hooks.pre_archive, None);
+
+        // 验证反向序列化后再反序列化完全一致
+        let serialized = toml::to_string(&parsed).expect("序列化 KeelConfig 失败");
+        let reparsed: KeelConfig = toml::from_str(&serialized).expect("反序列化 KeelConfig 失败");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn test_domain_models_json_roundtrip() {
+        let diff_resp = GitDiffResponse {
+            worktree_id: "wt-1".to_string(),
+            commit_hash: "abc1234".to_string(),
+            files: vec![GitDiffFile {
+                path: "src/main.rs".to_string(),
+                old_path: None,
+                status: "modified".to_string(),
+                additions: 1,
+                deletions: 1,
+                is_binary: false,
+                hunks: vec![GitDiffHunk {
+                    header: "@@ -1,3 +1,3 @@".to_string(),
+                    old_start: 1,
+                    old_lines: 3,
+                    new_start: 1,
+                    new_lines: 3,
+                    lines: vec![
+                        GitDiffLine {
+                            kind: GitDiffLineKind::Context,
+                            old_line: Some(1),
+                            new_line: Some(1),
+                            content: "fn main() {".to_string(),
+                        },
+                        GitDiffLine {
+                            kind: GitDiffLineKind::Del,
+                            old_line: Some(2),
+                            new_line: None,
+                            content: "    println!(\"old\");".to_string(),
+                        },
+                        GitDiffLine {
+                            kind: GitDiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(2),
+                            content: "    println!(\"new\");".to_string(),
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let json = serde_json::to_string(&diff_resp).expect("序列化 GitDiffResponse 失败");
+        assert!(json.contains("\"kind\":\"context\""));
+        assert!(json.contains("\"kind\":\"del\""));
+        assert!(json.contains("\"kind\":\"add\""));
+        let decoded: GitDiffResponse =
+            serde_json::from_str(&json).expect("反序列化 GitDiffResponse 失败");
+        assert_eq!(decoded, diff_resp);
+
+        let race = RaceGroup {
+            id: "race-1".to_string(),
+            repo_id: "repo-1".to_string(),
+            prompt_text: "实现帧解码器".to_string(),
+            base_ref: "main".to_string(),
+            verify_cmd: Some("cargo test".to_string()),
+            winner_wt_id: None,
+            status: RaceStatus::Running,
+            entries: vec![RaceEntry {
+                race_id: "race-1".to_string(),
+                worktree_id: "wt-1".to_string(),
+                session_id: "sess-1".to_string(),
+                agent_kind: AgentKind::Claude,
+                state: AgentState::Working,
+                verify_status: VerifyStatus::Pending,
+                verify_output: None,
+                duration_ms: 1500,
+                peak_rss_bytes: 128 * 1024 * 1024,
+                files_changed: 2,
+                lines_added: 120,
+                lines_deleted: 10,
+                estimated_cost_usd: Some(0.042),
+            }],
+            created_at: 1_767_225_600_000,
+        };
+        let race_json = serde_json::to_string(&race).expect("序列化 RaceGroup 失败");
+        let race_decoded: RaceGroup =
+            serde_json::from_str(&race_json).expect("反序列化 RaceGroup 失败");
+        assert_eq!(race_decoded, race);
+    }
+}

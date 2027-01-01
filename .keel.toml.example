@@ -1,0 +1,33 @@
+# Keel 项目级可选配置模板（复制到目标 Git 仓库根目录并重命名为 .keel.toml）
+
+[worktree]
+# Worktree 隔离工作区存放目录
+base_dir = ".keel/worktrees"
+# 归档后是否自动执行 git worktree prune
+auto_prune = false
+# macOS APFS 走 clonefile 秒级零增量克隆的目录白名单
+cow_paths = ["node_modules"]
+# 物理独立复制的文件列表（严禁软链防污染主仓）
+copy_files = [".env", ".env.local"]
+# 依赖隔离策略：auto（按锁文件智能避坑）| cow_only | disabled
+dep_strategy = "auto"
+
+[ports]
+# 隔离开发服务器端口池范围与步长
+range_start = 14000
+range_end = 14999
+step = 10
+# 注入到子进程环境的端口变量名
+env_var = "WORKTREE_PORT"
+
+[verify]
+# 多 Agent 赛马自动验收门禁命令（例如 "cargo test --workspace" 或 "pnpm test"）
+command = "cargo test --workspace"
+# 验收命令超时秒数（默认 120）
+timeout_sec = 120
+
+[hooks]
+# 生命周期钩子（留空表示不执行）
+post_create = ""
+pre_archive = ""
+pre_merge = ""

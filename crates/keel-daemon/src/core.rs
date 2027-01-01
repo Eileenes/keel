@@ -1,0 +1,482 @@
+//! Keel 守护进程核心协调上下文（`DaemonCore`）
+//!
+//! 统一编排 `ReviewStore`、`PtyManager`、`AgentTracker`、`WorktreeWatcher`、
+//! `ClientRegistry` 与 `ExtensionGateway`，并负责将内部流事件与状态变更
+//! 实时广播到所有在线 UDS 客户端。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use keel_protocol::rpc::events;
+use keel_protocol::{
+    AgentKind, AgentState, GlobalMemorySummary, KeelConfig, ProcessMetrics, Repo, Session,
+    TransportMode, Worktree, WorktreeStatus,
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::agent_tracker::{AgentTracker, TrackerError, TrackerEvent};
+use crate::config::{self, ConfigError};
+use crate::extension_gateway::ExtensionGateway;
+use crate::process_monitor::{self, now_ms};
+use crate::pty_manager::{kill_process_tree, PtyManager, PtyStreamEvent};
+use crate::review_store::{ReviewStore, StoreError};
+use crate::uds_server::ClientRegistry;
+use crate::worktree_engine::{self, WorktreeError, WorktreeWatcher};
+
+/// 核心服务层统一错误
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// 存储层错误
+    #[error("{0}")]
+    Store(#[from] StoreError),
+
+    /// 配置错误
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+
+    /// Worktree / Git 错误
+    #[error("{0}")]
+    Worktree(#[from] WorktreeError),
+
+    /// Agent 追踪或启动错误
+    #[error("{0}")]
+    Tracker(#[from] TrackerError),
+
+    /// 找不到目标实体
+    #[error("资源不存在: {0}")]
+    NotFound(String),
+
+    /// 非法请求参数或状态冲突
+    #[error("操作无效: {0}")]
+    Invalid(String),
+}
+
+/// 守护进程共享核心运行时状态
+#[derive(Clone)]
+pub struct DaemonCore {
+    pub started_at: Instant,
+    pub socket_path: PathBuf,
+    pub store: ReviewStore,
+    pub pty_manager: PtyManager,
+    pub agent_tracker: AgentTracker,
+    pub watcher: Arc<WorktreeWatcher>,
+    pub registry: ClientRegistry,
+    pub extension_gateway: ExtensionGateway,
+    next_stream_id: Arc<AtomicU32>,
+}
+
+impl DaemonCore {
+    /// 初始化守护进程核心上下文并启动内部事件转发循环
+    pub fn new(socket_path: PathBuf, db_path: &Path) -> Result<Arc<Self>, CoreError> {
+        let store = ReviewStore::open(db_path)?;
+        let initial_stream_id = store.max_stream_id()?.saturating_add(1).max(1);
+        Self::with_store(socket_path, store, initial_stream_id)
+    }
+
+    /// 使用指定的 `ReviewStore`（例如内存数据库用于测试）构造核心上下文
+    pub fn with_store(
+        socket_path: PathBuf,
+        store: ReviewStore,
+        initial_stream_id: u32,
+    ) -> Result<Arc<Self>, CoreError> {
+        let (pty_manager, mut pty_rx) = PtyManager::new();
+        let (agent_tracker, mut tracker_rx) =
+            AgentTracker::new(store.clone(), pty_manager.clone());
+        let (watcher, mut watch_rx) = WorktreeWatcher::new()?;
+        let registry = ClientRegistry::new();
+        let extension_gateway = ExtensionGateway::new();
+
+        // 若重启后仍有库中记录的活跃 worktree，恢复文件变更监听
+        if let Ok(active_wts) = store.list_worktrees(None, false) {
+            for wt in active_wts {
+                let p = Path::new(&wt.worktree_path);
+                if p.exists() {
+                    watcher.watch(p, &wt.id);
+                }
+            }
+        }
+
+        let core = Arc::new(Self {
+            started_at: Instant::now(),
+            socket_path,
+            store,
+            pty_manager,
+            agent_tracker,
+            watcher,
+            registry,
+            extension_gateway,
+            next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
+        });
+
+        // 桥接 1：PTY 输出字节 & 退出事件 -> AgentTracker + ClientRegistry
+        let core_pty = Arc::clone(&core);
+        tokio::spawn(async move {
+            while let Some(ev) = pty_rx.recv().await {
+                match ev {
+                    PtyStreamEvent::Output {
+                        session_id,
+                        stream_id,
+                        data,
+                    } => {
+                        core_pty.agent_tracker.on_pty_output(&session_id, &data);
+                        core_pty.registry.publish_pty_output(stream_id, &data);
+                    }
+                    PtyStreamEvent::Exited {
+                        session_id,
+                        stream_id: _,
+                        exit_code,
+                    } => {
+                        core_pty
+                            .agent_tracker
+                            .on_process_exited(&session_id, exit_code);
+                    }
+                }
+            }
+        });
+
+        // 桥接 2：AgentTracker 状态变化 / 权限请求 / ACP 输出 -> ClientRegistry
+        let core_trk = Arc::clone(&core);
+        tokio::spawn(async move {
+            while let Some(ev) = tracker_rx.recv().await {
+                match ev {
+                    TrackerEvent::AgentStateChanged {
+                        session_id,
+                        worktree_id,
+                        state,
+                    } => {
+                        core_trk.registry.broadcast_event(
+                            events::AGENT_STATE,
+                            &serde_json::json!({
+                                "session_id": session_id,
+                                "worktree_id": worktree_id,
+                                "state": state,
+                            }),
+                        );
+                    }
+                    TrackerEvent::PermissionRequested(req) => {
+                        core_trk
+                            .registry
+                            .broadcast_event(events::PERMISSION_REQUESTED, &req);
+                    }
+                    TrackerEvent::StreamOutput {
+                        session_id,
+                        stream_id,
+                        data,
+                    } => {
+                        core_trk
+                            .pty_manager
+                            .push_external_history(&session_id, &data);
+                        core_trk.registry.publish_pty_output(stream_id, &data);
+                    }
+                }
+            }
+        });
+
+        // 桥接 3：WorktreeWatcher 防抖文件变动 -> event.git_changed
+        let core_watch = Arc::clone(&core);
+        tokio::spawn(async move {
+            while let Some((worktree_id, commit_hash)) = watch_rx.recv().await {
+                core_watch.registry.broadcast_event(
+                    events::GIT_CHANGED,
+                    &serde_json::json!({
+                        "worktree_id": worktree_id,
+                        "commit_hash": commit_hash,
+                    }),
+                );
+            }
+        });
+
+        Ok(core)
+    }
+
+    /// 分配单调递增的 PTY 多路复用 `stream_id`（始终为正整数）
+    pub fn allocate_stream_id(&self) -> u32 {
+        self.next_stream_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 注册仓库（若同路径已存在则返回现有记录）
+    pub fn add_repo(&self, root_path: &str, name: Option<&str>) -> Result<Repo, CoreError> {
+        let (canonical_path, default_branch) =
+            worktree_engine::verify_git_repo(Path::new(root_path))?;
+        let canonical_str = canonical_path.to_string_lossy().into_owned();
+
+        if let Some(existing) = self.store.get_repo_by_path(&canonical_str)? {
+            return Ok(existing);
+        }
+
+        let resolved_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                canonical_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repo")
+                    .to_string()
+            });
+
+        let repo = Repo {
+            id: format!("repo-{}", Uuid::new_v4()),
+            name: resolved_name,
+            root_path: canonical_str,
+            default_branch,
+            created_at: now_ms(),
+        };
+        self.store.insert_repo(&repo)?;
+        Ok(repo)
+    }
+
+    /// 创建隔离 Worktree 并启动绑定的初始 Agent 会话
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_worktree_with_session(
+        &self,
+        repo_id: &str,
+        name: &str,
+        base_ref: Option<&str>,
+        agent_kind: AgentKind,
+        command: Option<&[String]>,
+        prompt: Option<&str>,
+        branch_override: Option<&str>,
+    ) -> Result<(Worktree, Session), CoreError> {
+        let repo = self
+            .store
+            .get_repo(repo_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("仓库 {repo_id}")))?;
+        let repo_root = Path::new(&repo.root_path);
+        let cfg = config::load_repo_config(repo_root)?;
+
+        let effective_base = base_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| cfg.worktree.default_base.clone())
+            .unwrap_or_else(|| repo.default_branch.clone());
+
+        let wt_id = format!("wt-{}", Uuid::new_v4());
+        let db_used_ports = self.store.list_active_allocated_ports()?;
+        let allocated_port = worktree_engine::allocate_isolated_port(&cfg.ports, &db_used_ports)?;
+
+        let branch_name = branch_override
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("keel/{}", sanitize_branch_segment(name)));
+
+        let wt_path = worktree_engine::create_worktree(
+            repo_root,
+            &cfg,
+            name,
+            &branch_name,
+            &effective_base,
+            allocated_port,
+            &wt_id,
+        )?;
+
+        let wt = Worktree {
+            id: wt_id,
+            repo_id: repo_id.to_string(),
+            name: name.to_string(),
+            branch: branch_name,
+            base_ref: effective_base,
+            worktree_path: wt_path.to_string_lossy().into_owned(),
+            allocated_port,
+            status: WorktreeStatus::Active,
+            created_at: now_ms(),
+        };
+        self.store.insert_worktree(&wt)?;
+        self.watcher.watch(&wt_path, &wt.id);
+
+        let session = self
+            .spawn_session_for_worktree(&wt, &cfg, agent_kind, command, prompt)
+            .await?;
+
+        Ok((wt, session))
+    }
+
+    /// 在指定 Worktree 中派生并绑定新的 Agent 会话
+    pub async fn spawn_session_for_worktree(
+        &self,
+        wt: &Worktree,
+        cfg: &KeelConfig,
+        agent_kind: AgentKind,
+        command: Option<&[String]>,
+        prompt: Option<&str>,
+    ) -> Result<Session, CoreError> {
+        let session_id = format!("sess-{}", Uuid::new_v4());
+        let stream_id = self.allocate_stream_id();
+        let transport_mode = match agent_kind {
+            AgentKind::Acp => TransportMode::Acp,
+            _ => TransportMode::Pty,
+        };
+
+        let mut session = Session {
+            id: session_id.clone(),
+            stream_id,
+            worktree_id: wt.id.clone(),
+            agent_kind,
+            transport_mode,
+            state: AgentState::Starting,
+            pgid: None,
+            resume_token: None,
+            last_rss_bytes: 0,
+            peak_rss_bytes: 0,
+            updated_at: now_ms(),
+        };
+        self.store.insert_session(&session)?;
+
+        let resolved_cmd = AgentTracker::resolve_default_command(agent_kind, command, None);
+        let env_vars = vec![
+            (cfg.ports.env_var.clone(), wt.allocated_port.to_string()),
+            (
+                "KEEL_SOCKET_PATH".to_string(),
+                self.socket_path.to_string_lossy().into_owned(),
+            ),
+        ];
+
+        let pgid = self
+            .agent_tracker
+            .start_session(
+                &session_id,
+                &wt.id,
+                stream_id,
+                agent_kind,
+                Path::new(&wt.worktree_path),
+                resolved_cmd,
+                env_vars,
+                prompt.map(ToOwned::to_owned),
+            )
+            .await?;
+
+        session.pgid = pgid;
+        session.updated_at = now_ms();
+        Ok(self.store.get_session(&session_id)?.unwrap_or(session))
+    }
+
+    /// 归档 Worktree（清理 PGID 整棵进程树、临时 Hook 目录、文件监听并删除工作树）
+    pub fn archive_worktree(
+        &self,
+        worktree_id: &str,
+        force_kill_pgid: bool,
+        delete_branch: bool,
+    ) -> Result<(bool, Vec<u32>), CoreError> {
+        let wt = self
+            .store
+            .get_worktree(worktree_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Worktree {worktree_id}")))?;
+        let repo = self
+            .store
+            .get_repo(&wt.repo_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("仓库 {}", wt.repo_id)))?;
+        let cfg = config::load_repo_config(Path::new(&repo.root_path))?;
+
+        let mut killed_pids = Vec::new();
+        if force_kill_pgid {
+            let live_sessions = self.store.list_live_sessions()?;
+            for sess in live_sessions {
+                if sess.worktree_id == worktree_id {
+                    let mut killed = self.agent_tracker.terminate_and_cleanup(&sess.id);
+                    if killed.is_empty() && sess.pgid.is_some() {
+                        killed = kill_process_tree(sess.pgid.map(|g| g as u32), sess.pgid);
+                    }
+                    killed_pids.extend(killed);
+                }
+            }
+        }
+
+        self.watcher.unwatch(Path::new(&wt.worktree_path));
+        worktree_engine::remove_worktree(
+            Path::new(&repo.root_path),
+            Path::new(&wt.worktree_path),
+            &wt.branch,
+            &cfg,
+            wt.allocated_port,
+            &wt.id,
+            delete_branch,
+        )?;
+
+        self.store
+            .update_worktree_status(worktree_id, WorktreeStatus::Archived)?;
+
+        Ok((true, killed_pids))
+    }
+
+    /// 执行一次全量进程树内存与重复 MCP 采样，并按需广播事件
+    pub fn sample_metrics_snapshot(&self, broadcast: bool) -> (HashMap<String, ProcessMetrics>, GlobalMemorySummary) {
+        let snapshot = process_monitor::list_all_basic_processes();
+        let sessions = self.store.list_live_sessions().unwrap_or_default();
+
+        let mut by_worktree: HashMap<String, ProcessMetrics> = HashMap::new();
+        let mut all_metrics = Vec::new();
+
+        for sess in sessions {
+            if sess.state == AgentState::Suspended {
+                continue;
+            }
+            let (pid_opt, pgid_opt) = self
+                .agent_tracker
+                .get_pid_pgid_with_db_fallback(&sess.id, sess.pgid);
+            if pid_opt.is_none() && pgid_opt.is_none() {
+                continue;
+            }
+
+            let metrics = process_monitor::sample_session_metrics_with_snapshot(
+                &snapshot,
+                &sess.id,
+                &sess.worktree_id,
+                pid_opt,
+                pgid_opt,
+            );
+            let _ = self
+                .store
+                .update_session_rss(&sess.id, metrics.total_rss_bytes, metrics.sampled_at);
+
+            if broadcast {
+                self.registry
+                    .broadcast_event(events::PROCESS_METRICS, &metrics);
+            }
+            by_worktree.insert(sess.worktree_id.clone(), metrics.clone());
+            all_metrics.push(metrics);
+        }
+
+        let summary = process_monitor::compute_global_memory_summary(&all_metrics);
+        if broadcast {
+            self.registry
+                .broadcast_event(events::GLOBAL_MEMORY, &summary);
+        }
+
+        (by_worktree, summary)
+    }
+
+    /// 优雅关闭 Daemon 所有后台资源（扩展网关、全部会话进程树、临时 Hook 目录）
+    pub async fn shutdown(&self) {
+        self.extension_gateway.shutdown().await;
+        let live_sessions = self.store.list_live_sessions().unwrap_or_default();
+        for sess in live_sessions {
+            let _ = self.agent_tracker.terminate_and_cleanup(&sess.id);
+        }
+        let _ = self.pty_manager.kill_all();
+        self.agent_tracker.cleanup_all_hook_dirs();
+    }
+}
+
+fn sanitize_branch_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '/');
+    if trimmed.is_empty() {
+        "worktree".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

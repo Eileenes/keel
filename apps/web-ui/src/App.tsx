@@ -1,0 +1,484 @@
+// Keel Web UI 主应用容器：顶部导航栏、安全/内存实时徽章、全局事件订阅与三视图路由
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  Cpu,
+  GitCompare,
+  KanbanSquare,
+  Layers,
+  ShieldCheck,
+  Trophy,
+} from 'lucide-react';
+import { DiffViewer } from './features/diff-review/DiffViewer';
+import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
+import { RaceCompareBoard } from './features/race-compare/RaceCompareBoard';
+import { keelBridge, type UiToastMessage } from './lib/bridge';
+import { countListeningPorts, formatBytes, formatUptime } from './lib/format';
+import type {
+  AgentKind,
+  AgentState,
+  DaemonInfo,
+  GlobalMemorySummary,
+  PermissionDecision,
+  PermissionRequest,
+  PickWinnerResponse,
+  ProcessMetrics,
+  RaceGroup,
+  Repo,
+  ViewTab,
+  WorktreeListItem,
+} from './lib/types';
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<ViewTab>('kanban');
+  const [daemonInfo, setDaemonInfo] = useState<DaemonInfo | null>(null);
+  const [repos, setRepos] = useState<Repo[]>([]);
+  const [worktrees, setWorktrees] = useState<WorktreeListItem[]>([]);
+  const [memorySummary, setMemorySummary] = useState<GlobalMemorySummary | null>(null);
+  const [races, setRaces] = useState<RaceGroup[]>([]);
+  const [pendingPermissions, setPendingPermissions] = useState<PermissionRequest[]>(
+    () => keelBridge.getInitialPendingPermissions(),
+  );
+
+  const [selectedDiffWorktreeId, setSelectedDiffWorktreeId] = useState<string>('');
+  const [selectedRaceId, setSelectedRaceId] = useState<string>('');
+  const [loadingBoard, setLoadingBoard] = useState(false);
+  const [loadingRaces, setLoadingRaces] = useState(false);
+  const [toasts, setToasts] = useState<UiToastMessage[]>([]);
+
+  const loadWorkspaceSnapshot = useCallback(async () => {
+    setLoadingBoard(true);
+    try {
+      const [info, repoResp, wtResp, memResp] = await Promise.all([
+        keelBridge.call<DaemonInfo>('daemon.info'),
+        keelBridge.call<{ repos: Repo[] }>('repo.list'),
+        keelBridge.call<{ worktrees: WorktreeListItem[] }>('worktree.list', {
+          include_archived: false,
+        }),
+        keelBridge.call<GlobalMemorySummary>('memory.summary'),
+      ]);
+      setDaemonInfo(info);
+      setRepos(repoResp.repos);
+      setWorktrees(wtResp.worktrees);
+      setMemorySummary(memResp);
+      setSelectedDiffWorktreeId((prev) =>
+        wtResp.worktrees.some((w) => w.worktree.id === prev)
+          ? prev
+          : wtResp.worktrees[0]?.worktree.id ?? '',
+      );
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '加载工作区状态失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setLoadingBoard(false);
+    }
+  }, []);
+
+  const loadRacesSnapshot = useCallback(async () => {
+    setLoadingRaces(true);
+    try {
+      const resp = await keelBridge.call<{ races: RaceGroup[] }>('compare.status');
+      setRaces(resp.races);
+      setSelectedRaceId((prev) =>
+        resp.races.some((r) => r.id === prev) ? prev : resp.races[0]?.id ?? '',
+      );
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '加载赛马数据失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setLoadingRaces(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadWorkspaceSnapshot();
+    void loadRacesSnapshot();
+  }, [loadWorkspaceSnapshot, loadRacesSnapshot]);
+
+  // 订阅 Toast 通知
+  useEffect(() => {
+    return keelBridge.subscribeToast((toast) => {
+      setToasts((prev) => [...prev.slice(-3), toast]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+      }, 3600);
+    });
+  }, []);
+
+  // 订阅来自原生 Swift 壳的导航事件
+  useEffect(() => {
+    return keelBridge.subscribeNavigate((msg) => {
+      setActiveTab(msg.view);
+      if (msg.worktree_id) {
+        setSelectedDiffWorktreeId(msg.worktree_id);
+      }
+      if (msg.race_id) {
+        setSelectedRaceId(msg.race_id);
+      }
+    });
+  }, []);
+
+  // 订阅 Daemon 服务端实时 Push 事件
+  useEffect(() => {
+    return keelBridge.subscribeEvent((method, params) => {
+      if (!params || typeof params !== 'object') return;
+      const p = params as Record<string, unknown>;
+
+      switch (method) {
+        case 'event.agent_state': {
+          const sessionId = String(p.session_id ?? '');
+          const nextState = p.state as AgentState | undefined;
+          if (!sessionId || !nextState) return;
+          setWorktrees((prev) =>
+            prev.map((item) =>
+              item.session?.id === sessionId
+                ? {
+                    ...item,
+                    session: {
+                      ...item.session,
+                      state: nextState,
+                      updated_at: Date.now(),
+                    },
+                  }
+                : item,
+            ),
+          );
+          break;
+        }
+        case 'event.process_metrics': {
+          const metrics = params as ProcessMetrics;
+          setWorktrees((prev) =>
+            prev.map((item) =>
+              item.worktree.id === metrics.worktree_id
+                ? { ...item, metrics }
+                : item,
+            ),
+          );
+          break;
+        }
+        case 'event.global_memory': {
+          setMemorySummary(params as GlobalMemorySummary);
+          break;
+        }
+        case 'event.permission_requested': {
+          const req = params as PermissionRequest;
+          setPendingPermissions((prev) =>
+            prev.some((x) => x.request_id === req.request_id)
+              ? prev
+              : [req, ...prev],
+          );
+          break;
+        }
+        case 'event.race_updated': {
+          const updatedRace = (p.race as RaceGroup | undefined) ?? (params as RaceGroup);
+          if (updatedRace?.id) {
+            setRaces((prev) => {
+              const exists = prev.some((r) => r.id === updatedRace.id);
+              return exists
+                ? prev.map((r) => (r.id === updatedRace.id ? updatedRace : r))
+                : [updatedRace, ...prev];
+            });
+          }
+          break;
+        }
+      }
+    });
+  }, []);
+
+  const handleSuspendSession = async (sessionId: string) => {
+    await keelBridge.call('session.suspend', { session_id: sessionId });
+    await loadWorkspaceSnapshot();
+    keelBridge.notifyToast({ title: '已软休眠会话并回收子进程内存', tone: 'info' });
+  };
+
+  const handleResumeSession = async (sessionId: string) => {
+    await keelBridge.call('session.resume', { session_id: sessionId });
+    await loadWorkspaceSnapshot();
+    keelBridge.notifyToast({ title: '已唤醒 Agent 会话', tone: 'success' });
+  };
+
+  const handleRespondPermission = async (
+    requestId: string,
+    decision: PermissionDecision,
+  ) => {
+    const resp = await keelBridge.call<{ accepted: boolean }>('permission.respond', {
+      request_id: requestId,
+      decision,
+    });
+    if (resp.accepted) {
+      setPendingPermissions((prev) =>
+        prev.filter((r) => r.request_id !== requestId),
+      );
+      await loadWorkspaceSnapshot();
+      keelBridge.notifyToast({
+        title: decision === 'deny' ? '已拒绝工具权限请求' : '已批准权限请求',
+        tone: decision === 'deny' ? 'warning' : 'success',
+      });
+    }
+  };
+
+  const handleCreateRace = async (payload: {
+    repo_id: string;
+    prompt_text: string;
+    base_ref: string;
+    agents: AgentKind[];
+    verify_cmd?: string;
+  }) => {
+    const resp = await keelBridge.call<{ race: RaceGroup }>('compare.create_race', payload);
+    setRaces((prev) => [resp.race, ...prev]);
+    setSelectedRaceId(resp.race.id);
+    await loadWorkspaceSnapshot();
+    keelBridge.notifyToast({
+      title: `已发起赛马 ${resp.race.id}`,
+      detail: `${payload.agents.length} 路并行 Worktree 正在执行`,
+      tone: 'success',
+    });
+  };
+
+  const handleRunVerify = async (raceId: string, worktreeId?: string) => {
+    const resp = await keelBridge.call<{ race: RaceGroup }>('compare.run_verify', {
+      race_id: raceId,
+      worktree_id: worktreeId,
+    });
+    setRaces((prev) => prev.map((r) => (r.id === raceId ? resp.race : r)));
+  };
+
+  const handlePickWinner = async (
+    raceId: string,
+    winnerWorktreeId: string,
+  ): Promise<PickWinnerResponse> => {
+    const resp = await keelBridge.call<PickWinnerResponse>('compare.pick_winner', {
+      race_id: raceId,
+      winner_worktree_id: winnerWorktreeId,
+      archive_losers: true,
+    });
+    setRaces((prev) => prev.map((r) => (r.id === raceId ? resp.race : r)));
+    await loadWorkspaceSnapshot();
+    keelBridge.notifyToast({
+      title: '已合并优胜分支并归档其余 Worktree',
+      tone: 'success',
+    });
+    return resp;
+  };
+
+  const handleOpenDiff = (worktreeId: string) => {
+    setSelectedDiffWorktreeId(worktreeId);
+    setActiveTab('diff');
+  };
+
+  const handleFocusTerminal = (worktreeId: string, sessionId: string | null) => {
+    keelBridge.focusTerminal(worktreeId, sessionId);
+  };
+
+  const listeningCount = countListeningPorts(daemonInfo?.listening_tcp_ports);
+  const daemonRss =
+    memorySummary?.daemon_rss_bytes ?? daemonInfo?.daemon_rss_bytes ?? 0;
+  const dupMcpCount = memorySummary?.duplicate_mcp_groups.length ?? 0;
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100">
+      {/* 顶部紧凑工业风导航栏 */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800/90 bg-zinc-950/90 px-5 py-2.5 backdrop-blur">
+        <div className="flex items-center gap-4">
+          {/* Keel 品牌标识 */}
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 font-mono text-xs font-bold text-emerald-300">
+              K
+            </div>
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-sm font-semibold tracking-tight text-zinc-100">
+                  Keel
+                </span>
+                {daemonInfo && (
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    v{daemonInfo.version}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 三个核心视图 Tab */}
+          <nav className="flex items-center rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-0.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('kanban')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === 'kanban'
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <KanbanSquare className="h-3.5 w-3.5 text-emerald-400" />
+              工作区看板
+              {pendingPermissions.length > 0 && (
+                <span className="rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[10px] text-amber-300">
+                  {pendingPermissions.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('diff')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === 'diff'
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <GitCompare className="h-3.5 w-3.5 text-rose-400" />
+              红笔 Diff 审阅
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('race')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === 'race'
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Trophy className="h-3.5 w-3.5 text-amber-400" />
+              多 Agent 赛马评审台
+            </button>
+          </nav>
+        </div>
+
+        {/* 右侧：演示模式徽章 + 实时安全与内存徽章 */}
+        <div className="flex flex-wrap items-center gap-2">
+          {keelBridge.isMockMode && (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200"
+              title="当前未检测到 WKWebView 原生桥接，已自动启用可交互本地 Mock 引擎"
+            >
+              <Activity className="h-3 w-3 text-sky-400" />
+              演示模式（Mock）
+            </span>
+          )}
+
+          {/* 0 监听端口安全徽章 */}
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
+              listeningCount === 0
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+            }`}
+            title={
+              daemonInfo
+                ? `UDS: ${daemonInfo.socket_path} | PID ${daemonInfo.pid} | 运行 ${formatUptime(daemonInfo.uptime_sec)}`
+                : 'UDS 零监听端口安全模式'
+            }
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            {listeningCount} 监听端口
+          </span>
+
+          {/* Daemon RSS */}
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 font-mono text-[11px] text-zinc-300">
+            <Cpu className="h-3.5 w-3.5 text-zinc-400" />
+            Daemon RSS {formatBytes(daemonRss)}
+          </span>
+
+          {/* 重复 MCP 告警数 */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('kanban')}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+              dupMcpCount > 0
+                ? 'border-amber-500/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                : 'border-zinc-800 bg-zinc-900/90 text-zinc-400'
+            }`}
+            title="跨 Worktree 重复拉起的 MCP Server 组数"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            重复 MCP {dupMcpCount}
+          </button>
+        </div>
+      </header>
+
+      {/* 主视图区域 */}
+      <main className="min-h-0 flex-1 overflow-hidden">
+        {activeTab === 'kanban' && (
+          <WorkspaceBoard
+            repos={repos}
+            worktrees={worktrees}
+            memorySummary={memorySummary}
+            pendingPermissions={pendingPermissions}
+            loading={loadingBoard}
+            onRefresh={() => void loadWorkspaceSnapshot()}
+            onSuspendSession={handleSuspendSession}
+            onResumeSession={handleResumeSession}
+            onRespondPermission={handleRespondPermission}
+            onOpenDiff={handleOpenDiff}
+            onFocusTerminal={handleFocusTerminal}
+          />
+        )}
+
+        {activeTab === 'diff' && (
+          <DiffViewer
+            worktrees={worktrees}
+            selectedWorktreeId={selectedDiffWorktreeId}
+            onSelectWorktree={setSelectedDiffWorktreeId}
+            onFocusTerminal={handleFocusTerminal}
+          />
+        )}
+
+        {activeTab === 'race' && (
+          <RaceCompareBoard
+            repos={repos}
+            races={races}
+            selectedRaceId={selectedRaceId}
+            loading={loadingRaces}
+            onSelectRace={setSelectedRaceId}
+            onRefresh={() => void loadRacesSnapshot()}
+            onCreateRace={handleCreateRace}
+            onRunVerify={handleRunVerify}
+            onPickWinner={handlePickWinner}
+            onOpenDiff={handleOpenDiff}
+            onFocusTerminal={handleFocusTerminal}
+          />
+        )}
+      </main>
+
+      {/* 右下角轻量 Toast 通知 */}
+      {toasts.length > 0 && (
+        <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
+          {toasts.map((toast) => {
+            const cls =
+              toast.tone === 'success'
+                ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100'
+                : toast.tone === 'warning'
+                  ? 'border-amber-500/40 bg-amber-950/90 text-amber-100'
+                  : toast.tone === 'error'
+                    ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
+                    : 'border-zinc-700 bg-zinc-900/95 text-zinc-100';
+            return (
+              <div
+                key={toast.id}
+                className={`max-w-xs rounded-xl border px-3.5 py-2.5 text-xs shadow-xl backdrop-blur ${cls}`}
+              >
+                <div className="font-medium">{toast.title}</div>
+                {toast.detail && (
+                  <div className="mt-0.5 font-mono text-[11px] opacity-80">
+                    {toast.detail}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

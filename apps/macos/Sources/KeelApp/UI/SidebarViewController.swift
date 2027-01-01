@@ -1,0 +1,1147 @@
+// Keel 原生 NSOutlineView 侧边栏控制器
+// 展示：Daemon RSS、0 端口绿盾徽章、重复 MCP 警告胶囊、按仓库分组的 Worktree 列表、
+// 分支/WORKTREE_PORT/Agent 状态呼吸灯/真实进程树 RSS 进度条，以及悬停/点击进程树 Popover 与右键菜单。
+
+import AppKit
+import Foundation
+import KeelCore
+
+// MARK: - 侧边栏稳定引用节点模型
+
+/// 侧边栏仓库分组节点（引用类型以维持 NSOutlineView 展开与选中状态稳定性）
+@MainActor
+private final class SidebarRepoNode: NSObject {
+    var repo: Repo
+    var worktrees: [SidebarWorktreeNode]
+
+    init(repo: Repo, worktrees: [SidebarWorktreeNode]) {
+        self.repo = repo
+        self.worktrees = worktrees
+    }
+}
+
+/// 侧边栏 Worktree 叶子节点
+@MainActor
+private final class SidebarWorktreeNode: NSObject {
+    var bundle: WorktreeBundle
+
+    init(bundle: WorktreeBundle) {
+        self.bundle = bundle
+    }
+}
+
+// MARK: - 进程树 RSS 拆解 Popover
+
+@MainActor
+private final class ProcessTreePopoverViewController: NSViewController {
+    private let bundle: WorktreeBundle
+
+    init(bundle: WorktreeBundle) {
+        self.bundle = bundle
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 270))
+
+        let title = NSTextField(labelWithString: "进程树内存拆解 · \(bundle.worktree.branch)")
+        title.translatesAutoresizingMaskIntoConstraints = false
+        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+
+        let metrics = bundle.metrics
+        let totalBytes = metrics?.totalRssBytes ?? bundle.primarySession?.lastRssBytes ?? 0
+        let agentBytes = metrics?.agentRssBytes ?? 0
+        let mcpBytes = metrics?.mcpRssBytes ?? 0
+        let devBytes = metrics?.devServerRssBytes ?? 0
+        let ports = metrics?.listeningPorts ?? []
+        let portsText = ports.isEmpty
+            ? "分配端口 :\(bundle.worktree.allocatedPort)（未监听）"
+            : "监听端口: " + ports.map { ":\($0)" }.joined(separator: ", ")
+
+        let summaryText = """
+        总常驻内存: \(formatBytesMB(totalBytes))   |   \(portsText)
+        Agent: \(formatBytesMB(agentBytes))   ·   MCP: \(formatBytesMB(mcpBytes))   ·   Dev Server: \(formatBytesMB(devBytes))
+        """
+        let summaryLabel = NSTextField(wrappingLabelWithString: summaryText)
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        summaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        summaryLabel.textColor = .secondaryLabelColor
+
+        let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+
+        let processes = metrics?.processes ?? []
+        if processes.isEmpty {
+            let emptyLabel = NSTextField(labelWithString: "暂无进程树采样明细（会话未运行或尚未采样）。")
+            emptyLabel.font = NSFont.systemFont(ofSize: 11.5)
+            emptyLabel.textColor = .tertiaryLabelColor
+            stack.addArrangedSubview(emptyLabel)
+        } else {
+            for proc in processes {
+                let row = makeProcessRow(proc)
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16).isActive = true
+            }
+        }
+
+        let clipWrapper = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 180))
+        clipWrapper.translatesAutoresizingMaskIntoConstraints = false
+        clipWrapper.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: clipWrapper.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: clipWrapper.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: clipWrapper.topAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: clipWrapper.bottomAnchor),
+            clipWrapper.widthAnchor.constraint(equalToConstant: 380),
+        ])
+        scrollView.documentView = clipWrapper
+
+        root.addSubview(title)
+        root.addSubview(summaryLabel)
+        root.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            title.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            title.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+
+            summaryLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            summaryLabel.trailingAnchor.constraint(equalTo: title.trailingAnchor),
+            summaryLabel.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
+
+            scrollView.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: title.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: summaryLabel.bottomAnchor, constant: 10),
+            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+        ])
+
+        self.view = root
+    }
+
+    private func makeProcessRow(_ node: ProcessTreeNode) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let catLabel = NSTextField(labelWithString: categoryTitle(node.category))
+        catLabel.translatesAutoresizingMaskIntoConstraints = false
+        catLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        catLabel.textColor = categoryColor(node.category)
+
+        let nameLabel = NSTextField(labelWithString: "\(node.name) (PID \(node.pid))")
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+
+        let rssLabel = NSTextField(labelWithString: formatBytesMB(node.rssBytes))
+        rssLabel.translatesAutoresizingMaskIntoConstraints = false
+        rssLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        rssLabel.alignment = .right
+
+        let cmdLabel = NSTextField(labelWithString: node.command)
+        cmdLabel.translatesAutoresizingMaskIntoConstraints = false
+        cmdLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        cmdLabel.textColor = .tertiaryLabelColor
+        cmdLabel.lineBreakMode = .byTruncatingMiddle
+
+        container.addSubview(catLabel)
+        container.addSubview(nameLabel)
+        container.addSubview(rssLabel)
+        container.addSubview(cmdLabel)
+
+        NSLayoutConstraint.activate([
+            catLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            catLabel.topAnchor.constraint(equalTo: container.topAnchor),
+            catLabel.widthAnchor.constraint(equalToConstant: 64),
+
+            nameLabel.leadingAnchor.constraint(equalTo: catLabel.trailingAnchor, constant: 6),
+            nameLabel.centerYAnchor.constraint(equalTo: catLabel.centerYAnchor),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: rssLabel.leadingAnchor, constant: -6),
+
+            rssLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            rssLabel.centerYAnchor.constraint(equalTo: catLabel.centerYAnchor),
+            rssLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+
+            cmdLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            cmdLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            cmdLabel.topAnchor.constraint(equalTo: catLabel.bottomAnchor, constant: 2),
+            cmdLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        return container
+    }
+
+    private func categoryTitle(_ cat: ProcessCategory) -> String {
+        switch cat {
+        case .agent: return "[Agent]"
+        case .mcp: return "[MCP]"
+        case .devServer: return "[Server]"
+        case .other: return "[Other]"
+        }
+    }
+
+    private func categoryColor(_ cat: ProcessCategory) -> NSColor {
+        switch cat {
+        case .agent: return .systemBlue
+        case .mcp: return .systemOrange
+        case .devServer: return .systemGreen
+        case .other: return .secondaryLabelColor
+        }
+    }
+}
+
+// MARK: - 仓库分组行视图
+
+@MainActor
+private final class RepoSidebarCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let branchBadge = NSTextField(labelWithString: "")
+    private let addButton = NSButton()
+    private var onCreateWorktree: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "仓库")
+        iconView.contentTintColor = .secondaryLabelColor
+
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        nameLabel.lineBreakMode = .byTruncatingTail
+
+        branchBadge.translatesAutoresizingMaskIntoConstraints = false
+        branchBadge.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        branchBadge.textColor = .tertiaryLabelColor
+
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        addButton.bezelStyle = .inline
+        addButton.isBordered = false
+        addButton.image = NSImage(systemSymbolName: "plus.circle", accessibilityDescription: "新建 Worktree")
+        addButton.toolTip = "在此仓库新建 Worktree"
+        addButton.target = self
+        addButton.action = #selector(handleAdd)
+
+        addSubview(iconView)
+        addSubview(nameLabel)
+        addSubview(branchBadge)
+        addSubview(addButton)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            branchBadge.leadingAnchor.constraint(equalTo: nameLabel.trailingAnchor, constant: 6),
+            branchBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            branchBadge.trailingAnchor.constraint(lessThanOrEqualTo: addButton.leadingAnchor, constant: -6),
+
+            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            addButton.widthAnchor.constraint(equalToConstant: 20),
+            addButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+    }
+
+    func configure(repo: Repo, onCreateWorktree: @escaping () -> Void) {
+        nameLabel.stringValue = repo.name
+        branchBadge.stringValue = repo.defaultBranch
+        self.onCreateWorktree = onCreateWorktree
+    }
+
+    @objc private func handleAdd() {
+        onCreateWorktree?()
+    }
+}
+
+// MARK: - Worktree 行视图（含呼吸灯、端口徽章与真实进程树 RSS 进度条）
+
+@MainActor
+private final class WorktreeSidebarCellView: NSTableCellView {
+    private let statusDot = NSView()
+    private let branchLabel = NSTextField(labelWithString: "")
+    private let portPill = NSTextField(labelWithString: "")
+    private let stateLabel = NSTextField(labelWithString: "")
+
+    private let rssHoverContainer = NSView()
+    private let rssBarBg = NSView()
+    private let rssBarFill = NSView()
+    private var rssFillWidthConstraint: NSLayoutConstraint!
+    private let rssButton = NSButton(title: "0 MB", target: nil, action: nil)
+
+    private var currentBundle: WorktreeBundle?
+    private var onInspectRss: ((WorktreeBundle, NSView) -> Void)?
+    private var hoverTimer: DispatchWorkItem?
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 4.5
+
+        branchLabel.translatesAutoresizingMaskIntoConstraints = false
+        branchLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        branchLabel.lineBreakMode = .byTruncatingMiddle
+
+        portPill.translatesAutoresizingMaskIntoConstraints = false
+        portPill.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        portPill.textColor = .secondaryLabelColor
+        portPill.wantsLayer = true
+        portPill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
+        portPill.layer?.cornerRadius = 4
+
+        stateLabel.translatesAutoresizingMaskIntoConstraints = false
+        stateLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        stateLabel.textColor = .secondaryLabelColor
+        stateLabel.alignment = .right
+
+        rssHoverContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        rssBarBg.translatesAutoresizingMaskIntoConstraints = false
+        rssBarBg.wantsLayer = true
+        rssBarBg.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        rssBarBg.layer?.cornerRadius = 2.5
+
+        rssBarFill.translatesAutoresizingMaskIntoConstraints = false
+        rssBarFill.wantsLayer = true
+        rssBarFill.layer?.cornerRadius = 2.5
+
+        rssBarBg.addSubview(rssBarFill)
+        rssFillWidthConstraint = rssBarFill.widthAnchor.constraint(equalToConstant: 0)
+
+        rssButton.translatesAutoresizingMaskIntoConstraints = false
+        rssButton.isBordered = false
+        rssButton.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        rssButton.contentTintColor = .secondaryLabelColor
+        rssButton.target = self
+        rssButton.action = #selector(handleRssClick)
+        rssButton.toolTip = "点击或悬停查看真实进程树 RSS 拆解"
+
+        rssHoverContainer.addSubview(rssBarBg)
+        rssHoverContainer.addSubview(rssButton)
+
+        addSubview(statusDot)
+        addSubview(branchLabel)
+        addSubview(portPill)
+        addSubview(stateLabel)
+        addSubview(rssHoverContainer)
+
+        NSLayoutConstraint.activate([
+            statusDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            statusDot.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9),
+
+            branchLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 7),
+            branchLabel.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
+
+            portPill.leadingAnchor.constraint(equalTo: branchLabel.trailingAnchor, constant: 6),
+            portPill.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
+            portPill.trailingAnchor.constraint(lessThanOrEqualTo: stateLabel.leadingAnchor, constant: -6),
+
+            stateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stateLabel.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
+            stateLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
+
+            rssHoverContainer.leadingAnchor.constraint(equalTo: branchLabel.leadingAnchor),
+            rssHoverContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            rssHoverContainer.topAnchor.constraint(equalTo: branchLabel.bottomAnchor, constant: 5),
+            rssHoverContainer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+
+            rssBarBg.leadingAnchor.constraint(equalTo: rssHoverContainer.leadingAnchor),
+            rssBarBg.centerYAnchor.constraint(equalTo: rssHoverContainer.centerYAnchor),
+            rssBarBg.heightAnchor.constraint(equalToConstant: 5),
+            rssBarBg.trailingAnchor.constraint(equalTo: rssButton.leadingAnchor, constant: -8),
+
+            rssBarFill.leadingAnchor.constraint(equalTo: rssBarBg.leadingAnchor),
+            rssBarFill.topAnchor.constraint(equalTo: rssBarBg.topAnchor),
+            rssBarFill.bottomAnchor.constraint(equalTo: rssBarBg.bottomAnchor),
+            rssFillWidthConstraint,
+
+            rssButton.trailingAnchor.constraint(equalTo: rssHoverContainer.trailingAnchor),
+            rssButton.centerYAnchor.constraint(equalTo: rssHoverContainer.centerYAnchor),
+            rssButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+        ])
+
+        branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        portPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        stateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            rssHoverContainer.removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        rssHoverContainer.addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        hoverTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let bundle = self.currentBundle else { return }
+            self.onInspectRss?(bundle, self.rssButton)
+        }
+        hoverTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hoverTimer?.cancel()
+        hoverTimer = nil
+    }
+
+    func configure(
+        bundle: WorktreeBundle,
+        maxBudgetBytes: UInt64 = 1_073_741_824,
+        onInspectRss: @escaping (WorktreeBundle, NSView) -> Void
+    ) {
+        self.currentBundle = bundle
+        self.onInspectRss = onInspectRss
+
+        branchLabel.stringValue = bundle.worktree.branch
+        portPill.stringValue = " :\(bundle.worktree.allocatedPort) "
+
+        let session = bundle.primarySession
+        let state = session?.state
+        stateLabel.stringValue = state?.displayName ?? "待启动"
+
+        let dotColor = colorForAgentState(state)
+        statusDot.layer?.backgroundColor = dotColor.cgColor
+        applyBreathingAnimation(active: state == .working || state == .waitingPermission || state == .starting)
+
+        let totalRss = bundle.metrics?.totalRssBytes ?? session?.lastRssBytes ?? 0
+        rssButton.title = formatBytesMB(totalRss)
+
+        let ratio = min(1.0, max(0.04, Double(totalRss) / Double(max(1, maxBudgetBytes))))
+        let fillColor: NSColor
+        if totalRss >= 768 * 1024 * 1024 {
+            fillColor = .systemRed
+        } else if totalRss >= 384 * 1024 * 1024 {
+            fillColor = .systemOrange
+        } else if totalRss > 0 {
+            fillColor = .systemGreen
+        } else {
+            fillColor = .tertiaryLabelColor
+        }
+        rssBarFill.layer?.backgroundColor = fillColor.cgColor
+
+        let barTotalWidth = max(60.0, rssBarBg.bounds.width > 10 ? rssBarBg.bounds.width : 110.0)
+        rssFillWidthConstraint.constant = totalRss == 0 ? 4.0 : CGFloat(ratio) * barTotalWidth
+    }
+
+    @objc private func handleRssClick() {
+        hoverTimer?.cancel()
+        guard let currentBundle else { return }
+        onInspectRss?(currentBundle, rssButton)
+    }
+
+    private func colorForAgentState(_ state: AgentState?) -> NSColor {
+        switch state {
+        case .working, .starting:
+            return .systemGreen
+        case .waitingPermission:
+            return .systemOrange
+        case .idle, .done:
+            return .systemTeal
+        case .suspended:
+            return .systemPurple
+        case .error:
+            return .systemRed
+        case nil:
+            return .tertiaryLabelColor
+        }
+    }
+
+    private func applyBreathingAnimation(active: Bool) {
+        statusDot.layer?.removeAnimation(forKey: "keel.breathing")
+        guard active else {
+            statusDot.layer?.opacity = 1.0
+            return
+        }
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = 1.0
+        anim.toValue = 0.28
+        anim.duration = 0.9
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        statusDot.layer?.add(anim, forKey: "keel.breathing")
+    }
+}
+
+// MARK: - 侧边栏主控制器
+
+@MainActor
+public final class SidebarViewController: NSViewController {
+    // 顶部状态栏视图
+    private let zeroPortBadgeButton = NSButton(title: "0 端口", target: nil, action: nil)
+    private let daemonRssLabel = NSTextField(labelWithString: "Daemon: -- MB")
+    private let connectionStatusLabel = NSTextField(labelWithString: "本机 UDS")
+    private let duplicateMcpButton = NSButton(title: "", target: nil, action: nil)
+
+    private let addRepoButton = NSButton(title: "+ 仓库", target: nil, action: nil)
+    private let remoteHostButton = NSButton(title: "远程主机", target: nil, action: nil)
+    private let refreshButton = NSButton(title: "刷新", target: nil, action: nil)
+
+    private let outlineView = NSOutlineView()
+    private let scrollView = NSScrollView()
+    private let contextMenu = NSMenu()
+
+    // 数据源状态
+    private var repoNodes: [SidebarRepoNode] = []
+    private var repos: [Repo] = []
+    private var bundles: [WorktreeBundle] = []
+    private var memorySummary: GlobalMemorySummary?
+    private var activeSocketPath: String = KeelPaths.defaultSocketPath
+    private var activeRemoteHost: String?
+    private weak var activePopover: NSPopover?
+
+    // 交互回调
+    public var onSelectWorktree: (@MainActor (WorktreeBundle) -> Void)?
+    public var onAddRepo: (@MainActor () -> Void)?
+    public var onRemoveRepo: (@MainActor (Repo) -> Void)?
+    public var onCreateWorktree: (@MainActor (Repo) -> Void)?
+    public var onSpawnAgent: (@MainActor (WorktreeBundle, AgentKind) -> Void)?
+    public var onStartRace: (@MainActor (Repo, WorktreeBundle?) -> Void)?
+    public var onSuspendSession: (@MainActor (WorktreeBundle) -> Void)?
+    public var onResumeSession: (@MainActor (WorktreeBundle) -> Void)?
+    public var onArchiveWorktree: (@MainActor (WorktreeBundle) -> Void)?
+    public var onOpenDiffReview: (@MainActor (WorktreeBundle) -> Void)?
+    public var onOpenMcpBilling: (@MainActor () -> Void)?
+    public var onOpenRemoteHostSheet: (@MainActor () -> Void)?
+    public var onRefreshRequested: (@MainActor () -> Void)?
+
+    public override func loadView() {
+        let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 680))
+        root.material = .sidebar
+        root.blendingMode = .behindWindow
+        root.state = .followsWindowActiveState
+
+        // 顶部品牌与安全徽章
+        let headerContainer = NSView()
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        let brandLabel = NSTextField(labelWithString: "Keel")
+        brandLabel.translatesAutoresizingMaskIntoConstraints = false
+        brandLabel.font = NSFont.systemFont(ofSize: 16, weight: .bold)
+
+        zeroPortBadgeButton.translatesAutoresizingMaskIntoConstraints = false
+        zeroPortBadgeButton.image = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "零端口")
+        zeroPortBadgeButton.imagePosition = .imageLeading
+        zeroPortBadgeButton.bezelStyle = .rounded
+        zeroPortBadgeButton.controlSize = .small
+        zeroPortBadgeButton.contentTintColor = .systemGreen
+        zeroPortBadgeButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        zeroPortBadgeButton.target = self
+        zeroPortBadgeButton.action = #selector(handleZeroPortBadgeClick)
+        zeroPortBadgeButton.toolTip = "点击核验 0 监听端口与 AF_UNIX UDS 安全状态"
+
+        daemonRssLabel.translatesAutoresizingMaskIntoConstraints = false
+        daemonRssLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        daemonRssLabel.textColor = .secondaryLabelColor
+
+        connectionStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        connectionStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        connectionStatusLabel.textColor = .tertiaryLabelColor
+        connectionStatusLabel.alignment = .right
+        connectionStatusLabel.lineBreakMode = .byTruncatingMiddle
+
+        duplicateMcpButton.translatesAutoresizingMaskIntoConstraints = false
+        duplicateMcpButton.isHidden = true
+        duplicateMcpButton.bezelStyle = .recessed
+        duplicateMcpButton.controlSize = .small
+        duplicateMcpButton.contentTintColor = .systemOrange
+        duplicateMcpButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        duplicateMcpButton.target = self
+        duplicateMcpButton.action = #selector(handleDuplicateMcpClick)
+        duplicateMcpButton.toolTip = "发现重复运行的 MCP Server，点击打开看板账单"
+
+        addRepoButton.translatesAutoresizingMaskIntoConstraints = false
+        addRepoButton.bezelStyle = .rounded
+        addRepoButton.controlSize = .small
+        addRepoButton.target = self
+        addRepoButton.action = #selector(handleAddRepoClick)
+
+        remoteHostButton.translatesAutoresizingMaskIntoConstraints = false
+        remoteHostButton.bezelStyle = .rounded
+        remoteHostButton.controlSize = .small
+        remoteHostButton.target = self
+        remoteHostButton.action = #selector(handleRemoteHostClick)
+
+        refreshButton.translatesAutoresizingMaskIntoConstraints = false
+        refreshButton.bezelStyle = .rounded
+        refreshButton.controlSize = .small
+        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")
+        refreshButton.title = ""
+        refreshButton.toolTip = "刷新仓库与 Worktree 状态"
+        refreshButton.target = self
+        refreshButton.action = #selector(handleRefreshClick)
+
+        let actionRow = NSStackView(views: [addRepoButton, remoteHostButton, refreshButton])
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+        actionRow.orientation = .horizontal
+        actionRow.spacing = 6
+        actionRow.distribution = .fillProportionally
+
+        headerContainer.addSubview(brandLabel)
+        headerContainer.addSubview(zeroPortBadgeButton)
+        headerContainer.addSubview(daemonRssLabel)
+        headerContainer.addSubview(connectionStatusLabel)
+        headerContainer.addSubview(duplicateMcpButton)
+        headerContainer.addSubview(actionRow)
+
+        let divider = NSBox()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.boxType = .separator
+
+        // NSOutlineView 配置
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("WorktreeColumn"))
+        column.title = "工作区"
+        outlineView.addTableColumn(column)
+        outlineView.outlineTableColumn = column
+        outlineView.headerView = nil
+        outlineView.style = .sourceList
+        outlineView.rowSizeStyle = .custom
+        outlineView.floatsGroupRows = false
+        outlineView.dataSource = self
+        outlineView.delegate = self
+
+        contextMenu.delegate = self
+        outlineView.menu = contextMenu
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.documentView = outlineView
+
+        root.addSubview(headerContainer)
+        root.addSubview(divider)
+        root.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            headerContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            headerContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            headerContainer.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+
+            brandLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            brandLabel.topAnchor.constraint(equalTo: headerContainer.topAnchor),
+
+            zeroPortBadgeButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            zeroPortBadgeButton.centerYAnchor.constraint(equalTo: brandLabel.centerYAnchor),
+
+            daemonRssLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            daemonRssLabel.topAnchor.constraint(equalTo: brandLabel.bottomAnchor, constant: 8),
+
+            connectionStatusLabel.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            connectionStatusLabel.centerYAnchor.constraint(equalTo: daemonRssLabel.centerYAnchor),
+            connectionStatusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: daemonRssLabel.trailingAnchor, constant: 6),
+
+            duplicateMcpButton.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            duplicateMcpButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            duplicateMcpButton.topAnchor.constraint(equalTo: daemonRssLabel.bottomAnchor, constant: 8),
+
+            actionRow.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            actionRow.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            actionRow.topAnchor.constraint(equalTo: duplicateMcpButton.bottomAnchor, constant: 8),
+            actionRow.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+
+            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: 10),
+
+            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+
+        self.view = root
+    }
+
+    // MARK: - 状态更新方法
+
+    public func updateData(repos: [Repo], bundles: [WorktreeBundle]) {
+        let selectedWorktreeId = selectedBundle()?.worktree.id
+        self.repos = repos
+        self.bundles = bundles
+        rebuildTree(preservingSelectionFor: selectedWorktreeId)
+    }
+
+    public func updateProcessMetrics(_ metrics: ProcessMetrics) {
+        if let idx = bundles.firstIndex(where: { $0.worktree.id == metrics.worktreeId }) {
+            let old = bundles[idx]
+            bundles[idx] = WorktreeBundle(
+                worktree: old.worktree,
+                session: old.session,
+                sessions: old.sessions,
+                metrics: metrics,
+                dirtyFilesCount: old.dirtyFilesCount,
+                openAnnotationsCount: old.openAnnotationsCount
+            )
+            updateWorktreeNodeInPlace(worktreeId: metrics.worktreeId, with: bundles[idx])
+        }
+    }
+
+    public func updateAgentState(_ event: AgentStateEvent) {
+        if let idx = bundles.firstIndex(where: { $0.worktree.id == event.worktreeId }) {
+            let old = bundles[idx]
+            var updatedSession = old.primarySession
+            if let s = updatedSession {
+                updatedSession = Session(
+                    id: s.id,
+                    streamId: event.streamId ?? s.streamId,
+                    worktreeId: s.worktreeId,
+                    agentKind: s.agentKind,
+                    transportMode: s.transportMode,
+                    state: event.state,
+                    pgid: s.pgid,
+                    resumeToken: s.resumeToken,
+                    lastRssBytes: s.lastRssBytes,
+                    peakRssBytes: s.peakRssBytes,
+                    updatedAt: event.updatedAt ?? s.updatedAt
+                )
+            }
+            bundles[idx] = WorktreeBundle(
+                worktree: old.worktree,
+                session: updatedSession,
+                sessions: old.sessions,
+                metrics: old.metrics,
+                dirtyFilesCount: old.dirtyFilesCount,
+                openAnnotationsCount: old.openAnnotationsCount
+            )
+            updateWorktreeNodeInPlace(worktreeId: event.worktreeId, with: bundles[idx])
+        }
+    }
+
+    public func updateMemorySummary(_ summary: GlobalMemorySummary) {
+        self.memorySummary = summary
+        daemonRssLabel.stringValue = "Daemon: \(formatBytesMB(summary.daemonRssBytes))"
+
+        let groups = summary.duplicateMcpGroups
+        if groups.isEmpty {
+            duplicateMcpButton.isHidden = true
+            duplicateMcpButton.title = ""
+        } else {
+            let wastedBytes = groups.reduce(UInt64(0)) { $0 + $1.wastedRssBytes }
+            duplicateMcpButton.title = "⚠ 重复 MCP (\(groups.count)组 · 可省 \(formatBytesMB(wastedBytes)))"
+            duplicateMcpButton.isHidden = false
+        }
+    }
+
+    public func updateConnectionStatus(state: UdsConnectionState, socketPath: String, remoteHost: String?) {
+        self.activeSocketPath = socketPath
+        self.activeRemoteHost = remoteHost
+        switch state {
+        case .connected:
+            if let remoteHost, !remoteHost.isEmpty {
+                connectionStatusLabel.stringValue = "SSH: \(remoteHost)"
+                connectionStatusLabel.textColor = .systemBlue
+            } else {
+                connectionStatusLabel.stringValue = "本机 UDS"
+                connectionStatusLabel.textColor = .systemGreen
+            }
+        case .connecting:
+            connectionStatusLabel.stringValue = "连接中..."
+            connectionStatusLabel.textColor = .systemOrange
+        case .reconnecting(let attempt, _):
+            connectionStatusLabel.stringValue = "重连 #\(attempt)"
+            connectionStatusLabel.textColor = .systemOrange
+        case .disconnected:
+            connectionStatusLabel.stringValue = "未连接"
+            connectionStatusLabel.textColor = .systemRed
+        }
+    }
+
+    public func selectWorktree(id: String) {
+        for repoNode in repoNodes {
+            for wtNode in repoNode.worktrees where wtNode.bundle.worktree.id == id {
+                outlineView.expandItem(repoNode)
+                let row = outlineView.row(forItem: wtNode)
+                if row >= 0 {
+                    outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
+                return
+            }
+        }
+    }
+
+    public func selectedBundle() -> WorktreeBundle? {
+        let row = outlineView.selectedRow
+        guard row >= 0, let wtNode = outlineView.item(atRow: row) as? SidebarWorktreeNode else {
+            return nil
+        }
+        return wtNode.bundle
+    }
+
+    // MARK: - 树构建与增量刷新
+
+    private func rebuildTree(preservingSelectionFor worktreeId: String?) {
+        let grouped = Dictionary(grouping: bundles, by: { $0.worktree.repoId })
+        var newNodes: [SidebarRepoNode] = repos.map { repo in
+            let wtList = (grouped[repo.id] ?? [])
+                .filter { $0.worktree.status == .active }
+                .sorted { $0.worktree.createdAt < $1.worktree.createdAt }
+                .map { SidebarWorktreeNode(bundle: $0) }
+            return SidebarRepoNode(repo: repo, worktrees: wtList)
+        }
+
+        // 兜底：若有未匹配到 repos 列表的孤立 worktree，自动挂到合成节点下
+        let knownRepoIds = Set(repos.map(\.id))
+        let orphanRepoIds = Set(bundles.map(\.worktree.repoId)).subtracting(knownRepoIds)
+        for orphanRepoId in orphanRepoIds.sorted() {
+            let wtList = (grouped[orphanRepoId] ?? []).map { SidebarWorktreeNode(bundle: $0) }
+            let synthRepo = Repo(
+                id: orphanRepoId,
+                name: orphanRepoId,
+                rootPath: wtList.first?.bundle.worktree.worktreePath ?? "",
+                defaultBranch: wtList.first?.bundle.worktree.baseRef ?? "main",
+                createdAt: 0
+            )
+            newNodes.append(SidebarRepoNode(repo: synthRepo, worktrees: wtList))
+        }
+
+        repoNodes = newNodes
+        outlineView.reloadData()
+        for node in repoNodes {
+            outlineView.expandItem(node)
+        }
+
+        if let worktreeId {
+            selectWorktree(id: worktreeId)
+        }
+    }
+
+    private func updateWorktreeNodeInPlace(worktreeId: String, with updatedBundle: WorktreeBundle) {
+        for repoNode in repoNodes {
+            if let wtNode = repoNode.worktrees.first(where: { $0.bundle.worktree.id == worktreeId }) {
+                wtNode.bundle = updatedBundle
+                let row = outlineView.row(forItem: wtNode)
+                if row >= 0 {
+                    outlineView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+                }
+                return
+            }
+        }
+    }
+
+    private func showProcessTreePopover(for bundle: WorktreeBundle, relativeTo anchorView: NSView) {
+        activePopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = ProcessTreePopoverViewController(bundle: bundle)
+        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxX)
+        activePopover = popover
+    }
+
+    // MARK: - 顶部按钮事件
+
+    @objc private func handleZeroPortBadgeClick() {
+        activePopover?.close()
+        let vc = NSViewController()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 155))
+        let modeDesc = activeRemoteHost.map { "远程 SSH UDS 隧道 (\($0))" } ?? "本机 AF_UNIX Socket"
+        let info = """
+        零端口安全架构已生效
+        • 监听 TCP/UDP 端口数：0
+        • 通信信道：\(modeDesc)
+        • Socket 路径：\(activeSocketPath)
+        • Web UI 加载：keel-ui:// 内存静态协议
+        """
+        let label = NSTextField(wrappingLabelWithString: info)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12)
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14),
+        ])
+        vc.view = container
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = vc
+        popover.show(relativeTo: zeroPortBadgeButton.bounds, of: zeroPortBadgeButton, preferredEdge: .maxY)
+        activePopover = popover
+    }
+
+    @objc private func handleDuplicateMcpClick() {
+        onOpenMcpBilling?()
+    }
+
+    @objc private func handleAddRepoClick() {
+        onAddRepo?()
+    }
+
+    @objc private func handleRemoteHostClick() {
+        onOpenRemoteHostSheet?()
+    }
+
+    @objc private func handleRefreshClick() {
+        onRefreshRequested?()
+    }
+
+    // MARK: - 右键菜单动作
+
+    @objc private func menuCreateWorktree(_ sender: NSMenuItem) {
+        guard let repo = sender.representedObject as? Repo else { return }
+        onCreateWorktree?(repo)
+    }
+
+    @objc private func menuRemoveRepo(_ sender: NSMenuItem) {
+        guard let repo = sender.representedObject as? Repo else { return }
+        onRemoveRepo?(repo)
+    }
+
+    @objc private func menuStartRace(_ sender: NSMenuItem) {
+        if let wtNode = sender.representedObject as? SidebarWorktreeNode {
+            if let repo = repoNodes.first(where: { $0.repo.id == wtNode.bundle.worktree.repoId })?.repo {
+                onStartRace?(repo, wtNode.bundle)
+            }
+        } else if let repo = sender.representedObject as? Repo {
+            onStartRace?(repo, nil)
+        }
+    }
+
+    @objc private func menuSpawnClaude(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSpawnAgent?(bundle, .claude)
+    }
+
+    @objc private func menuSpawnCodex(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSpawnAgent?(bundle, .codex)
+    }
+
+    @objc private func menuSpawnAcp(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSpawnAgent?(bundle, .acp)
+    }
+
+    @objc private func menuSpawnShell(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSpawnAgent?(bundle, .shell)
+    }
+
+    @objc private func menuSuspendSession(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onSuspendSession?(bundle)
+    }
+
+    @objc private func menuResumeSession(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onResumeSession?(bundle)
+    }
+
+    @objc private func menuOpenDiffReview(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onOpenDiffReview?(bundle)
+    }
+
+    @objc private func menuArchiveWorktree(_ sender: NSMenuItem) {
+        guard let bundle = sender.representedObject as? WorktreeBundle else { return }
+        onArchiveWorktree?(bundle)
+    }
+}
+
+// MARK: - NSOutlineViewDataSource & Delegate
+
+extension SidebarViewController: NSOutlineViewDataSource, NSOutlineViewDelegate {
+    public func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if item == nil {
+            return repoNodes.count
+        }
+        if let repoNode = item as? SidebarRepoNode {
+            return repoNode.worktrees.count
+        }
+        return 0
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if item == nil {
+            return repoNodes[index]
+        }
+        if let repoNode = item as? SidebarRepoNode {
+            return repoNode.worktrees[index]
+        }
+        return NSObject()
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        item is SidebarRepoNode
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        if item is SidebarRepoNode {
+            return 26
+        }
+        return 52
+    }
+
+    public func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        if let repoNode = item as? SidebarRepoNode {
+            let id = NSUserInterfaceItemIdentifier("RepoCell")
+            let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? RepoSidebarCellView)
+                ?? RepoSidebarCellView()
+            cell.identifier = id
+            cell.configure(repo: repoNode.repo) { [weak self] in
+                self?.onCreateWorktree?(repoNode.repo)
+            }
+            return cell
+        }
+
+        if let wtNode = item as? SidebarWorktreeNode {
+            let id = NSUserInterfaceItemIdentifier("WorktreeCell")
+            let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? WorktreeSidebarCellView)
+                ?? WorktreeSidebarCellView()
+            cell.identifier = id
+            cell.configure(bundle: wtNode.bundle) { [weak self] bundle, anchor in
+                self?.showProcessTreePopover(for: bundle, relativeTo: anchor)
+            }
+            return cell
+        }
+        return nil
+    }
+
+    public func outlineViewSelectionDidChange(_ notification: Notification) {
+        if let bundle = selectedBundle() {
+            onSelectWorktree?(bundle)
+        }
+    }
+}
+
+// MARK: - NSMenuDelegate（Worktree / Repo 右键菜单）
+
+extension SidebarViewController: NSMenuDelegate {
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let clickedRow = outlineView.clickedRow
+        guard clickedRow >= 0, let item = outlineView.item(atRow: clickedRow) else {
+            return
+        }
+
+        if let repoNode = item as? SidebarRepoNode {
+            let createItem = NSMenuItem(title: "新建 Worktree...", action: #selector(menuCreateWorktree(_:)), keyEquivalent: "")
+            createItem.target = self
+            createItem.representedObject = repoNode.repo
+            menu.addItem(createItem)
+
+            let raceItem = NSMenuItem(title: "发起多模型赛马对比...", action: #selector(menuStartRace(_:)), keyEquivalent: "")
+            raceItem.target = self
+            raceItem.representedObject = repoNode.repo
+            menu.addItem(raceItem)
+
+            menu.addItem(.separator())
+
+            let removeItem = NSMenuItem(title: "移除仓库", action: #selector(menuRemoveRepo(_:)), keyEquivalent: "")
+            removeItem.target = self
+            removeItem.representedObject = repoNode.repo
+            menu.addItem(removeItem)
+            return
+        }
+
+        if let wtNode = item as? SidebarWorktreeNode {
+            let bundle = wtNode.bundle
+            if let repo = repoNodes.first(where: { $0.repo.id == bundle.worktree.repoId })?.repo {
+                let createItem = NSMenuItem(title: "新建 Worktree...", action: #selector(menuCreateWorktree(_:)), keyEquivalent: "")
+                createItem.target = self
+                createItem.representedObject = repo
+                menu.addItem(createItem)
+            }
+
+            let spawnSubmenu = NSMenu()
+            for (title, selector) in [
+                ("启动 Claude Code", #selector(menuSpawnClaude(_:))),
+                ("启动 Codex", #selector(menuSpawnCodex(_:))),
+                ("启动 ACP Agent", #selector(menuSpawnAcp(_:))),
+                ("启动交互式 Shell", #selector(menuSpawnShell(_:))),
+            ] {
+                let subItem = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+                subItem.target = self
+                subItem.representedObject = bundle
+                spawnSubmenu.addItem(subItem)
+            }
+            let spawnRoot = NSMenuItem(title: "启动 Agent 会话", action: nil, keyEquivalent: "")
+            spawnRoot.submenu = spawnSubmenu
+            menu.addItem(spawnRoot)
+
+            let raceItem = NSMenuItem(title: "发起多模型赛马对比...", action: #selector(menuStartRace(_:)), keyEquivalent: "")
+            raceItem.target = self
+            raceItem.representedObject = wtNode
+            menu.addItem(raceItem)
+
+            menu.addItem(.separator())
+
+            if bundle.primarySession?.state == .suspended {
+                let resumeItem = NSMenuItem(title: "唤醒恢复会话", action: #selector(menuResumeSession(_:)), keyEquivalent: "")
+                resumeItem.target = self
+                resumeItem.representedObject = bundle
+                menu.addItem(resumeItem)
+            } else if bundle.primarySession != nil {
+                let suspendItem = NSMenuItem(title: "安全软休眠 (SIGSTOP)", action: #selector(menuSuspendSession(_:)), keyEquivalent: "")
+                suspendItem.target = self
+                suspendItem.representedObject = bundle
+                menu.addItem(suspendItem)
+            }
+
+            let diffItem = NSMenuItem(title: "跳红笔 Diff 审阅", action: #selector(menuOpenDiffReview(_:)), keyEquivalent: "")
+            diffItem.target = self
+            diffItem.representedObject = bundle
+            menu.addItem(diffItem)
+
+            menu.addItem(.separator())
+
+            let archiveItem = NSMenuItem(title: "归档并清理进程树 (PGID)", action: #selector(menuArchiveWorktree(_:)), keyEquivalent: "")
+            archiveItem.target = self
+            archiveItem.representedObject = bundle
+            menu.addItem(archiveItem)
+        }
+    }
+}
