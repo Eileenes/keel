@@ -37,11 +37,13 @@
 
 ### 与主流方案定位对比
 
-| 能力维度 | 重型 Electron ADE（Orca / Conductor） | 原生 Ghostty 终端（cmux / Zentty） | 纯 Rust Daemon + TUI（Herdr） | **Keel** |
+| 能力维度 | 重型 Electron ADE（Orca / Conductor / Mira） | 原生 Ghostty 终端（cmux / Zentty） | 纯 Rust Daemon + TUI（Herdr） | **Keel** |
 | :--- | :---: | :---: | :---: | :---: |
 | 120fps 原生 `libghostty` 终端 | 否（`xterm.js`） | 是 | 仅 TUI | **是（`InMemoryTerminalSession`）** |
 | 关窗后台保活与断线秒恢复 | 部分 | 通常绑定本机窗口 | 是 | **是（Rust Daemon + 2 MiB 回放）** |
-| 图形化红笔 Diff 批注 & 赛马比稿 | 是 | 部分 | 否 | **是（单实例 `WKWebView` / `keel-ui://`）** |
+| 图形化红笔 Diff、一键 PR 与 CI 回灌 | 是 | 部分 | 否 | **是（单实例 `WKWebView` / `keel-ui://`）** |
+| 跨 Worktree 冲突雷达 & 主分支安全同步 | 部分（Mira） | 否 | 否 | **是（合并前撞车预警 + 自动 `--abort`）** |
+| `Cmd+K` 命令面板 + `Cmd+J` 待处理跳转 | 是 | 部分 | 否 | **是（原生浮动面板 + Dock 角标通知）** |
 | 进程树真实 RSS & 重复 MCP 内存账单 | 否 | 否 | 否 | **是（macOS `libproc` / Linux `/proc`）** |
 | 赛马自动验收门禁（`verify_cmd` 成绩单） | 否 | 否 | 否 | **是（自动跑测 + 耗时/内存对比）** |
 | 默认零监听 TCP/UDP 端口 | 否 | 不一 | 是 | **是（严格 `0o600` AF_UNIX）** |
@@ -70,6 +72,15 @@
   1. 隔离态临时 Hook 目录（`/tmp/keel-hooks-<session>/`，退出自动销毁，绝不触碰 `~/.claude`）；
   2. 原生 **ACP（Agent Client Protocol）** stdio JSON-RPC 适配与可视化权限审批弹窗（允许一次 / 始终允许 / 拒绝）；
   3. `vt100` / OSC 9/99/777 与提示词启发式兜底。
+- **跨 Worktree 冲突雷达 & 主分支安全同步**
+  - **冲突雷达（`worktree.conflict_radar`）**：纯只读扫描同一仓库全部活跃 Worktree（已提交分支改动 + 工作区实时脏文件），在合并前提前亮起跨分支文件撞车预警。
+  - **安全主分支同步（`worktree.sync_base`）**：支持 Rebase / Merge 将最新 `base_ref` 同步到活跃 Worktree；一旦遇到冲突自动执行 `--abort` 回滚并精准汇报冲突文件，绝不破坏现场。
+- **原生注意力收件箱（`Cmd+K` / `Cmd+J`）与 macOS 系统通知**
+  - 原生毛玻璃浮动 `Cmd+K` **全局命令面板**，支持中英文模糊搜索切换分支、视图与高频操作。
+  - **`Cmd+J` 极速跳转**按紧急度自动循环切换「需要你」的 Agent（`等待审批 > 出错 > 含改动完成 > 完成 > 含未解批注`），联动 Dock 图标角标、后台桌面通知与 `⇧⌘S` 一键安全休眠全部空闲 Agent。
+- **一键 Commit / GitHub PR 与 CI 失败回灌闭环**
+  - 在 Diff 视图、`Cmd+K` 面板或 `keel pr create` 直接提交、安全 `--force-with-lease` 推送并创建 Draft/正式 PR。
+  - 拉取 PR 的 GitHub Actions 检查状态（`keel pr checks`），一键把失败 CI 日志结构化回灌给对应分支的活跃 Agent 自动修复（`keel pr fix-ci`）。
 - **远端 Linux 算力卸载**
   内置 `SshTunnelManager` 与原生远端主机配置弹窗，通过 `ssh -N -L <本地.sock>:<远端.sock>` 将重型多 Worktree 任务卸载到高配 Linux 开发机，本地 MacBook 保持冰凉安静。
 
@@ -203,6 +214,15 @@ pnpm dev
 ./target/release/keel race status <race_id>
 ./target/release/keel race pick <race_id> <winner_wt_id>
 
+# 扫描跨分支文件撞车冲突 & 安全同步基准分支（冲突自动 --abort 回滚）
+./target/release/keel wt conflicts
+./target/release/keel wt sync <wt_id> --strategy rebase
+
+# 一键创建 GitHub PR 并把失败 CI 日志回灌给 Agent 自动修复
+./target/release/keel pr create <wt_id> --draft
+./target/release/keel pr checks <wt_id>
+./target/release/keel pr fix-ci <wt_id>
+
 # 查看全局真实进程树 RSS 与重复 MCP 浪费内存账单
 ./target/release/keel memory
 
@@ -245,7 +265,7 @@ pre_merge = ""
 ## 测试与验收
 
 ```bash
-# 一键运行全量测试（Rust 23 个单元/集成测试 + Web 类型检查/构建 + Swift 13 个测试）
+# 一键运行全量测试（Rust 30 个单元/集成测试 + Web 类型检查/构建 + Swift 22 个测试，共 52 项自动化测试）
 make test
 
 # Rust 严格静态检查

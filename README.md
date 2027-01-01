@@ -37,11 +37,13 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
 
 ### How Keel Compares
 
-| Capability | Electron ADEs (Orca / Conductor) | Native Ghostty Shells (cmux / Zentty) | Rust Daemon + TUI (Herdr) | **Keel** |
+| Capability | Electron ADEs (Orca / Conductor / Mira) | Native Ghostty Shells (cmux / Zentty) | Rust Daemon + TUI (Herdr) | **Keel** |
 | :--- | :---: | :---: | :---: | :---: |
 | Native 120fps `libghostty` terminal | No (`xterm.js`) | Yes | TUI only | **Yes (`InMemoryTerminalSession`)** |
 | Window-close agent persistence | Partial | Usually local-bound | Yes | **Yes (Rust Daemon + 2 MiB ring replay)** |
-| Graphical Red-Pen Diff & Race Board | Yes | Partial | No | **Yes (single `WKWebView`, `keel-ui://`)** |
+| Graphical Red-Pen Diff, PR & CI-Fix Loop | Yes | Partial | No | **Yes (single `WKWebView`, `keel-ui://`)** |
+| Cross-Worktree Conflict Radar & Safe Sync | Partial (Mira) | No | No | **Yes (Pre-merge radar + auto-`--abort`)** |
+| `Cmd+K` Palette + `Cmd+J` Needs-You Triage | Yes | Partial | No | **Yes (Native macOS panel + Dock badge)** |
 | Real Process-Tree RSS & Duplicate MCP Ledger | No | No | No | **Yes (macOS `libproc` / Linux `/proc`)** |
 | Automated Verification Gate in Multi-Agent Race | No | No | No | **Yes (`verify_cmd` + Scorecard)** |
 | Zero listening TCP/UDP ports by default | No | Varies | Yes | **Yes (`0o600` AF_UNIX only)** |
@@ -70,6 +72,15 @@ Running 3–6 CLI coding agents (`Claude Code`, `Codex`, ACP agents) in parallel
   1. Isolated temporary hook directory (`/tmp/keel-hooks-<session>/`, deleted on exit — never touches `~/.claude`).
   2. Native **ACP (Agent Client Protocol)** stdio JSON-RPC adapter with interactive permission approval sheets (`Allow Once` / `Allow Always` / `Deny`).
   3. `vt100` / OSC 9, 99, 777 & prompt heuristic fallback.
+- **Cross-Worktree Conflict Radar & Auto-Abort Safe Sync**
+  - **Conflict Radar (`worktree.conflict_radar`)**: Pure-read scan across all active worktrees (combining committed branch diffs and live dirty files) to warn you *before* merge when two parallel agents edit the same file.
+  - **Safe Base Sync (`worktree.sync_base`)**: Syncs active worktrees against `base_ref` via rebase or merge; automatically runs `--abort` and reports exact conflict files if a collision occurs — never leaving a half-broken working tree.
+- **Native Attention Triage (`Cmd+K` / `Cmd+J`) & macOS Notifications**
+  - Floating macOS frosted `Cmd+K` **Command Palette** with fuzzy search across worktrees, views, and actions.
+  - **`Cmd+J` Needs-You Jump** cycles through agents ranked by urgency (`WaitingPermission > Error > Done with Changes > Done > Open Annotations`), backed by macOS Dock badges, background notifications, and `Cmd+Shift+S` bulk safe-suspend of idle agents.
+- **End-to-End Commit, PR & CI-Failure-to-Agent Loop**
+  - Commit, safe `--force-with-lease` push, and create GitHub Draft/Ready PRs directly from the Diff view, `Cmd+K` palette, or `keel pr create`.
+  - Inspect GitHub PR checks (`keel pr checks`) and pipe failed CI check logs straight back into the branch's active agent session (`keel pr fix-ci`) for autonomous fixing.
 - **Remote Linux Offload via SSH UDS Tunnel**
   Run `keel-daemon` on a 64 GB Linux workstation and connect from your MacBook over `ssh -N -L <local.sock>:<remote.sock>` using the built-in `RemoteHostSheet`.
 
@@ -205,6 +216,15 @@ When opened outside `WKWebView`, the UI automatically enters an interactive demo
 ./target/release/keel race status <race_id>
 ./target/release/keel race pick <race_id> <winner_wt_id>
 
+# Scan cross-worktree file collisions and safely sync base branch
+./target/release/keel wt conflicts
+./target/release/keel wt sync <wt_id> --strategy rebase
+
+# Create a GitHub PR and pipe failed CI checks straight back to the agent
+./target/release/keel pr create <wt_id> --draft
+./target/release/keel pr checks <wt_id>
+./target/release/keel pr fix-ci <wt_id>
+
 # Inspect real process-tree RSS and duplicate MCP memory waste
 ./target/release/keel memory
 
@@ -266,7 +286,7 @@ keel/
 ## Testing & Verification
 
 ```bash
-# Run full test suite (Rust 23 tests + Web typecheck/build + Swift 13 tests)
+# Run full test suite (Rust 30 tests + Web typecheck/build + Swift 22 tests = 52 automated tests)
 make test
 
 # Strict Rust lint check
