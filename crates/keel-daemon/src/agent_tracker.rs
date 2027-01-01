@@ -1537,7 +1537,7 @@ pub fn detect_available_agents(repo_config: Option<&KeelConfig>) -> Vec<Availabl
 }
 
 /// 在 `$PATH`（或直接路径）中查找具有可执行权限的常规文件并返回绝对路径
-fn find_executable_in_path(binary: &str) -> Option<String> {
+pub fn find_executable_in_path(binary: &str) -> Option<String> {
     let trimmed = binary.trim();
     if trimmed.is_empty() {
         return None;

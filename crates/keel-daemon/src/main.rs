@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use keel_daemon::{
-    default_db_path, default_socket_path, pid_lock_path_for_socket, start_daemon_instance,
+    default_db_path, default_socket_path, pid_lock_path_for_socket,
+    start_daemon_instance_with_bot_dir,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -27,6 +28,10 @@ struct DaemonArgs {
     /// SQLite 状态库文件路径
     #[arg(long, env = "KEEL_DB_PATH")]
     db: Option<PathBuf>,
+
+    /// Personal Bot 持久身份与记忆文件存储目录（默认 ~/Library/Application Support/Keel/bot/）
+    #[arg(long, env = "KEEL_BOT_DIR")]
+    bot_dir: Option<PathBuf>,
 
     /// 进程树 RSS 内存采样周期（毫秒），默认 2000 毫秒
     #[arg(long, default_value_t = 2000)]
@@ -113,8 +118,12 @@ async fn main() {
         "Keel Daemon 正在启动（默认零 TCP/UDP 监听）"
     );
 
-    let handle =
-        match start_daemon_instance(socket_path.clone(), &db_path, args.sample_interval_ms) {
+    let handle = match start_daemon_instance_with_bot_dir(
+        socket_path.clone(),
+        &db_path,
+        args.sample_interval_ms,
+        args.bot_dir,
+    ) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("Keel Daemon 初始化失败: {e}");

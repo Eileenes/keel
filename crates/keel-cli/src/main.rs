@@ -17,9 +17,11 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AvailableAgentInfo, CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport,
-    CostSource, CostSummary, FeedCiResult, GitDiffLineKind, GitDiffResponse, PrChecksResult,
-    PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeCheckpoint, WorktreeSyncResult,
+    AgentKind, AvailableAgentInfo, BotBrainConfig, BotBrainProviderKind, BotChatResult,
+    BotMemoryDocs, BotMessage, BotMessageRole, CheckpointRestoreResult, CheckpointTrigger,
+    ConflictRadarReport, CostSource, CostSummary, FeedCiResult, GitDiffLineKind, GitDiffResponse,
+    PrChecksResult, PrCreateResult, QueuedPromptItem, SyncStrategy, WorktreeCheckpoint,
+    WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tokio::io::{split, ReadHalf, WriteHalf};
@@ -119,6 +121,11 @@ enum Commands {
     Design {
         #[command(subcommand)]
         action: DesignAction,
+    },
+    /// Personal Bot 持久身份记忆、大脑配置与协调对话（chat / history / memory / soul / config）
+    Bot {
+        #[command(subcommand)]
+        action: BotAction,
     },
     /// 查看 Daemon、各 Worktree 真实 RSS 与重复 MCP 浪费内存账单
     Memory,
@@ -430,6 +437,84 @@ enum DesignAction {
     On,
     /// 关闭 Chrome Design Mode 本地网关并立即释放端口回归 0 监听
     Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBotProvider {
+    #[value(name = "local_cli", alias = "local-cli")]
+    LocalCli,
+    Anthropic,
+    Gemini,
+    Ollama,
+    #[value(name = "custom_http", alias = "custom-http")]
+    CustomHttp,
+    Deterministic,
+}
+
+impl From<CliBotProvider> for BotBrainProviderKind {
+    fn from(value: CliBotProvider) -> Self {
+        match value {
+            CliBotProvider::LocalCli => BotBrainProviderKind::LocalCli,
+            CliBotProvider::Anthropic => BotBrainProviderKind::Anthropic,
+            CliBotProvider::Gemini => BotBrainProviderKind::Gemini,
+            CliBotProvider::Ollama => BotBrainProviderKind::Ollama,
+            CliBotProvider::CustomHttp => BotBrainProviderKind::CustomHttp,
+            CliBotProvider::Deterministic => BotBrainProviderKind::Deterministic,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum BotAction {
+    /// 向 Personal Bot 发送自然语言指令并打印工具链与回复
+    Chat {
+        /// 对话指令文本
+        message: String,
+        /// 指定消息来源通道（默认 cli）
+        #[arg(long, default_value = "cli")]
+        source: String,
+    },
+    /// 查看 Personal Bot 对话历史（可配合 --clear 清空）
+    History {
+        /// 返回最近消息条数上限
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// 清空全部历史消息
+        #[arg(long)]
+        clear: bool,
+    },
+    /// 查看或追加长期记忆（MEMORY.md）
+    Memory {
+        /// 展示 MEMORY.md 全文内容（默认行为）
+        #[arg(long)]
+        show: bool,
+        /// 带时间戳去重追加一条长期记忆条目
+        #[arg(long)]
+        append: Option<String>,
+    },
+    /// 打印当前 SOUL.md 身份准则与存储路径
+    Soul,
+    /// 查看或更新 Personal Bot 双轨大脑配置（不传入任何参数时仅查看）
+    Config {
+        /// 大脑提供方类型
+        #[arg(long, value_enum)]
+        provider: Option<CliBotProvider>,
+        /// 指定推理模型名称（传空字符串清空）
+        #[arg(long)]
+        model: Option<String>,
+        /// 指定 HTTP API 基础地址（传空字符串清空）
+        #[arg(long)]
+        api_base: Option<String>,
+        /// 指定读取 API Key 的环境变量名（严禁填明文 Key）
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// 当 provider=local_cli 时指定本地 CLI Agent 类型
+        #[arg(long, value_enum)]
+        cli_agent: Option<CliAgentKind>,
+        /// 单轮最大工具步数
+        #[arg(long)]
+        max_tool_steps: Option<u32>,
+    },
 }
 
 /// 终端 Raw Mode 守护结构体，确保任何路径退出都能恢复原始终端状态
@@ -1195,6 +1280,7 @@ async fn run_cli(command: Commands, socket_path: &Path) -> Result<(), String> {
             DesignAction::On => cmd_design_on(socket_path).await,
             DesignAction::Off => cmd_design_off(socket_path).await,
         },
+        Commands::Bot { action } => cmd_bot(socket_path, action).await,
         Commands::Memory => cmd_memory(socket_path).await,
         Commands::Cost => cmd_cost(socket_path).await,
         Commands::SecurityCheck => cmd_security_check(socket_path).await,
@@ -1588,6 +1674,190 @@ async fn cmd_design_off(socket_path: &Path) -> Result<(), String> {
     println!("=== Chrome Design Mode 本地网关已关闭 ===");
     println!("  监听端口已释放，当前 listening_tcp_ports = 0（已回归默认零端口状态）。");
     Ok(())
+}
+
+async fn cmd_bot(socket_path: &Path, action: BotAction) -> Result<(), String> {
+    match action {
+        BotAction::Chat { message, source } => {
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_CHAT,
+                Some(json!({
+                    "message": message,
+                    "source": source,
+                })),
+            )
+            .await?;
+            let chat: BotChatResult =
+                serde_json::from_value(res).map_err(|e| format!("解析 BotChatResult 失败: {e}"))?;
+            println!("=== Keel Personal Bot ({}) ===", chat.provider_used);
+            if !chat.tool_calls.is_empty() {
+                println!("--- 已调度控制面工具 ({}) ---", chat.tool_calls.len());
+                for tc in &chat.tool_calls {
+                    let st = if tc.success { "成功" } else { "失败" };
+                    println!(
+                        "  • [{}] {} ({}ms): {}",
+                        st, tc.tool_name, tc.duration_ms, tc.output_summary
+                    );
+                }
+                println!();
+            }
+            println!("{}", chat.assistant_message.content);
+            Ok(())
+        }
+        BotAction::History { limit, clear } => {
+            if clear {
+                let res = rpc_call(socket_path, methods::BOT_CLEAR_HISTORY, None).await?;
+                println!(
+                    "已清空 Personal Bot 历史消息，删除条数: {}",
+                    res["cleared_count"].as_u64().unwrap_or(0)
+                );
+                return Ok(());
+            }
+            let res = rpc_call(
+                socket_path,
+                methods::BOT_HISTORY,
+                Some(json!({ "limit": limit })),
+            )
+            .await?;
+            let messages: Vec<BotMessage> = serde_json::from_value(res["messages"].clone())
+                .map_err(|e| format!("解析对话历史失败: {e}"))?;
+            if messages.is_empty() {
+                println!("暂无 Personal Bot 对话历史。");
+                return Ok(());
+            }
+            println!("=== Personal Bot 对话历史（最近 {} 条）===", messages.len());
+            for msg in messages {
+                let role_label = match msg.role {
+                    BotMessageRole::User => "USER",
+                    BotMessageRole::Assistant => "BOT",
+                    BotMessageRole::Tool => "TOOL",
+                    BotMessageRole::System => "SYSTEM",
+                };
+                println!("\n[{role_label} | source={}] {}", msg.source, msg.content);
+                if !msg.tool_calls.is_empty() {
+                    let names: Vec<&str> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|t| t.tool_name.as_str())
+                        .collect();
+                    println!("  └─ 调用工具: {}", names.join(", "));
+                }
+            }
+            Ok(())
+        }
+        BotAction::Memory { show: _, append } => {
+            if let Some(note) = append {
+                let res = rpc_call(
+                    socket_path,
+                    methods::BOT_UPDATE_MEMORY,
+                    Some(json!({ "append_memory": note })),
+                )
+                .await?;
+                let docs: BotMemoryDocs = serde_json::from_value(res)
+                    .map_err(|e| format!("解析 BotMemoryDocs 失败: {e}"))?;
+                println!(
+                    "已追加长期记忆至 {}/MEMORY.md:\n\n{}",
+                    docs.bot_dir, docs.memory_md
+                );
+            } else {
+                let res = rpc_call(socket_path, methods::BOT_GET_MEMORY, None).await?;
+                let docs: BotMemoryDocs = serde_json::from_value(res)
+                    .map_err(|e| format!("解析 BotMemoryDocs 失败: {e}"))?;
+                println!("=== MEMORY.md ({}/MEMORY.md) ===\n", docs.bot_dir);
+                println!("{}", docs.memory_md);
+            }
+            Ok(())
+        }
+        BotAction::Soul => {
+            let res = rpc_call(socket_path, methods::BOT_GET_MEMORY, None).await?;
+            let docs: BotMemoryDocs = serde_json::from_value(res)
+                .map_err(|e| format!("解析 BotMemoryDocs 失败: {e}"))?;
+            println!("=== SOUL.md ({}/SOUL.md) ===\n", docs.bot_dir);
+            println!("{}", docs.soul_md);
+            Ok(())
+        }
+        BotAction::Config {
+            provider,
+            model,
+            api_base,
+            api_key_env,
+            cli_agent,
+            max_tool_steps,
+        } => {
+            let has_updates = provider.is_some()
+                || model.is_some()
+                || api_base.is_some()
+                || api_key_env.is_some()
+                || cli_agent.is_some()
+                || max_tool_steps.is_some();
+
+            let cur_val = rpc_call(socket_path, methods::BOT_GET_CONFIG, None).await?;
+            let mut cfg: BotBrainConfig = serde_json::from_value(cur_val)
+                .map_err(|e| format!("解析 BotBrainConfig 失败: {e}"))?;
+
+            if has_updates {
+                if let Some(p) = provider {
+                    cfg.provider = p.into();
+                }
+                if let Some(a) = cli_agent {
+                    cfg.cli_agent = Some(a.into());
+                }
+                if let Some(m) = model {
+                    cfg.model = if m.trim().is_empty() { None } else { Some(m) };
+                }
+                if let Some(b) = api_base {
+                    cfg.api_base_url = if b.trim().is_empty() { None } else { Some(b) };
+                }
+                if let Some(k) = api_key_env {
+                    cfg.api_key_env = if k.trim().is_empty() { None } else { Some(k) };
+                }
+                if let Some(steps) = max_tool_steps {
+                    cfg.max_tool_steps = steps;
+                }
+                let saved_val = rpc_call(
+                    socket_path,
+                    methods::BOT_SET_CONFIG,
+                    Some(serde_json::to_value(&cfg).map_err(|e| e.to_string())?),
+                )
+                .await?;
+                cfg = serde_json::from_value(saved_val)
+                    .map_err(|e| format!("解析更新后的 BotBrainConfig 失败: {e}"))?;
+                println!("Personal Bot 大脑配置已更新:");
+            } else {
+                println!("Personal Bot 当前大脑配置:");
+            }
+            print_bot_config(&cfg);
+            Ok(())
+        }
+    }
+}
+
+fn print_bot_config(cfg: &BotBrainConfig) {
+    let provider_str = serde_json::to_value(cfg.provider)
+        .ok()
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "-".to_string());
+    let cli_str = cfg
+        .cli_agent
+        .and_then(|a| serde_json::to_value(a).ok())
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "-".to_string());
+    println!("  provider       : {provider_str}");
+    println!("  cli_agent      : {cli_str}");
+    println!(
+        "  model          : {}",
+        cfg.model.as_deref().unwrap_or("(默认)")
+    );
+    println!(
+        "  api_base_url   : {}",
+        cfg.api_base_url.as_deref().unwrap_or("(默认)")
+    );
+    println!(
+        "  api_key_env    : {}",
+        cfg.api_key_env.as_deref().unwrap_or("(未设置)")
+    );
+    println!("  max_tool_steps : {}", cfg.max_tool_steps);
 }
 
 async fn cmd_memory(socket_path: &Path) -> Result<(), String> {

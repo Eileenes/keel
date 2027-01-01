@@ -220,9 +220,16 @@ struct ProtocolModelsTests {
             RpcConstants.Method.checkpointDiff,
             RpcConstants.Method.checkpointRestore,
             RpcConstants.Method.checkpointDelete,
+            RpcConstants.Method.botChat,
+            RpcConstants.Method.botHistory,
+            RpcConstants.Method.botClearHistory,
+            RpcConstants.Method.botGetMemory,
+            RpcConstants.Method.botUpdateMemory,
+            RpcConstants.Method.botGetConfig,
+            RpcConstants.Method.botSetConfig,
         ];
-        #expect(allMethods.count == 50)
-        #expect(Set(allMethods).count == 50)
+        #expect(allMethods.count == 57)
+        #expect(Set(allMethods).count == 57)
 
         let allEvents = [
             RpcConstants.Event.agentState,
@@ -236,8 +243,9 @@ struct ProtocolModelsTests {
             RpcConstants.Event.checkpointCreated,
             RpcConstants.Event.costUpdated,
             RpcConstants.Event.designContextReceived,
+            RpcConstants.Event.botMessage,
         ]
-        #expect(allEvents.count == 11)
+        #expect(allEvents.count == 12)
         #expect(allEvents.allSatisfy { $0.hasPrefix("event.") })
     }
 

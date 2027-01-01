@@ -961,6 +961,132 @@ pub struct DesignDispatchResult {
     pub prompt_sent: String,
 }
 
+// ==================== Personal Bot 持久身份、记忆与总控大脑模型 ====================
+
+/// Personal Bot 大脑推理提供方类型（双轨制、完全模型中立，绝不绑定 OpenAI）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotBrainProviderKind {
+    /// 轨道 1：免 Key 直接调用本机已安装的 CLI Agent（如 `claude -p` / `gemini -p` / `codex`）
+    LocalCli,
+    /// 轨道 2：Anthropic Messages API（`/v1/messages`）
+    Anthropic,
+    /// 轨道 2：Google Gemini generateContent API（`/v1beta/models/<model>:generateContent`）
+    Gemini,
+    /// 轨道 2：本地 Ollama 对话端点（`/api/chat`）
+    Ollama,
+    /// 轨道 2：OpenRouter 或任意自定义兼容 HTTP 对话端点（`/v1/chat/completions`）
+    CustomHttp,
+    /// 离线确定性意图路由兜底（无 API Key / 离线单测环境也可完整编排工具链）
+    Deterministic,
+}
+
+/// Personal Bot 大脑配置（绝不在配置明文落盘敏感 API Key，通过 `api_key_env` 读环境变量）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotBrainConfig {
+    /// 当前启用的大脑提供方类型
+    pub provider: BotBrainProviderKind,
+    /// 当 `provider == LocalCli` 时使用的本地 CLI Agent 类型（默认 `Claude`）
+    pub cli_agent: Option<AgentKind>,
+    /// 可选 HTTP API 基础地址（如自定义 Ollama、OpenRouter 或私有网关地址）
+    pub api_base_url: Option<String>,
+    /// 读取 API Key 的环境变量名（如 `ANTHROPIC_API_KEY`、`GEMINI_API_KEY`），绝不存明文密钥
+    pub api_key_env: Option<String>,
+    /// 可选指定推理模型名称
+    pub model: Option<String>,
+    /// 单轮对话允许执行的最大工具编排步数（默认 6）
+    pub max_tool_steps: u32,
+}
+
+impl Default for BotBrainConfig {
+    fn default() -> Self {
+        Self {
+            provider: BotBrainProviderKind::LocalCli,
+            cli_agent: Some(AgentKind::Claude),
+            api_base_url: None,
+            api_key_env: None,
+            model: None,
+            max_tool_steps: 6,
+        }
+    }
+}
+
+/// Personal Bot 持久身份与分层记忆文档（`SOUL.md` + `MEMORY.md`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMemoryDocs {
+    /// 个人助手人格、工作原则与安全红线文档内容（`SOUL.md`）
+    pub soul_md: String,
+    /// 长期记忆条目文档内容（`MEMORY.md`）
+    pub memory_md: String,
+    /// 当前生效的 Bot 记忆文件存储目录路径
+    pub bot_dir: String,
+    /// 最近更新时间戳（Unix 毫秒）
+    pub updated_at: i64,
+}
+
+/// Personal Bot 对话消息角色
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMessageRole {
+    /// 用户指令
+    User,
+    /// Personal Bot 助手回复
+    Assistant,
+    /// 工具执行结果记录
+    Tool,
+    /// 系统提示或事件消息
+    System,
+}
+
+/// Personal Bot 单次工具调用执行明细记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotToolCallRecord {
+    /// 本次工具调用唯一标识
+    pub id: String,
+    /// 工具名称（如 `memory_and_cost_report`、`save_memory`）
+    pub tool_name: String,
+    /// 结构化入参 JSON 字符串
+    pub arguments_json: String,
+    /// 工具执行结果摘要
+    pub output_summary: String,
+    /// 工具调用是否成功
+    pub success: bool,
+    /// 工具执行耗时（毫秒）
+    pub duration_ms: u64,
+}
+
+/// Personal Bot 单条持久对话消息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMessage {
+    /// 消息唯一标识
+    pub id: String,
+    /// 消息发送角色
+    pub role: BotMessageRole,
+    /// 消息文本正文
+    pub content: String,
+    /// 消息来源通道：`"app" | "cli" | "floating_bar" | "patrol" | "telegram" | "feishu" | "webhook"`
+    pub source: String,
+    /// 本条消息触发并完成的工具调用列表
+    #[serde(default)]
+    pub tool_calls: Vec<BotToolCallRecord>,
+    /// 创建时间戳（Unix 毫秒）
+    pub created_at: i64,
+}
+
+/// `bot.chat` RPC 返回结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotChatResult {
+    /// 本轮用户消息记录
+    pub user_message: BotMessage,
+    /// 本轮 Personal Bot 助手回复记录
+    pub assistant_message: BotMessage,
+    /// 本轮编排执行的全部工具调用记录
+    pub tool_calls: Vec<BotToolCallRecord>,
+    /// 实际执行本轮推理的大脑提供方标识（含降级说明）
+    pub provider_used: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,5 +1600,113 @@ resume_arg = "--restore"
         let res_back: DesignDispatchResult =
             serde_json::from_str(&res_json).expect("反序列化 DesignDispatchResult 失败");
         assert_eq!(res_back, result);
+    }
+
+    #[test]
+    fn test_personal_bot_models_roundtrip_and_defaults() {
+        // 1. 验证 BotBrainProviderKind 蛇形序列化往返
+        for (kind, expected_json) in [
+            (BotBrainProviderKind::LocalCli, "\"local_cli\""),
+            (BotBrainProviderKind::Anthropic, "\"anthropic\""),
+            (BotBrainProviderKind::Gemini, "\"gemini\""),
+            (BotBrainProviderKind::Ollama, "\"ollama\""),
+            (BotBrainProviderKind::CustomHttp, "\"custom_http\""),
+            (BotBrainProviderKind::Deterministic, "\"deterministic\""),
+        ] {
+            let encoded =
+                serde_json::to_string(&kind).expect("序列化 BotBrainProviderKind 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: BotBrainProviderKind =
+                serde_json::from_str(&encoded).expect("反序列化 BotBrainProviderKind 失败");
+            assert_eq!(decoded, kind);
+        }
+
+        // 2. 验证 BotBrainConfig 默认值及部分字段反序列化兼容性
+        let default_cfg = BotBrainConfig::default();
+        assert_eq!(default_cfg.provider, BotBrainProviderKind::LocalCli);
+        assert_eq!(default_cfg.cli_agent, Some(AgentKind::Claude));
+        assert_eq!(default_cfg.api_base_url, None);
+        assert_eq!(default_cfg.api_key_env, None);
+        assert_eq!(default_cfg.model, None);
+        assert_eq!(default_cfg.max_tool_steps, 6);
+
+        let partial_cfg: BotBrainConfig =
+            serde_json::from_str(r#"{"provider":"anthropic","api_key_env":"ANTHROPIC_API_KEY"}"#)
+                .expect("反序列化部分 BotBrainConfig 失败");
+        assert_eq!(partial_cfg.provider, BotBrainProviderKind::Anthropic);
+        assert_eq!(
+            partial_cfg.api_key_env.as_deref(),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(partial_cfg.max_tool_steps, 6);
+
+        let cfg_json = serde_json::to_string(&partial_cfg).expect("序列化 BotBrainConfig 失败");
+        let cfg_back: BotBrainConfig =
+            serde_json::from_str(&cfg_json).expect("反序列化 BotBrainConfig 失败");
+        assert_eq!(cfg_back, partial_cfg);
+
+        // 3. 验证 BotMemoryDocs 往返
+        let docs = BotMemoryDocs {
+            soul_md: "# SOUL\n以事实工具为先".to_string(),
+            memory_md: "# MEMORY\n- 偏好 Rust".to_string(),
+            bot_dir: "/tmp/keel-bot-test".to_string(),
+            updated_at: 1_767_225_700_000,
+        };
+        let docs_json = serde_json::to_string(&docs).expect("序列化 BotMemoryDocs 失败");
+        let docs_back: BotMemoryDocs =
+            serde_json::from_str(&docs_json).expect("反序列化 BotMemoryDocs 失败");
+        assert_eq!(docs_back, docs);
+
+        // 4. 验证 BotMessageRole、BotToolCallRecord、BotMessage 与 BotChatResult 往返
+        for (role, expected_json) in [
+            (BotMessageRole::User, "\"user\""),
+            (BotMessageRole::Assistant, "\"assistant\""),
+            (BotMessageRole::Tool, "\"tool\""),
+            (BotMessageRole::System, "\"system\""),
+        ] {
+            let encoded = serde_json::to_string(&role).expect("序列化 BotMessageRole 失败");
+            assert_eq!(encoded, expected_json);
+            let decoded: BotMessageRole =
+                serde_json::from_str(&encoded).expect("反序列化 BotMessageRole 失败");
+            assert_eq!(decoded, role);
+        }
+
+        let tool_call = BotToolCallRecord {
+            id: "tc-1".to_string(),
+            tool_name: "memory_and_cost_report".to_string(),
+            arguments_json: "{}".to_string(),
+            output_summary: "Daemon RSS 18.2 MiB, Total Cost $0.14".to_string(),
+            success: true,
+            duration_ms: 12,
+        };
+        let user_msg = BotMessage {
+            id: "msg-u-1".to_string(),
+            role: BotMessageRole::User,
+            content: "汇报当前内存与费用".to_string(),
+            source: "cli".to_string(),
+            tool_calls: Vec::new(),
+            created_at: 1_767_225_701_000,
+        };
+        let assistant_msg = BotMessage {
+            id: "msg-a-1".to_string(),
+            role: BotMessageRole::Assistant,
+            content: "已完成巡检：当前 Daemon RSS 18.2 MiB，累计费用 $0.14。".to_string(),
+            source: "cli".to_string(),
+            tool_calls: vec![tool_call.clone()],
+            created_at: 1_767_225_701_050,
+        };
+        let chat_res = BotChatResult {
+            user_message: user_msg,
+            assistant_message: assistant_msg,
+            tool_calls: vec![tool_call],
+            provider_used: "deterministic".to_string(),
+        };
+
+        let chat_json = serde_json::to_string(&chat_res).expect("序列化 BotChatResult 失败");
+        assert!(chat_json.contains("\"role\":\"user\""));
+        assert!(chat_json.contains("\"role\":\"assistant\""));
+        let chat_back: BotChatResult =
+            serde_json::from_str(&chat_json).expect("反序列化 BotChatResult 失败");
+        assert_eq!(chat_back, chat_res);
     }
 }

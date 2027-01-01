@@ -18,14 +18,17 @@ use keel_daemon::race_manager::RaceManager;
 use keel_daemon::review_store::ReviewStore;
 use keel_daemon::rpc_handler::build_uds_dispatcher;
 use keel_daemon::start_daemon_instance;
+use keel_daemon::start_daemon_instance_with_bot_dir;
 use keel_daemon::uds_server::{bind_uds_listener, serve_uds};
 use keel_protocol::frame::{read_frame, write_frame, Frame, FrameType, HEADER_LEN, MAX_FRAME_PAYLOAD_LEN};
 use keel_protocol::rpc::{methods, RpcId, RpcRequest, RpcResponse};
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, CheckpointRestoreResult,
-    CheckpointTrigger, ConflictRadarReport, CostSummary, DesignDispatchResult, DiffSide,
-    FeedCiResult, GitDiffResponse, QueuedPromptItem, QueuedPromptStatus, RaceGroup, RaceStatus,
-    SessionCostUsage, SyncStrategy, VerifyStatus, WorktreeCheckpoint, WorktreeSyncResult,
+    AgentKind, AgentState, AnnotationStatus, AvailableAgentInfo, BotBrainConfig,
+    BotBrainProviderKind, BotChatResult, BotMemoryDocs, BotMessage, BotMessageRole,
+    CheckpointRestoreResult, CheckpointTrigger, ConflictRadarReport, CostSummary,
+    DesignDispatchResult, DiffSide, FeedCiResult, GitDiffResponse, QueuedPromptItem,
+    QueuedPromptStatus, RaceGroup, RaceStatus, SessionCostUsage, SyncStrategy, VerifyStatus,
+    WorktreeCheckpoint, WorktreeSyncResult,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -3071,6 +3074,299 @@ async fn test_16_design_mode_gateway_pairing_and_dispatch() {
         Some(json!({ "worktree_id": wt_id })),
     )
     .await;
+    inst.shutdown().await;
+}
+
+// =========================================================================
+// 测试 17：Personal Bot 持久身份/记忆、双轨配置与离线多工具编排集成测试
+// =========================================================================
+#[tokio::test]
+async fn test_17_personal_bot_memory_and_tool_orchestration() {
+    let claude_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".claude");
+    let claude_existed_before = claude_dir.exists();
+    let claude_mtime_before = fs::metadata(&claude_dir).ok().and_then(|m| m.modified().ok());
+
+    let dir = tempdir().expect("创建临时目录失败");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    init_test_git_repo(&repo_dir);
+
+    let bot_dir = dir.path().join("isolated-bot");
+    let sock_path = dir.path().join("bot.sock");
+    let db_path = dir.path().join("bot.db");
+    let inst = start_daemon_instance_with_bot_dir(
+        sock_path.clone(),
+        &db_path,
+        2000,
+        Some(bot_dir.clone()),
+    )
+    .expect("启动带隔离 bot_dir 的守护进程失败");
+
+    // 1) 首次调用 bot.get_memory 自动生成 SOUL.md 与 MEMORY.md（延迟初始化）
+    assert!(!bot_dir.join("SOUL.md").exists());
+    let mem_val = rpc_call_once(&sock_path, methods::BOT_GET_MEMORY, None).await;
+    let mem_docs: BotMemoryDocs =
+        serde_json::from_value(mem_val).expect("解析 BotMemoryDocs 失败");
+    assert_eq!(mem_docs.bot_dir, bot_dir.to_string_lossy());
+    assert!(bot_dir.join("SOUL.md").exists());
+    assert!(bot_dir.join("MEMORY.md").exists());
+    assert!(mem_docs.soul_md.contains("Keel Personal Bot"));
+    assert!(mem_docs.soul_md.contains("安全红线"));
+    assert!(mem_docs.memory_md.contains("长期记忆"));
+
+    // 调用 bot.update_memory 更新 SOUL.md 后持久化生效
+    let custom_soul = format!(
+        "{}\n## 团队附加约定\n- 所有核心控制面模块必须严格使用 UTF-8 中文注释\n",
+        mem_docs.soul_md
+    );
+    let updated_mem_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_UPDATE_MEMORY,
+        Some(json!({ "soul_md": custom_soul })),
+    )
+    .await;
+    let updated_mem: BotMemoryDocs = serde_json::from_value(updated_mem_val).unwrap();
+    assert!(updated_mem.soul_md.contains("团队附加约定"));
+    let soul_on_disk = fs::read_to_string(bot_dir.join("SOUL.md")).unwrap();
+    assert!(soul_on_disk.contains("团队附加约定"));
+
+    // 2) 验证多厂商配置持久化往返（Anthropic / Gemini / Ollama / LocalCli / Deterministic）
+    let configs_to_verify = [
+        BotBrainConfig {
+            provider: BotBrainProviderKind::Anthropic,
+            cli_agent: None,
+            api_base_url: Some("https://api.anthropic.com".to_string()),
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            model: Some("claude-sonnet-4-20250514".to_string()),
+            max_tool_steps: 6,
+        },
+        BotBrainConfig {
+            provider: BotBrainProviderKind::Gemini,
+            cli_agent: None,
+            api_base_url: Some("https://generativelanguage.googleapis.com".to_string()),
+            api_key_env: Some("GEMINI_API_KEY".to_string()),
+            model: Some("gemini-2.5-flash".to_string()),
+            max_tool_steps: 6,
+        },
+        BotBrainConfig {
+            provider: BotBrainProviderKind::Ollama,
+            cli_agent: None,
+            api_base_url: Some("http://127.0.0.1:11434".to_string()),
+            api_key_env: None,
+            model: Some("qwen2.5-coder".to_string()),
+            max_tool_steps: 4,
+        },
+        BotBrainConfig {
+            provider: BotBrainProviderKind::LocalCli,
+            cli_agent: Some(AgentKind::Claude),
+            api_base_url: None,
+            api_key_env: None,
+            model: None,
+            max_tool_steps: 6,
+        },
+        BotBrainConfig {
+            provider: BotBrainProviderKind::Deterministic,
+            cli_agent: Some(AgentKind::Claude),
+            api_base_url: None,
+            api_key_env: None,
+            model: None,
+            max_tool_steps: 6,
+        },
+    ];
+    for cfg in &configs_to_verify {
+        let set_val = rpc_call_once(
+            &sock_path,
+            methods::BOT_SET_CONFIG,
+            Some(serde_json::to_value(cfg).unwrap()),
+        )
+        .await;
+        let saved: BotBrainConfig = serde_json::from_value(set_val).unwrap();
+        assert_eq!(&saved, cfg);
+
+        let get_val = rpc_call_once(&sock_path, methods::BOT_GET_CONFIG, None).await;
+        let loaded: BotBrainConfig = serde_json::from_value(get_val).unwrap();
+        assert_eq!(&loaded, cfg);
+    }
+
+    // 准备真实仓库与两个触碰同一文件的 Worktree，让冲突雷达与内存费用报告有真实数据
+    let repo_res = rpc_call_once(
+        &sock_path,
+        methods::REPO_ADD,
+        Some(json!({ "root_path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    let repo_id = repo_res["repo"]["id"].as_str().unwrap().to_string();
+
+    let wt1 = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "bot-wt-1",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 5"],
+        })),
+    )
+    .await;
+    let wt1_id = wt1["worktree"]["id"].as_str().unwrap().to_string();
+    let wt1_path = PathBuf::from(wt1["worktree"]["worktree_path"].as_str().unwrap());
+
+    let wt2 = rpc_call_once(
+        &sock_path,
+        methods::WORKTREE_CREATE,
+        Some(json!({
+            "repo_id": repo_id,
+            "name": "bot-wt-2",
+            "agent_kind": "shell",
+            "command": ["sh", "-c", "sleep 5"],
+        })),
+    )
+    .await;
+    let wt2_id = wt2["worktree"]["id"].as_str().unwrap().to_string();
+    let wt2_path = PathBuf::from(wt2["worktree"]["worktree_path"].as_str().unwrap());
+
+    // 两个 Worktree 同时修改 README.md，触发真实跨分支冲突雷达检出
+    fs::write(wt1_path.join("README.md"), "# 修改分支 1\n").unwrap();
+    fs::write(wt2_path.join("README.md"), "# 修改分支 2\n").unwrap();
+
+    // 订阅事件流捕获 event.bot_message 推送
+    let ev_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ev_reader, _ev_writer) = split(ev_stream);
+
+    // 3) 向 bot.chat 发送复合指令 -> 自动触发 save_memory + memory_and_cost_report + scan_conflicts
+    let prompt = "记住我偏好用 Rust 写核心控制面，并帮我汇报当前仓库、内存、费用与冲突雷达状态";
+    let chat_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_CHAT,
+        Some(json!({
+            "message": prompt,
+            "source": "cli",
+        })),
+    )
+    .await;
+    let chat_res: BotChatResult =
+        serde_json::from_value(chat_val).expect("解析 BotChatResult 失败");
+    assert_eq!(chat_res.provider_used, "deterministic");
+    assert_eq!(chat_res.user_message.role, BotMessageRole::User);
+    assert_eq!(chat_res.user_message.source, "cli");
+    assert_eq!(chat_res.assistant_message.role, BotMessageRole::Assistant);
+
+    let tool_names: Vec<&str> = chat_res
+        .tool_calls
+        .iter()
+        .map(|tc| tc.tool_name.as_str())
+        .collect();
+    assert!(
+        tool_names.contains(&"save_memory"),
+        "应当自动调度 save_memory: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"memory_and_cost_report"),
+        "应当自动调度 memory_and_cost_report: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"scan_conflicts"),
+        "应当自动调度 scan_conflicts: {tool_names:?}"
+    );
+    assert!(
+        chat_res.tool_calls.iter().all(|tc| tc.success),
+        "全部控制面工具均应执行成功: {:?}",
+        chat_res.tool_calls
+    );
+    assert!(
+        chat_res.assistant_message.content.contains("README.md"),
+        "助手回复应当包含真实冲突雷达检测出的 README.md，实际: {}",
+        chat_res.assistant_message.content
+    );
+
+    // 验证 MEMORY.md 已真实持久化写入偏好记忆
+    let memory_on_disk = fs::read_to_string(bot_dir.join("MEMORY.md")).unwrap();
+    assert!(
+        memory_on_disk.contains("偏好用 Rust 写核心控制面"),
+        "MEMORY.md 必须真实写入用户偏好，实际内容:\n{memory_on_disk}"
+    );
+
+    // 验证 bot.history 完整记录用户与助手消息及工具调用明细
+    let hist_val = rpc_call_once(
+        &sock_path,
+        methods::BOT_HISTORY,
+        Some(json!({ "limit": 20 })),
+    )
+    .await;
+    let history: Vec<BotMessage> =
+        serde_json::from_value(hist_val["messages"].clone()).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, BotMessageRole::User);
+    assert_eq!(history[0].content, prompt);
+    assert_eq!(history[1].role, BotMessageRole::Assistant);
+    assert_eq!(history[1].tool_calls.len(), chat_res.tool_calls.len());
+
+    // 验证订阅端收到 event.bot_message（用户消息 + 助手消息）
+    let mut saw_user_event = false;
+    let mut saw_assistant_event = false;
+    let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < ev_deadline && !(saw_user_event && saw_assistant_event) {
+        if let Ok(Ok(Some(f))) =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut ev_reader)).await
+        {
+            if f.frame_type == FrameType::RpcJson {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap_or(Value::Null);
+                if v["method"] == "event.bot_message" {
+                    if let Ok(msg) = serde_json::from_value::<BotMessage>(v["params"].clone()) {
+                        match msg.role {
+                            BotMessageRole::User if msg.content == prompt => {
+                                saw_user_event = true;
+                            }
+                            BotMessageRole::Assistant
+                                if !msg.tool_calls.is_empty() && msg.source == "cli" =>
+                            {
+                                saw_assistant_event = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_user_event, "订阅端应收到用户 event.bot_message 推送");
+    assert!(saw_assistant_event, "订阅端应收到助手 event.bot_message 推送");
+
+    // 验证 bot.clear_history 清空对话历史
+    let clear_val = rpc_call_once(&sock_path, methods::BOT_CLEAR_HISTORY, None).await;
+    assert_eq!(clear_val["cleared_count"], json!(2));
+    let hist_after = rpc_call_once(
+        &sock_path,
+        methods::BOT_HISTORY,
+        Some(json!({ "limit": 20 })),
+    )
+    .await;
+    assert!(hist_after["messages"].as_array().unwrap().is_empty());
+
+    // 4) 验证默认 0 监听端口基线与 $HOME/.claude 零改动
+    let info = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
+    assert_eq!(info["listening_tcp_ports"], json!(0));
+    assert_eq!(
+        claude_dir.exists(),
+        claude_existed_before,
+        "严禁新增或删除用户全局 ~/.claude"
+    );
+    if claude_existed_before {
+        let mtime_after = fs::metadata(&claude_dir).ok().and_then(|m| m.modified().ok());
+        assert_eq!(mtime_after, claude_mtime_before, "严禁修改用户全局 ~/.claude");
+    }
+
+    for wid in [wt1_id, wt2_id] {
+        let _ = rpc_call_once(
+            &sock_path,
+            methods::WORKTREE_ARCHIVE,
+            Some(json!({ "worktree_id": wid })),
+        )
+        .await;
+    }
     inst.shutdown().await;
 }
 

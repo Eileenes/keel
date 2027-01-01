@@ -21,6 +21,8 @@ use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
 use crate::agent_tracker::{self, AgentTracker, TrackerError, TrackerEvent};
+use crate::bot_engine::PersonalBotEngine;
+use crate::bot_memory::{self, BotMemoryStore};
 use crate::config::{self, ConfigError};
 use crate::extension_gateway::ExtensionGateway;
 use crate::process_monitor::{self, now_ms};
@@ -68,6 +70,8 @@ pub struct DaemonCore {
     pub watcher: Arc<WorktreeWatcher>,
     pub registry: ClientRegistry,
     pub extension_gateway: ExtensionGateway,
+    pub bot_memory: BotMemoryStore,
+    pub bot_engine: PersonalBotEngine,
     next_stream_id: Arc<AtomicU32>,
     queue_dispatch_lock: Arc<TokioMutex<()>>,
     checkpoint_lock: Arc<std::sync::Mutex<()>>,
@@ -76,9 +80,19 @@ pub struct DaemonCore {
 impl DaemonCore {
     /// 初始化守护进程核心上下文并启动内部事件转发循环
     pub fn new(socket_path: PathBuf, db_path: &Path) -> Result<Arc<Self>, CoreError> {
+        let bot_dir = bot_memory::resolve_bot_dir(None);
+        Self::new_with_bot_dir(socket_path, db_path, bot_dir)
+    }
+
+    /// 使用显式指定的 `bot_dir` 初始化守护进程核心上下文（用于 `--bot-dir` 与隔离测试）
+    pub fn new_with_bot_dir(
+        socket_path: PathBuf,
+        db_path: &Path,
+        bot_dir: PathBuf,
+    ) -> Result<Arc<Self>, CoreError> {
         let store = ReviewStore::open(db_path)?;
         let initial_stream_id = store.max_stream_id()?.saturating_add(1).max(1);
-        Self::with_store(socket_path, store, initial_stream_id)
+        Self::with_store_and_bot_dir(socket_path, store, initial_stream_id, bot_dir)
     }
 
     /// 使用指定的 `ReviewStore`（例如内存数据库用于测试）构造核心上下文
@@ -87,12 +101,25 @@ impl DaemonCore {
         store: ReviewStore,
         initial_stream_id: u32,
     ) -> Result<Arc<Self>, CoreError> {
+        let bot_dir = bot_memory::resolve_bot_dir(None);
+        Self::with_store_and_bot_dir(socket_path, store, initial_stream_id, bot_dir)
+    }
+
+    /// 使用指定的 `ReviewStore` 与 `bot_dir` 构造核心上下文
+    pub fn with_store_and_bot_dir(
+        socket_path: PathBuf,
+        store: ReviewStore,
+        initial_stream_id: u32,
+        bot_dir: PathBuf,
+    ) -> Result<Arc<Self>, CoreError> {
         let (pty_manager, mut pty_rx) = PtyManager::new();
         let (agent_tracker, mut tracker_rx) =
             AgentTracker::new(store.clone(), pty_manager.clone());
         let (watcher, mut watch_rx) = WorktreeWatcher::new()?;
         let registry = ClientRegistry::new();
         let extension_gateway = ExtensionGateway::new();
+        let bot_memory = BotMemoryStore::new(bot_dir);
+        let bot_engine = PersonalBotEngine::new(bot_memory.clone());
 
         // 若重启后仍有库中记录的活跃 worktree，恢复文件变更监听
         if let Ok(active_wts) = store.list_worktrees(None, false) {
@@ -113,6 +140,8 @@ impl DaemonCore {
             watcher,
             registry,
             extension_gateway,
+            bot_memory,
+            bot_engine,
             next_stream_id: Arc::new(AtomicU32::new(initial_stream_id.max(1))),
             queue_dispatch_lock: Arc::new(TokioMutex::new(())),
             checkpoint_lock: Arc::new(std::sync::Mutex::new(())),

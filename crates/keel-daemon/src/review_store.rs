@@ -9,10 +9,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keel_protocol::{
-    AgentKind, AgentState, AnnotationStatus, CheckpointTrigger, CostSource, CostSummary, DiffSide,
-    QueuedPromptItem, QueuedPromptStatus, RaceEntry, RaceGroup, RaceStatus, Repo,
-    ReviewAnnotation, Session, SessionCostUsage, TransportMode, VerifyStatus, Worktree,
-    WorktreeCheckpoint, WorktreeStatus,
+    AgentKind, AgentState, AnnotationStatus, BotMessage, BotMessageRole, BotToolCallRecord,
+    CheckpointTrigger, CostSource, CostSummary, DiffSide, QueuedPromptItem, QueuedPromptStatus,
+    RaceEntry, RaceGroup, RaceStatus, Repo, ReviewAnnotation, Session, SessionCostUsage,
+    TransportMode, VerifyStatus, Worktree, WorktreeCheckpoint, WorktreeStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -199,6 +199,15 @@ impl ReviewStore {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS bot_messages (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_worktree ON sessions(worktree_id);
             CREATE INDEX IF NOT EXISTS idx_session_costs_worktree ON session_costs(worktree_id);
@@ -206,6 +215,7 @@ impl ReviewStore {
             CREATE INDEX IF NOT EXISTS idx_race_groups_repo ON race_groups(repo_id);
             CREATE INDEX IF NOT EXISTS idx_prompt_queue_session_status_pos ON prompt_queue(session_id, status, position);
             CREATE INDEX IF NOT EXISTS idx_checkpoints_worktree_seq ON worktree_checkpoints(worktree_id, seq DESC);
+            CREATE INDEX IF NOT EXISTS idx_bot_messages_created ON bot_messages(created_at DESC);
             "#,
         )?;
 
@@ -1379,6 +1389,60 @@ impl ReviewStore {
             sampled_at: now_ms(),
         })
     }
+
+    // ==================== Personal Bot 对话历史持久化 CRUD ====================
+
+    /// 插入一条 Personal Bot 对话消息（含工具调用明细快照）
+    pub fn insert_bot_message(&self, msg: &BotMessage) -> Result<(), StoreError> {
+        let role_str = enum_to_db(&msg.role)?;
+        let tool_calls_json = serde_json::to_string(&msg.tool_calls)?;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        conn.execute(
+            "INSERT INTO bot_messages (id, role, content, source, tool_calls_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                msg.id,
+                role_str,
+                msg.content,
+                msg.source,
+                tool_calls_json,
+                msg.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按时间正序返回最近 `limit` 条 Personal Bot 对话历史
+    pub fn list_bot_messages(&self, limit: usize) -> Result<Vec<BotMessage>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped_limit = limit.min(1000) as i64;
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let mut stmt = conn.prepare(
+            "SELECT id, role, content, source, tool_calls_json, created_at
+             FROM (
+                 SELECT id, role, content, source, tool_calls_json, created_at, rowid AS seq
+                 FROM bot_messages
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1
+             )
+             ORDER BY created_at ASC, seq ASC",
+        )?;
+        let rows = stmt.query_map(params![capped_limit], extract_bot_message_tuple)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(row_to_bot_message(item?)?);
+        }
+        Ok(out)
+    }
+
+    /// 清空全部 Personal Bot 对话历史，返回被删除消息条数
+    pub fn clear_bot_messages(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().expect("SQLite 互斥锁已中毒");
+        let affected = conn.execute("DELETE FROM bot_messages", [])?;
+        Ok(affected)
+    }
 }
 
 /// 拼接发送给 Agent 的结构化代码审阅修复指令，并返回是否检测到基线漂移
@@ -1814,6 +1878,35 @@ fn row_to_checkpoint(t: CheckpointTuple) -> Result<WorktreeCheckpoint, StoreErro
     })
 }
 
+type BotMessageTuple = (String, String, String, String, String, i64);
+
+fn extract_bot_message_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMessageTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn row_to_bot_message(t: BotMessageTuple) -> Result<BotMessage, StoreError> {
+    let tool_calls: Vec<BotToolCallRecord> = if t.4.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&t.4)?
+    };
+    Ok(BotMessage {
+        id: t.0,
+        role: db_to_enum::<BotMessageRole>(&t.1)?,
+        content: t.2,
+        source: t.3,
+        tool_calls,
+        created_at: t.5,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,5 +2090,59 @@ mod tests {
         // 级联删除仓库后 session_costs 自动清理
         assert!(store.delete_repo(&repo.id).unwrap());
         assert!(store.list_session_costs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_bot_messages_crud_and_chronological_order() {
+        let store = ReviewStore::open_in_memory().expect("初始化内存库失败");
+        assert!(store.list_bot_messages(20).unwrap().is_empty());
+
+        let m1 = BotMessage {
+            id: "bm-1".to_string(),
+            role: BotMessageRole::User,
+            content: "第一条问题".to_string(),
+            source: "cli".to_string(),
+            tool_calls: Vec::new(),
+            created_at: 1000,
+        };
+        let m2 = BotMessage {
+            id: "bm-2".to_string(),
+            role: BotMessageRole::Assistant,
+            content: "第一条回复".to_string(),
+            source: "cli".to_string(),
+            tool_calls: vec![BotToolCallRecord {
+                id: "tc-1".to_string(),
+                tool_name: "list_repos".to_string(),
+                arguments_json: "{}".to_string(),
+                output_summary: "共 0 个仓库".to_string(),
+                success: true,
+                duration_ms: 3,
+            }],
+            created_at: 1000, // 同一毫秒插入验证 rowid 保序
+        };
+        let m3 = BotMessage {
+            id: "bm-3".to_string(),
+            role: BotMessageRole::User,
+            content: "第二条问题".to_string(),
+            source: "app".to_string(),
+            tool_calls: Vec::new(),
+            created_at: 2000,
+        };
+
+        store.insert_bot_message(&m1).unwrap();
+        store.insert_bot_message(&m2).unwrap();
+        store.insert_bot_message(&m3).unwrap();
+
+        let all = store.list_bot_messages(10).unwrap();
+        assert_eq!(all, vec![m1.clone(), m2.clone(), m3.clone()]);
+
+        // limit=2 返回最近两条且保持时间正序
+        let recent2 = store.list_bot_messages(2).unwrap();
+        assert_eq!(recent2, vec![m2, m3]);
+
+        // 清空历史
+        let cleared = store.clear_bot_messages().unwrap();
+        assert_eq!(cleared, 3);
+        assert!(store.list_bot_messages(10).unwrap().is_empty());
     }
 }

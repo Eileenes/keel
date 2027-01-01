@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 全部 50 个控制面方法的分发路由与参数/响应精确契约实现
+//! JSON-RPC 2.0 全部 57 个控制面方法的分发路由与参数/响应精确契约实现
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,14 +7,17 @@ use keel_protocol::rpc::{
     error_codes, events, methods, JSONRPC_VERSION, RpcError, RpcRequest, RpcResponse,
 };
 use keel_protocol::{
-    AgentKind, AnnotationStatus, CheckpointTrigger, CiCheckItem, ConflictRadarReport,
-    DesignContextPayload, DesignDispatchResult, DiffSide, FeedCiResult, PermissionDecision,
-    ProcessMetrics, ReviewAnnotation, Session, SessionCostUsage, SyncStrategy, Worktree,
-    WorktreeStatus,
+    AgentKind, AnnotationStatus, BotBrainConfig, BotBrainProviderKind, CheckpointTrigger,
+    CiCheckItem, ConflictRadarReport, DesignContextPayload, DesignDispatchResult, DiffSide,
+    FeedCiResult, PermissionDecision, ProcessMetrics, ReviewAnnotation, Session, SessionCostUsage,
+    SyncStrategy, Worktree, WorktreeStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::bot_engine::BotEngineError;
+use crate::bot_memory::BotMemoryError;
 
 use crate::config;
 use crate::core::{CoreError, DaemonCore};
@@ -1381,6 +1384,115 @@ async fn handle_method(
             Ok((serde_json::json!({ "deleted": deleted }), None))
         }
 
+        // ==================== Personal Bot 持久身份、分层记忆与总控大脑 ====================
+        methods::BOT_CHAT => {
+            #[derive(Deserialize)]
+            struct Params {
+                message: String,
+                #[serde(default)]
+                source: Option<String>,
+                #[serde(default)]
+                provider_override: Option<BotBrainProviderKind>,
+                #[serde(default)]
+                runtime_api_key: Option<String>,
+            }
+            let p: Params = parse_params(params)?;
+            let result = core
+                .bot_engine
+                .chat(
+                    core,
+                    race_mgr,
+                    &p.message,
+                    p.source.as_deref().unwrap_or("app"),
+                    p.provider_override,
+                    p.runtime_api_key.as_deref(),
+                )
+                .await
+                .map_err(bot_engine_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(result).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::BOT_HISTORY => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                limit: Option<usize>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let messages = core
+                .store
+                .list_bot_messages(p.limit.unwrap_or(50))
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "messages": messages }), None))
+        }
+        methods::BOT_CLEAR_HISTORY => {
+            let cleared_count = core
+                .store
+                .clear_bot_messages()
+                .map_err(|e| internal_err(e.to_string()))?;
+            Ok((serde_json::json!({ "cleared_count": cleared_count }), None))
+        }
+        methods::BOT_GET_MEMORY => {
+            let docs = core
+                .bot_memory
+                .get_memory()
+                .map_err(bot_memory_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(docs).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::BOT_UPDATE_MEMORY => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Params {
+                soul_md: Option<String>,
+                memory_md: Option<String>,
+                #[serde(alias = "append_entry")]
+                append_memory: Option<String>,
+            }
+            let p: Params = parse_optional_params(params)?;
+            let docs = core
+                .bot_memory
+                .update_memory(
+                    p.soul_md.as_deref(),
+                    p.memory_md.as_deref(),
+                    p.append_memory.as_deref(),
+                )
+                .map_err(bot_memory_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(docs).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::BOT_GET_CONFIG => {
+            let cfg = core
+                .bot_memory
+                .get_config()
+                .map_err(bot_memory_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(cfg).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+        methods::BOT_SET_CONFIG => {
+            let cfg_val = match params.get("config") {
+                Some(inner) if !inner.is_null() => inner.clone(),
+                _ => params,
+            };
+            let cfg: BotBrainConfig = parse_params(cfg_val)?;
+            let saved = core
+                .bot_memory
+                .set_config(&cfg)
+                .map_err(bot_memory_err_to_rpc)?;
+            Ok((
+                serde_json::to_value(saved).map_err(|e| internal_err(e.to_string()))?,
+                None,
+            ))
+        }
+
         other => Err(RpcError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("未注册的 RPC 方法: {other}"),
@@ -1447,6 +1559,22 @@ fn core_err_to_rpc(err: CoreError) -> RpcError {
         | CoreError::Tracker(crate::agent_tracker::TrackerError::PermissionNotFound(s)) => {
             not_found_err(s)
         }
+        other => internal_err(other.to_string()),
+    }
+}
+
+fn bot_memory_err_to_rpc(err: BotMemoryError) -> RpcError {
+    match err {
+        BotMemoryError::Invalid(m) => invalid_params_err(m),
+        other => internal_err(other.to_string()),
+    }
+}
+
+fn bot_engine_err_to_rpc(err: BotEngineError) -> RpcError {
+    match err {
+        BotEngineError::Invalid(m) => invalid_params_err(m),
+        BotEngineError::Memory(e) => bot_memory_err_to_rpc(e),
+        BotEngineError::Core(e) => core_err_to_rpc(e),
         other => internal_err(other.to_string()),
     }
 }

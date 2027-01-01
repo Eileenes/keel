@@ -97,6 +97,15 @@ pub mod methods {
     pub const CHECKPOINT_DIFF: &str = "checkpoint.diff";
     pub const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
     pub const CHECKPOINT_DELETE: &str = "checkpoint.delete";
+
+    // Personal Bot 持久身份、分层记忆与总控大脑协调
+    pub const BOT_CHAT: &str = "bot.chat";
+    pub const BOT_HISTORY: &str = "bot.history";
+    pub const BOT_CLEAR_HISTORY: &str = "bot.clear_history";
+    pub const BOT_GET_MEMORY: &str = "bot.get_memory";
+    pub const BOT_UPDATE_MEMORY: &str = "bot.update_memory";
+    pub const BOT_GET_CONFIG: &str = "bot.get_config";
+    pub const BOT_SET_CONFIG: &str = "bot.set_config";
 }
 
 /// Keel 服务端主动向客户端推送的事件通知常量
@@ -123,6 +132,8 @@ pub mod events {
     pub const COST_UPDATED: &str = "event.cost_updated";
     /// Chrome Design Mode 选中元素上下文回传通知
     pub const DESIGN_CONTEXT_RECEIVED: &str = "event.design_context_received";
+    /// Personal Bot 新增对话消息推送
+    pub const BOT_MESSAGE: &str = "event.bot_message";
 }
 
 /// JSON-RPC 2.0 请求/响应关联 ID（支持整数或字符串）
@@ -345,8 +356,15 @@ mod tests {
             methods::CHECKPOINT_DIFF,
             methods::CHECKPOINT_RESTORE,
             methods::CHECKPOINT_DELETE,
+            methods::BOT_CHAT,
+            methods::BOT_HISTORY,
+            methods::BOT_CLEAR_HISTORY,
+            methods::BOT_GET_MEMORY,
+            methods::BOT_UPDATE_MEMORY,
+            methods::BOT_GET_CONFIG,
+            methods::BOT_SET_CONFIG,
         ];
-        assert_eq!(all_methods.len(), 50);
+        assert_eq!(all_methods.len(), 57);
         for m in all_methods {
             assert!(m.contains('.'));
         }
@@ -363,8 +381,9 @@ mod tests {
             events::CHECKPOINT_CREATED,
             events::COST_UPDATED,
             events::DESIGN_CONTEXT_RECEIVED,
+            events::BOT_MESSAGE,
         ];
-        assert_eq!(all_events.len(), 11);
+        assert_eq!(all_events.len(), 12);
         for e in all_events {
             assert!(e.starts_with("event."));
         }

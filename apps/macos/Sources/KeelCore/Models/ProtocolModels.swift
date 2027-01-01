@@ -1771,6 +1771,14 @@ public enum RpcConstants {
         public static let checkpointDiff = "checkpoint.diff"
         public static let checkpointRestore = "checkpoint.restore"
         public static let checkpointDelete = "checkpoint.delete"
+
+        public static let botChat = "bot.chat"
+        public static let botHistory = "bot.history"
+        public static let botClearHistory = "bot.clear_history"
+        public static let botGetMemory = "bot.get_memory"
+        public static let botUpdateMemory = "bot.update_memory"
+        public static let botGetConfig = "bot.get_config"
+        public static let botSetConfig = "bot.set_config"
     }
 
     /// Keel 服务端主动推送事件常量（与 Rust `rpc::events` 一一对应）
@@ -1786,6 +1794,7 @@ public enum RpcConstants {
         public static let checkpointCreated = "event.checkpoint_created"
         public static let costUpdated = "event.cost_updated"
         public static let designContextReceived = "event.design_context_received"
+        public static let botMessage = "event.bot_message"
     }
 }
 

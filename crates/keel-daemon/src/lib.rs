@@ -1,6 +1,8 @@
 //! Keel 核心守护进程与控制面库
 
 pub mod agent_tracker;
+pub mod bot_engine;
+pub mod bot_memory;
 pub mod config;
 pub mod core;
 pub mod cost_tracker;
@@ -52,6 +54,11 @@ pub fn default_db_path() -> PathBuf {
     default_keel_dir().join("keel.db")
 }
 
+/// 默认 Personal Bot 身份与分层记忆目录（`~/Library/Application Support/Keel/bot`）
+pub fn default_bot_dir() -> PathBuf {
+    default_keel_dir().join("bot")
+}
+
 /// 根据 socket 路径推导关联的 PID 锁文件路径
 pub fn pid_lock_path_for_socket(socket_path: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.pid", socket_path.display()))
@@ -79,10 +86,21 @@ pub fn start_daemon_instance(
     db_path: &std::path::Path,
     sample_interval_ms: u64,
 ) -> Result<DaemonInstanceHandle, CoreError> {
+    start_daemon_instance_with_bot_dir(socket_path, db_path, sample_interval_ms, None)
+}
+
+/// 启动完整的 Keel Daemon 控制面实例（支持显式指定 Personal Bot 记忆目录以实现测试隔离）
+pub fn start_daemon_instance_with_bot_dir(
+    socket_path: PathBuf,
+    db_path: &std::path::Path,
+    sample_interval_ms: u64,
+    bot_dir: Option<PathBuf>,
+) -> Result<DaemonInstanceHandle, CoreError> {
     let listener = bind_uds_listener(&socket_path).map_err(|e| {
         CoreError::Worktree(crate::worktree_engine::WorktreeError::Io(e))
     })?;
-    let core = DaemonCore::new(socket_path.clone(), db_path)?;
+    let resolved_bot_dir = crate::bot_memory::resolve_bot_dir(bot_dir.as_deref());
+    let core = DaemonCore::new_with_bot_dir(socket_path.clone(), db_path, resolved_bot_dir)?;
     let race_mgr = Arc::new(RaceManager::new(Arc::clone(&core)));
     let dispatcher = build_uds_dispatcher(Arc::clone(&core), Arc::clone(&race_mgr));
 
