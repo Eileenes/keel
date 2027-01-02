@@ -1,4 +1,4 @@
-// Diff 审阅与时光机主视图（统一深海黑曜石设计系统，清爽去多余小标签）
+// Diff 审阅与时光机主视图（对标 Orca 纯中性炭黑 + 白底黑字主按钮，零多余视觉杂音）
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Camera,
@@ -120,7 +120,7 @@ function getFileStatusBadge(status: string): { label: string; cls: string } {
     case 'deleted':
       return { label: 'D', cls: 'text-rose-400' };
     case 'renamed':
-      return { label: 'R', cls: 'text-sky-400' };
+      return { label: 'R', cls: 'text-zinc-300' };
     default:
       return { label: 'M', cls: 'text-amber-400' };
   }
@@ -672,39 +672,39 @@ export function DiffViewer({
 
   if (activeWorktrees.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center text-xs text-[#647084]">
+      <div className="flex h-full items-center justify-center text-xs text-zinc-500">
         当前暂无活跃 Worktree 可供审阅
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#0b0d12]">
-      {/* 统一 40px 视图顶栏 */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-[#0f1219] px-4">
+    <div className="flex h-full flex-col overflow-hidden bg-[#0d0d0f]">
+      {/* 极简 38px 视图顶栏 */}
+      <div className="flex h-[38px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-[#121214] px-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <select
             value={effectiveWorktreeId}
             onChange={(e) => onSelectWorktree(e.target.value)}
-            className="keel-input max-w-[260px] truncate font-mono"
+            className="keel-input h-7 max-w-[260px] truncate font-mono text-[11.5px]"
           >
             {activeWorktrees.map((item) => (
               <option
                 key={item.worktree.id}
                 value={item.worktree.id}
-                className="bg-[#141821]"
+                className="bg-[#161619]"
               >
                 {item.worktree.name}
               </option>
             ))}
           </select>
 
-          <span className="hidden font-mono text-[11px] text-[#647084] md:inline">
+          <span className="hidden font-mono text-[11px] text-zinc-500 md:inline">
             {shortHash(currentHead)}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <div className="keel-seg">
             <button
               type="button"
@@ -727,7 +727,7 @@ export function DiffViewer({
           <button
             type="button"
             onClick={() => setCommitModalOpen(true)}
-            className="keel-btn-ghost text-[11.5px]"
+            className="keel-btn-ghost h-7 text-[11.5px]"
           >
             <GitCommitHorizontal className="h-3.5 w-3.5" />
             Commit
@@ -736,7 +736,7 @@ export function DiffViewer({
           <button
             type="button"
             onClick={handleOpenPrModal}
-            className="keel-btn-ghost text-[11.5px]"
+            className="keel-btn-ghost h-7 text-[11.5px]"
           >
             <GitPullRequest className="h-3.5 w-3.5" />
             PR
@@ -747,7 +747,7 @@ export function DiffViewer({
               href={createdPr.pr_url}
               target="_blank"
               rel="noreferrer"
-              className="keel-btn-ghost font-mono text-[11px] text-sky-300"
+              className="keel-btn-ghost h-7 font-mono text-[11px] text-zinc-200"
             >
               <span>打开 PR</span>
               <ExternalLink className="h-3 w-3" />
@@ -758,7 +758,7 @@ export function DiffViewer({
             type="button"
             onClick={() => void handleCheckPrCi(true)}
             disabled={checkingCi}
-            className="keel-btn-ghost text-[11.5px]"
+            className="keel-btn-ghost h-7 text-[11.5px]"
           >
             <RefreshCw className={`h-3 w-3 ${checkingCi ? 'animate-spin' : ''}`} />
             <span>CI</span>
@@ -774,7 +774,7 @@ export function DiffViewer({
               type="button"
               onClick={() => void handleFeedCiToAgent()}
               disabled={feedingCi}
-              className="keel-btn-danger h-[28px] text-[11.5px]"
+              className="keel-btn-danger h-7 text-[11.5px]"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
               {feedingCi ? '回灌中...' : '回灌失败 CI'}
@@ -790,7 +790,7 @@ export function DiffViewer({
               )
             }
             title="聚焦终端"
-            className="keel-btn-ghost h-[28px] w-[28px] p-0"
+            className="keel-btn-ghost h-7 w-7 p-0"
           >
             <Terminal className="h-3.5 w-3.5" />
           </button>
@@ -800,16 +800,16 @@ export function DiffViewer({
             onClick={() => void loadDiffAndReview(effectiveWorktreeId)}
             disabled={loading}
             title="刷新 Diff"
-            className="keel-btn-ghost h-[28px] w-[28px] p-0"
+            className="keel-btn-ghost h-7 w-7 p-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
 
-          {/* 唯一主按钮：统一深海蓝 */}
+          {/* 唯一高对比纯白底黑字主按钮 */}
           <button
             type="button"
             onClick={() => setDrawerOpen(true)}
-            className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
+            className="keel-btn-primary ml-1 h-7 px-2.5 text-[11.5px]"
           >
             <Send className="h-3 w-3" />
             <span>
@@ -821,9 +821,9 @@ export function DiffViewer({
 
       {/* 可展开的 CI 检查条 */}
       {ciPanelOpen && prChecks && (
-        <div className="border-b border-white/[0.065] bg-[#0c0f15] px-4 py-2.5">
+        <div className="border-b border-white/[0.065] bg-[#101013] px-4 py-2.5">
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-[#dce4f0]">{prChecks.summary}</span>
+            <span className="font-medium text-zinc-200">{prChecks.summary}</span>
             <button
               type="button"
               onClick={() => setCiPanelOpen(false)}
@@ -854,7 +854,7 @@ export function DiffViewer({
                     ) : (
                       <Clock3 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                     )}
-                    <span className="truncate font-mono text-[11px] text-[#dce4f0]">
+                    <span className="truncate font-mono text-[11px] text-zinc-200">
                       {item.name}
                     </span>
                   </div>
@@ -865,18 +865,18 @@ export function DiffViewer({
         </div>
       )}
 
-      {/* 极简时光机丝带（去彩色圆点堆砌，纯文字切换） */}
-      <section className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0c0f15] px-4">
+      {/* 极简时光机快照条 */}
+      <section className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0f0f12] px-4">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-[11.5px]">
-          <History className="mr-1 h-3.5 w-3.5 shrink-0 text-[#647084]" />
+          <History className="mr-1 h-3.5 w-3.5 shrink-0 text-zinc-500" />
 
           <button
             type="button"
             onClick={() => setSelectedCheckpointId(null)}
             className={`shrink-0 rounded-md px-2 py-0.5 transition ${
               selectedCheckpointId === null
-                ? 'bg-sky-500/[0.14] font-medium text-sky-200'
-                : 'text-[#7e8a9e] hover:bg-white/[0.05] hover:text-[#e6ecf5]'
+                ? 'bg-white/[0.1] font-medium text-zinc-100'
+                : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
             }`}
           >
             当前工作区
@@ -889,8 +889,8 @@ export function DiffViewer({
                 key={cp.id}
                 className={`group inline-flex shrink-0 items-center rounded-md pr-0.5 transition ${
                   isSelected
-                    ? 'bg-sky-500/[0.14] text-sky-200'
-                    : 'text-[#7e8a9e] hover:bg-white/[0.05] hover:text-[#e6ecf5]'
+                    ? 'bg-white/[0.1] text-zinc-100'
+                    : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
                 }`}
               >
                 <button
@@ -901,14 +901,14 @@ export function DiffViewer({
                   title={`${cp.snapshot_ref} · ${formatRelativeTime(cp.created_at)}`}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 text-left"
                 >
-                  <span className="font-mono text-[11px] opacity-80">#{cp.seq}</span>
+                  <span className="font-mono text-[11px] opacity-75">#{cp.seq}</span>
                   <span className="max-w-[160px] truncate">{cp.label}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDeleteCheckpoint(cp)}
                   title={`删除快照 #${cp.seq}`}
-                  className="rounded p-0.5 text-[#5b6578] opacity-0 transition hover:text-rose-300 group-hover:opacity-100"
+                  className="rounded p-0.5 text-zinc-600 opacity-0 transition hover:text-rose-300 group-hover:opacity-100"
                 >
                   <Trash2 className="h-2.5 w-2.5" />
                 </button>
@@ -924,7 +924,7 @@ export function DiffViewer({
                 <button
                   type="button"
                   onClick={() => setCheckpointCompareMode('vs_working')}
-                  className={`keel-seg-btn h-[22px] px-2 text-[10.5px] ${
+                  className={`keel-seg-btn h-[20px] px-2 text-[10.5px] ${
                     checkpointCompareMode === 'vs_working' ? 'keel-seg-btn-active' : ''
                   }`}
                 >
@@ -933,7 +933,7 @@ export function DiffViewer({
                 <button
                   type="button"
                   onClick={() => setCheckpointCompareMode('vs_base')}
-                  className={`keel-seg-btn h-[22px] px-2 text-[10.5px] ${
+                  className={`keel-seg-btn h-[20px] px-2 text-[10.5px] ${
                     checkpointCompareMode === 'vs_base' ? 'keel-seg-btn-active' : ''
                   }`}
                 >
@@ -944,7 +944,7 @@ export function DiffViewer({
                 type="button"
                 onClick={() => setRestoreConfirmTarget(selectedCheckpoint)}
                 disabled={restoringCheckpoint}
-                className="keel-btn-secondary h-[24px] px-2 text-[11px]"
+                className="keel-btn-secondary h-[22px] px-2 text-[11px]"
               >
                 <RotateCcw className="h-3 w-3" />
                 回滚 #{selectedCheckpoint.seq}
@@ -963,12 +963,12 @@ export function DiffViewer({
                 value={checkpointLabelInput}
                 onChange={(e) => setCheckpointLabelInput(e.target.value)}
                 placeholder="快照标签..."
-                className="keel-input h-[24px] w-36 text-[11px]"
+                className="keel-input h-[22px] w-36 text-[11px]"
               />
               <button
                 type="submit"
                 disabled={creatingCheckpoint}
-                className="keel-btn-primary h-[24px] px-2 text-[11px]"
+                className="keel-btn-primary h-[22px] px-2 text-[11px]"
               >
                 保存
               </button>
@@ -987,7 +987,7 @@ export function DiffViewer({
             <button
               type="button"
               onClick={() => setCheckpointLabelInputOpen(true)}
-              className="keel-btn-ghost h-[24px] px-2 text-[11px]"
+              className="keel-btn-ghost h-[22px] px-2 text-[11px]"
             >
               <Camera className="h-3 w-3" />
               打快照
@@ -998,8 +998,8 @@ export function DiffViewer({
 
       {/* 主区域：左侧纯净变更文件树 + 右侧代码 Diff 画布 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <aside className="flex w-[228px] shrink-0 flex-col border-r border-white/[0.065] bg-[#0f1219]">
-          <div className="flex items-center justify-between border-b border-white/[0.055] px-3 py-2 text-[11px] text-[#6d788b]">
+        <aside className="flex w-[224px] shrink-0 flex-col border-r border-white/[0.065] bg-[#121214]">
+          <div className="flex items-center justify-between border-b border-white/[0.055] px-3 py-2 text-[11px] text-zinc-500">
             <span>
               {selectedCheckpoint
                 ? `快照 #${selectedCheckpoint.seq}`
@@ -1028,8 +1028,8 @@ export function DiffViewer({
                   }}
                   className={`flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition ${
                     isSelected
-                      ? 'bg-sky-500/[0.12] text-white'
-                      : 'text-[#9aa5b6] hover:bg-white/[0.045] hover:text-[#e6ecf5]'
+                      ? 'bg-white/[0.085] text-white'
+                      : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                   }`}
                 >
                   <span className={`mt-0.5 shrink-0 font-mono text-[10.5px] font-bold ${badge.cls}`}>
@@ -1048,7 +1048,7 @@ export function DiffViewer({
                       )}
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-1 font-mono text-[10px]">
-                      <span className="truncate text-[#525d70]">{dirPart || './'}</span>
+                      <span className="truncate text-zinc-600">{dirPart || './'}</span>
                       <span className="shrink-0 space-x-1">
                         <span className="text-emerald-400/85">+{file.additions}</span>
                         <span className="text-rose-400/85">-{file.deletions}</span>
@@ -1062,9 +1062,9 @@ export function DiffViewer({
         </aside>
 
         {/* 右侧代码 Diff 画布 */}
-        <main className="min-w-0 flex-1 overflow-auto bg-[#0b0d12]">
+        <main className="min-w-0 flex-1 overflow-auto bg-[#0d0d0f]">
           {!currentFile ? (
-            <div className="flex h-full items-center justify-center text-xs text-[#647084]">
+            <div className="flex h-full items-center justify-center text-xs text-zinc-500">
               {selectedCheckpoint
                 ? loadingCheckpointDiff
                   ? '正在对比轮次快照差异...'
@@ -1073,14 +1073,14 @@ export function DiffViewer({
             </div>
           ) : (
             <div className="pb-16">
-              <div className="sticky top-0 z-10 flex items-center justify-between border-b border-white/[0.06] bg-[#0f1219]/95 px-4 py-2 backdrop-blur">
-                <span className="font-mono text-[12px] text-[#dce4f0]">
+              <div className="sticky top-0 z-10 flex items-center justify-between border-b border-white/[0.06] bg-[#121214]/95 px-4 py-2 backdrop-blur">
+                <span className="font-mono text-[12px] text-zinc-200">
                   {currentFile.path}
                 </span>
                 <div className="flex items-center gap-3 font-mono text-[11px]">
                   <span className="text-emerald-400">+{currentFile.additions}</span>
                   <span className="text-rose-400">-{currentFile.deletions}</span>
-                  <span className="hidden font-sans text-[#5b6578] sm:inline">
+                  <span className="hidden font-sans text-zinc-600 sm:inline">
                     {selectedCheckpoint
                       ? `历史快照只读预览 (#${selectedCheckpoint.seq})`
                       : '点击行号可添加批注'}
@@ -1089,14 +1089,14 @@ export function DiffViewer({
               </div>
 
               {currentFile.is_binary ? (
-                <div className="p-8 text-center text-xs text-[#647084]">
+                <div className="p-8 text-center text-xs text-zinc-500">
                   二进制文件变更
                 </div>
               ) : (
                 <div>
                   {currentFile.hunks.map((hunk, hunkIdx) => (
                     <div key={`${hunk.header}-${hunkIdx}`}>
-                      <div className="border-y border-white/[0.05] bg-[#121722] px-4 py-1 font-mono text-[11px] text-sky-300/75">
+                      <div className="border-y border-white/[0.05] bg-[#141417] px-4 py-1 font-mono text-[11px] text-zinc-400">
                         {hunk.header}
                       </div>
 
@@ -1111,7 +1111,7 @@ export function DiffViewer({
                             const anchored = getAnnotationsAnchoredAt(side, targetLineNo);
 
                             const rowBg = selected
-                              ? 'bg-sky-500/[0.16]'
+                              ? 'bg-white/[0.09]'
                               : line.kind === 'add'
                                 ? 'bg-emerald-500/[0.075] hover:bg-emerald-500/[0.12]'
                                 : line.kind === 'del'
@@ -1125,7 +1125,7 @@ export function DiffViewer({
                                 ? 'text-emerald-400'
                                 : line.kind === 'del'
                                   ? 'text-rose-400'
-                                  : 'text-[#394254]';
+                                  : 'text-zinc-700';
 
                             return (
                               <Fragment key={anchorKey}>
@@ -1141,22 +1141,22 @@ export function DiffViewer({
                                   }
                                   className={`group flex cursor-pointer select-text items-stretch border-l-2 ${
                                     selected
-                                      ? 'border-sky-400'
+                                      ? 'border-zinc-200'
                                       : anchored.length > 0
                                         ? 'border-rose-400/75'
                                         : 'border-transparent'
                                   } ${rowBg}`}
                                 >
-                                  <span className="w-11 shrink-0 select-none border-r border-white/[0.045] px-2 text-right text-[11px] text-[#4b5568]">
+                                  <span className="w-11 shrink-0 select-none border-r border-white/[0.045] px-2 text-right text-[11px] text-zinc-600">
                                     {line.old_line ?? ''}
                                   </span>
-                                  <span className="w-11 shrink-0 select-none border-r border-white/[0.045] px-2 text-right text-[11px] text-[#5e6a7e]">
+                                  <span className="w-11 shrink-0 select-none border-r border-white/[0.045] px-2 text-right text-[11px] text-zinc-500">
                                     {line.new_line ?? ''}
                                   </span>
                                   <span className={`w-6 shrink-0 select-none text-center ${prefixColor}`}>
                                     {prefix}
                                   </span>
-                                  <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-4 text-[#dce4f0]">
+                                  <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-4 text-zinc-200">
                                     {line.content || ' '}
                                   </pre>
                                 </div>
@@ -1215,21 +1215,21 @@ export function DiffViewer({
                                     }
                                     className={`flex min-w-0 cursor-pointer ${
                                       leftSelected
-                                        ? 'bg-sky-500/[0.16]'
+                                        ? 'bg-white/[0.09]'
                                         : left?.kind === 'del'
                                           ? 'bg-rose-500/[0.08]'
                                           : left
                                             ? 'hover:bg-white/[0.025]'
-                                            : 'bg-[#0e1118]'
+                                            : 'bg-[#101013]'
                                     }`}
                                   >
-                                    <span className="w-10 shrink-0 select-none border-r border-white/[0.045] px-1.5 text-right text-[11px] text-[#4b5568]">
+                                    <span className="w-10 shrink-0 select-none border-r border-white/[0.045] px-1.5 text-right text-[11px] text-zinc-600">
                                       {left?.old_line ?? ''}
                                     </span>
                                     <span className="w-5 shrink-0 select-none text-center text-rose-400">
                                       {left?.kind === 'del' ? '-' : ''}
                                     </span>
-                                    <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2 text-[#cbd5e1]">
+                                    <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2 text-zinc-300">
                                       {left ? left.content || ' ' : ''}
                                     </pre>
                                   </div>
@@ -1241,21 +1241,21 @@ export function DiffViewer({
                                     }
                                     className={`flex min-w-0 cursor-pointer ${
                                       rightSelected
-                                        ? 'bg-sky-500/[0.16]'
+                                        ? 'bg-white/[0.09]'
                                         : right?.kind === 'add'
                                           ? 'bg-emerald-500/[0.075]'
                                           : right
                                             ? 'hover:bg-white/[0.025]'
-                                            : 'bg-[#0e1118]'
+                                            : 'bg-[#101013]'
                                     }`}
                                   >
-                                    <span className="w-10 shrink-0 select-none border-r border-white/[0.045] px-1.5 text-right text-[11px] text-[#5e6a7e]">
+                                    <span className="w-10 shrink-0 select-none border-r border-white/[0.045] px-1.5 text-right text-[11px] text-zinc-500">
                                       {right?.new_line ?? ''}
                                     </span>
                                     <span className="w-5 shrink-0 select-none text-center text-emerald-400">
                                       {right?.kind === 'add' ? '+' : ''}
                                     </span>
-                                    <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2 text-[#dce4f0]">
+                                    <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2 text-zinc-200">
                                       {right ? right.content || ' ' : ''}
                                     </pre>
                                   </div>
@@ -1321,10 +1321,10 @@ export function DiffViewer({
           <form
             onSubmit={(e) => void handleSubmitCommit(e)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-xl border border-white/[0.1] bg-[#141821] p-5 shadow-2xl"
+            className="w-full max-w-md rounded-xl border border-white/[0.1] bg-[#161619] p-5 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-[#f1f5f9]">
+              <span className="text-sm font-semibold text-zinc-100">
                 提交 Commit（{currentWorktreeItem?.worktree.branch}）
               </span>
               <button
@@ -1345,12 +1345,12 @@ export function DiffViewer({
                 placeholder="输入 Commit Message..."
                 className="keel-input w-full"
               />
-              <label className="flex items-center gap-2 text-xs text-[#9aa5b6]">
+              <label className="flex items-center gap-2 text-xs text-zinc-400">
                 <input
                   type="checkbox"
                   checked={commitStageAll}
                   onChange={(e) => setCommitStageAll(e.target.checked)}
-                  className="accent-sky-500"
+                  className="accent-zinc-200"
                 />
                 暂存所有未跟踪与工作区改动（git add -A）
               </label>
@@ -1384,10 +1384,10 @@ export function DiffViewer({
           <form
             onSubmit={(e) => void handleSubmitCreatePr(e)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#141821] p-5 shadow-2xl"
+            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#161619] p-5 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-[#f1f5f9]">
+              <span className="text-sm font-semibold text-zinc-100">
                 创建 GitHub Pull Request
               </span>
               <button
@@ -1398,7 +1398,7 @@ export function DiffViewer({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mt-1 font-mono text-[11px] text-[#647084]">
+            <p className="mt-1 font-mono text-[11px] text-zinc-500">
               {currentWorktreeItem?.worktree.branch} → {currentWorktreeItem?.worktree.base_ref}
             </p>
             <div className="mt-4 space-y-3">
@@ -1417,13 +1417,13 @@ export function DiffViewer({
                 placeholder="PR 说明（可选）"
                 className="keel-textarea w-full"
               />
-              <div className="flex flex-col gap-2 text-xs text-[#9aa5b6]">
+              <div className="flex flex-col gap-2 text-xs text-zinc-400">
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
                     checked={prDraft}
                     onChange={(e) => setPrDraft(e.target.checked)}
-                    className="accent-sky-500"
+                    className="accent-zinc-200"
                   />
                   以 Draft 草稿 PR 创建
                 </label>
@@ -1432,7 +1432,7 @@ export function DiffViewer({
                     type="checkbox"
                     checked={prPushFirst}
                     onChange={(e) => setPrPushFirst(e.target.checked)}
-                    className="accent-sky-500"
+                    className="accent-zinc-200"
                   />
                   先安全推送分支（--force-with-lease）
                 </label>
@@ -1462,10 +1462,10 @@ export function DiffViewer({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-xl border border-white/[0.1] bg-[#141821] p-5 shadow-2xl"
+            className="w-full max-w-md rounded-xl border border-white/[0.1] bg-[#161619] p-5 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-[#f1f5f9]">
+              <span className="text-sm font-semibold text-zinc-100">
                 确认回滚到快照 #{restoreConfirmTarget.seq}
               </span>
               <button
@@ -1476,10 +1476,10 @@ export function DiffViewer({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="mt-3 rounded-md border border-white/[0.07] bg-[#0c0f15] px-3 py-2 text-xs text-[#cbd5e1]">
+            <div className="mt-3 rounded-md border border-white/[0.07] bg-[#0e0e11] px-3 py-2 text-xs text-zinc-200">
               #{restoreConfirmTarget.seq} · {restoreConfirmTarget.label}
             </div>
-            <p className="mt-3 text-xs leading-relaxed text-[#8f9bb0]">
+            <p className="mt-3 text-xs leading-relaxed text-zinc-400">
               回滚前会自动生成一份「回滚前备份」快照支持双向恢复，不会改动 git log 或误删 .gitignore 目录。
             </p>
             <div className="mt-5 flex justify-end gap-2">

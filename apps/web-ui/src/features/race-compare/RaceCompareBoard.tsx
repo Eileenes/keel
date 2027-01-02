@@ -1,4 +1,4 @@
-// 多 Agent 赛马比稿评审台（统一深海黑曜石设计系统，去掉冗余小标签，强化对比清晰度）
+// 多 Agent 赛马评审台（对标 Mira 1px 细线等分网格 + Orca 纯白主按钮，极简去框）
 import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -119,9 +119,9 @@ export function RaceCompareBoard({
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#0b0d12]">
-      {/* 统一 40px 视图顶栏 */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#0f1219] px-4">
+    <div className="flex h-full flex-col overflow-hidden bg-[#0d0d0f]">
+      {/* 极简 38px 视图顶栏 */}
+      <div className="flex h-[38px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#121214] px-4">
         <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
           <div className="keel-seg">
             {races.map((race) => (
@@ -149,7 +149,7 @@ export function RaceCompareBoard({
               type="button"
               disabled={verifyingKey === `${currentRace.id}__all`}
               onClick={() => void handleRunVerify(currentRace.id)}
-              className="keel-btn-secondary h-[28px] text-[11.5px]"
+              className="keel-btn-ghost h-7 text-[11.5px]"
             >
               <Play className="h-3 w-3" />
               全组重跑门禁
@@ -160,14 +160,14 @@ export function RaceCompareBoard({
             onClick={onRefresh}
             disabled={loading}
             title="刷新"
-            className="keel-btn-ghost h-[28px] w-[28px] p-0"
+            className="keel-btn-ghost h-7 w-7 p-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
             type="button"
             onClick={() => setLauncherOpen(true)}
-            className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
+            className="keel-btn-primary h-7 px-2.5 text-[11.5px]"
           >
             <Plus className="h-3.5 w-3.5" />
             发起赛马
@@ -175,12 +175,12 @@ export function RaceCompareBoard({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         {!currentRace ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-white/[0.08] p-10 text-center">
-            <Trophy className="h-7 w-7 text-[#5b6578]" />
-            <div className="text-sm font-medium text-[#dce4f0]">尚未发起多 Agent 赛马</div>
-            <p className="max-w-md text-xs text-[#6d788b]">
+          <div className="mx-auto flex h-full max-w-3xl flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-white/[0.08] p-10 text-center">
+            <Trophy className="h-7 w-7 text-zinc-600" />
+            <div className="text-sm font-medium text-zinc-200">尚未发起多 Agent 赛马</div>
+            <p className="max-w-md text-xs text-zinc-500">
               输入同一份开发任务，让多个 Agent 在隔离 Worktree 中并行实现并自动运行验收门禁。
             </p>
             <button
@@ -193,12 +193,12 @@ export function RaceCompareBoard({
             </button>
           </div>
         ) : (
-          <div className="space-y-4">
-            {/* 极简任务规格摘要（零标签堆砌） */}
-            <section className="keel-panel px-4 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#6d788b]">
+          <div className="mx-auto max-w-6xl space-y-5">
+            {/* 无框极简任务标题区（去重边框盒，留白舒展） */}
+            <section className="px-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-500">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-sans font-medium text-[#dce4f0]">
+                  <span className="font-sans font-medium text-zinc-200">
                     {repoMap.get(currentRace.repo_id)?.name ?? currentRace.repo_id}
                   </span>
                   <span>·</span>
@@ -206,27 +206,27 @@ export function RaceCompareBoard({
                   {currentRace.verify_cmd && (
                     <>
                       <span>·</span>
-                      <code className="text-sky-300/90">$ {currentRace.verify_cmd}</code>
+                      <code className="text-zinc-300">$ {currentRace.verify_cmd}</code>
                     </>
                   )}
                 </div>
                 <span>{formatRelativeTime(currentRace.created_at)}</span>
               </div>
 
-              <p className="mt-2 text-[13px] leading-relaxed text-[#f1f5f9]">
+              <p className="mt-2 text-[14px] font-medium leading-relaxed text-zinc-100">
                 {currentRace.prompt_text}
               </p>
 
               {lastPickResult && lastPickResult.race.id === currentRace.id && (
-                <div className="mt-2.5 text-xs text-emerald-300">
+                <div className="mt-2 text-xs text-emerald-400">
                   已合并优胜分支（{shortHash(lastPickResult.merged_commit)}）并归档{' '}
                   {lastPickResult.archived_worktree_ids.length} 个淘汰 Worktree。
                 </div>
               )}
             </section>
 
-            {/* 三列统一风格比稿卡片 */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            {/* 对标 Mira 1px 细线等分矩阵：一体式三列比稿台 */}
+            <div className="grid grid-cols-1 divide-y divide-white/[0.065] overflow-hidden rounded-lg border border-white/[0.075] bg-[#121214] lg:grid-cols-3 lg:divide-x lg:divide-y-0">
               {currentRace.entries.map((entry) => {
                 const kindMeta = getAgentKindMeta(entry.agent_kind);
                 const isWinner = currentRace.winner_wt_id === entry.worktree_id;
@@ -251,24 +251,20 @@ export function RaceCompareBoard({
                 return (
                   <article
                     key={entry.worktree_id}
-                    className={`keel-surface flex flex-col overflow-hidden transition ${
-                      isWinner
-                        ? 'border-sky-400/50'
-                        : isLoser
-                          ? 'opacity-60'
-                          : 'hover:border-white/[0.14]'
+                    className={`flex flex-col p-5 transition ${
+                      isLoser ? 'opacity-55' : ''
                     }`}
                   >
-                    {/* 卡片头部：仅保留 Agent 名称 + 单一验收状态 */}
-                    <div className="flex items-start justify-between gap-2 px-4 pt-4 pb-3">
+                    {/* 栏顶：Agent 名 + 单一门禁状态 */}
+                    <div className="flex items-start justify-between gap-2 pb-4">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <h3 className="text-[14px] font-semibold text-[#f1f5f9]">
+                          <h3 className="text-[14px] font-semibold text-zinc-100">
                             {kindMeta.label}
                           </h3>
                           {isWinner && <Trophy className="h-3.5 w-3.5 text-amber-400" />}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-[#5e6a7e]">
+                        <div className="mt-0.5 font-mono text-[11px] text-zinc-500">
                           {entry.worktree_id}
                         </div>
                       </div>
@@ -293,20 +289,20 @@ export function RaceCompareBoard({
                       </div>
                     </div>
 
-                    {/* 纯净规格表（通过文字高亮标注最优值，绝不堆叠花哨小标签） */}
-                    <div className="divide-y divide-white/[0.055] border-y border-white/[0.06] bg-[#0f1219]/60 px-4 text-xs">
+                    {/* 极简键值对指标表 */}
+                    <div className="divide-y divide-white/[0.05] border-y border-white/[0.06] text-xs">
                       <div className="flex items-center justify-between py-2.5">
-                        <span className="text-[#6d788b]">执行耗时</span>
-                        <span className="font-mono text-[#dce4f0]">
+                        <span className="text-zinc-500">执行耗时</span>
+                        <span className="font-mono text-zinc-200">
                           {formatDuration(entry.duration_ms)}
                         </span>
                       </div>
 
                       <div className="flex items-center justify-between py-2.5">
-                        <span className="text-[#6d788b]">峰值内存</span>
+                        <span className="text-zinc-500">峰值内存</span>
                         <span
                           className={`font-mono ${
-                            isLowestRss ? 'font-semibold text-sky-300' : 'text-[#dce4f0]'
+                            isLowestRss ? 'font-semibold text-white' : 'text-zinc-300'
                           }`}
                         >
                           {formatBytes(entry.peak_rss_bytes)}
@@ -314,9 +310,9 @@ export function RaceCompareBoard({
                       </div>
 
                       <div className="flex items-center justify-between py-2.5">
-                        <span className="text-[#6d788b]">代码变更</span>
+                        <span className="text-zinc-500">代码变更</span>
                         <span className="font-mono">
-                          <span className="text-[#b8c4d6]">{entry.files_changed} 文件</span>
+                          <span className="text-zinc-400">{entry.files_changed} 文件</span>
                           <span className="ml-2 text-emerald-400">+{entry.lines_added}</span>
                           <span className="ml-1 text-rose-400">-{entry.lines_deleted}</span>
                         </span>
@@ -324,16 +320,16 @@ export function RaceCompareBoard({
 
                       <div className="py-2.5">
                         <div className="flex items-center justify-between">
-                          <span className="text-[#6d788b]">累计费用</span>
+                          <span className="text-zinc-500">累计费用</span>
                           <span
                             className={`font-mono ${
-                              isCheapest ? 'font-semibold text-sky-300' : 'text-[#dce4f0]'
+                              isCheapest ? 'font-semibold text-white' : 'text-zinc-300'
                             }`}
                           >
                             {formatUsd(entry.estimated_cost_usd)}
                           </span>
                         </div>
-                        <div className="mt-1 text-right font-mono text-[10.5px] text-[#586377]">
+                        <div className="mt-1 text-right font-mono text-[10.5px] text-zinc-600">
                           In {formatTokens(inTok)} · Out {formatTokens(outTok)} · Cache{' '}
                           {formatTokens(cacheTok)}
                         </div>
@@ -349,7 +345,7 @@ export function RaceCompareBoard({
                                 [entry.worktree_id]: !prev[entry.worktree_id],
                               }))
                             }
-                            className="inline-flex items-center gap-1 text-[11.5px] text-[#7e8a9e] hover:text-[#e6ecf5]"
+                            className="inline-flex items-center gap-1 text-[11.5px] text-zinc-500 transition hover:text-zinc-200"
                           >
                             {logExpanded ? (
                               <ChevronDown className="h-3 w-3" />
@@ -359,7 +355,7 @@ export function RaceCompareBoard({
                             <span>{logExpanded ? '收起门禁日志' : '查看门禁日志'}</span>
                           </button>
                           {logExpanded && (
-                            <pre className="mt-2 max-h-36 overflow-auto rounded-md border border-white/[0.06] bg-[#0b0d12] p-2.5 font-mono text-[10.5px] leading-relaxed text-[#b8c4d6]">
+                            <pre className="mt-2 max-h-36 overflow-auto rounded-md border border-white/[0.06] bg-[#0e0e11] p-2.5 font-mono text-[10.5px] leading-relaxed text-zinc-300">
                               {entry.verify_output}
                             </pre>
                           )}
@@ -367,8 +363,8 @@ export function RaceCompareBoard({
                       )}
                     </div>
 
-                    {/* 统一底部操作区 */}
-                    <div className="mt-auto space-y-2.5 p-4">
+                    {/* 底部操作：辅助动作幽灵化，通过方案用高对比白底黑字采纳 */}
+                    <div className="mt-auto space-y-2.5 pt-4">
                       <div className="flex items-center justify-between">
                         <button
                           type="button"
@@ -376,7 +372,7 @@ export function RaceCompareBoard({
                           onClick={() =>
                             void handleRunVerify(currentRace.id, entry.worktree_id)
                           }
-                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
+                          className="keel-btn-ghost h-7 px-2 text-[11.5px]"
                         >
                           <Play className="h-3 w-3" />
                           重跑
@@ -385,7 +381,7 @@ export function RaceCompareBoard({
                           type="button"
                           disabled={isLoser}
                           onClick={() => onOpenDiff(entry.worktree_id)}
-                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
+                          className="keel-btn-ghost h-7 px-2 text-[11.5px]"
                         >
                           <GitCompare className="h-3 w-3" />
                           Diff
@@ -396,7 +392,7 @@ export function RaceCompareBoard({
                           onClick={() =>
                             onFocusTerminal(entry.worktree_id, entry.session_id)
                           }
-                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
+                          className="keel-btn-ghost h-7 px-2 text-[11.5px]"
                         >
                           <Terminal className="h-3 w-3" />
                           终端

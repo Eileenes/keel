@@ -1,17 +1,14 @@
-// Personal Agent 桌面级双栏控制台（统一深海黑曜石 + 深海蓝品牌视觉，零冗余标签）
+// Personal Agent 桌面级双栏控制台（对标 Orca / Mira：对话优先 + 无框折叠工具摘要 + 圆形白底发送 Composer + 可折叠检查器）
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
-  Brain,
-  CheckCircle2,
+  Check,
   ChevronDown,
   ChevronRight,
-  Clock,
-  Monitor,
-  Radio,
+  PanelRight,
   RefreshCw,
   Trash2,
-  XCircle,
+  X,
 } from 'lucide-react';
 import { KeelLogo } from '../../components/KeelLogo';
 import { keelBridge } from '../../lib/bridge';
@@ -40,10 +37,6 @@ const QUICK_PROMPTS: string[] = [
   '扫描跨分支冲突雷达',
   '安全休眠所有空闲 Agent',
 ];
-
-function isDiveToolName(toolName: string): boolean {
-  return toolName === 'dive_observe' || toolName === 'dive_action';
-}
 
 function getSourceLabel(source: string): string {
   switch (source) {
@@ -75,55 +68,46 @@ function getBrainSummary(cfg: BotBrainConfig): string {
   return cfg.provider;
 }
 
-/** 极简内联工具调用折叠行（无多余类别标签框，点击展开参数与摘要） */
+/** 对标 Orca / Mira 的无框极简工具调用行（常态单行低噪灰字，点击展开参数与详情） */
 function ToolCallRow({ record }: { record: BotToolCallRecord }) {
   const [expanded, setExpanded] = useState(false);
-  const isDive = isDiveToolName(record.tool_name);
 
   return (
-    <div className="overflow-hidden rounded-[7px] border border-white/[0.065] bg-[#141821]">
+    <div className="text-[11.5px]">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition hover:bg-white/[0.03]"
+        className="group flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-zinc-500 transition hover:text-zinc-200"
       >
-        <div className="flex min-w-0 items-center gap-2">
-          {expanded ? (
-            <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
-          ) : (
-            <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
-          )}
-          <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              isDive ? 'bg-sky-400' : 'bg-slate-400'
-            }`}
-          />
-          <span className="shrink-0 font-mono text-[11px] font-medium text-slate-200">
-            {record.tool_name}
+        {record.success ? (
+          <Check className="h-3 w-3 shrink-0 text-emerald-400/80" />
+        ) : (
+          <X className="h-3 w-3 shrink-0 text-rose-400" />
+        )}
+        <span className="shrink-0 font-mono text-zinc-400 group-hover:text-zinc-100">
+          {record.tool_name}
+        </span>
+        {!expanded && (
+          <span className="truncate text-zinc-500">
+            · {record.output_summary}
           </span>
-          {!expanded && (
-            <span className="hidden truncate text-[11px] text-slate-500 sm:inline">
-              — {record.output_summary}
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] tabular-nums">
-          <span className="text-slate-600">{record.duration_ms}ms</span>
-          {record.success ? (
-            <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-          ) : (
-            <XCircle className="h-3 w-3 text-rose-400" />
-          )}
-        </div>
+        )}
+        <span className="shrink-0 font-mono text-[10.5px] text-zinc-600 tabular-nums">
+          {record.duration_ms}ms
+        </span>
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-zinc-600" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-zinc-600" />
+        )}
       </button>
 
       {expanded && (
-        <div className="space-y-1.5 border-t border-white/[0.055] bg-[#0c0f15] px-3 py-2 text-[11px]">
-          <div className="font-mono text-[10px] text-slate-500">
+        <div className="mt-1 mb-1.5 ml-4 space-y-1 border-l border-white/[0.08] pl-3 text-[11px]">
+          <div className="font-mono text-[10px] text-zinc-500">
             参数：{record.arguments_json || '{}'}
           </div>
-          <div className="whitespace-pre-wrap leading-relaxed text-slate-300">
+          <div className="whitespace-pre-wrap leading-relaxed text-zinc-300">
             {record.output_summary}
           </div>
         </div>
@@ -138,6 +122,7 @@ export function PersonalAgentView({
   onWorkspaceMutated,
 }: PersonalAgentViewProps) {
   const [rightTab, setRightTab] = useState<AgentControlTab>('memory');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const [brainConfig, setBrainConfig] = useState<BotBrainConfig | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -244,30 +229,30 @@ export function PersonalAgentView({
   };
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#0b0d12] lg:flex-row">
-      {/* 左侧主栏：清爽编辑感总控对话流 */}
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#0d0d0f] lg:flex-row">
+      {/* 左侧主栏：对话绝对主角（对标 Orca / Mira 无框对话流 + 大圆角 Composer） */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-b border-white/[0.065] lg:border-r lg:border-b-0">
-        {/* 统一 40px 视图顶栏 */}
-        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-[#0f1219] px-4">
+        {/* 极简 38px 顶栏 */}
+        <div className="flex h-[38px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-[#121214] px-4">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
-            <span className="text-[12.5px] font-semibold text-slate-100">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+            <span className="text-[12.5px] font-semibold text-zinc-100">
               Personal Bot
             </span>
             {brainConfig && (
-              <span className="truncate font-mono text-[11px] text-slate-500">
+              <span className="truncate font-mono text-[11px] text-zinc-500">
                 · {getBrainSummary(brainConfig)}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => void loadChatState()}
               disabled={loadingHistory}
               title="刷新对话记录"
-              className="keel-btn-ghost h-7 w-7 px-0"
+              className="keel-btn-ghost h-7 w-7 p-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingHistory ? 'animate-spin' : ''}`} />
             </button>
@@ -281,89 +266,87 @@ export function PersonalAgentView({
               <Trash2 className="h-3 w-3" />
               清空
             </button>
+            <button
+              type="button"
+              onClick={() => setInspectorOpen((v) => !v)}
+              title={inspectorOpen ? '收起右侧面板' : '展开右侧面板'}
+              className={`keel-btn-ghost h-7 w-7 p-0 ${
+                inspectorOpen ? 'text-zinc-200' : 'text-zinc-500'
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
 
-        {/* 对话历史区：干净留白、无冗余来源框 */}
-        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5">
-          {messages.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-              <KeelLogo variant="tile" size={44} />
-              <div className="mt-3 text-sm font-medium text-slate-200">
-                向 Personal Bot 下达跨仓库或桌面协同指令
+        {/* 舒展留白的对话历史流 */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+          <div className="mx-auto max-w-2xl space-y-6">
+            {messages.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <KeelLogo variant="tile" size={40} />
+                <div className="mt-3 text-sm font-medium text-zinc-200">
+                  向 Personal Bot 下达跨仓库或桌面协同指令
+                </div>
+                <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-500">
+                  查看内存与费用、扫描跨分支冲突、休眠空闲会话，或通过 KeelDive 观测屏幕并安全预览桌面操作。
+                </p>
               </div>
-              <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-                查看实时进程内存与费用、扫描跨分支冲突雷达、安全休眠空闲 Agent，或通过 KeelDive 观测屏幕并安全预览桌面操作。
-              </p>
-            </div>
-          ) : (
-            messages.map((msg) => {
-              const isUser = msg.role === 'user';
-              const sourceLabel = getSourceLabel(msg.source);
+            ) : (
+              messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                const sourceLabel = getSourceLabel(msg.source);
 
-              if (isUser) {
-                return (
-                  <div key={msg.id} className="flex flex-col items-end">
-                    <div className="max-w-[85%] rounded-lg border border-white/[0.08] bg-[#161c28] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-100">
-                      <div className="whitespace-pre-wrap">{msg.content}</div>
+                if (isUser) {
+                  return (
+                    <div key={msg.id} className="flex flex-col items-end">
+                      <div className="max-w-[82%] rounded-2xl bg-[#1f1f24] px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100">
+                        <div className="whitespace-pre-wrap">{msg.content}</div>
+                      </div>
+                      <div className="mt-1 pr-1 font-mono text-[10px] text-zinc-600">
+                        {sourceLabel} · {formatRelativeTime(msg.created_at)}
+                      </div>
                     </div>
-                    <div className="mt-1 font-mono text-[10px] text-slate-600">
-                      {sourceLabel} · {formatRelativeTime(msg.created_at)}
+                  );
+                }
+
+                return (
+                  <div key={msg.id} className="flex items-start gap-3">
+                    <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#161619]">
+                      <KeelLogo variant="mark" size={14} />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-medium text-zinc-200">Personal Bot</span>
+                        <span className="font-mono text-[10px] text-zinc-600">
+                          {sourceLabel !== '应用' ? `${sourceLabel} · ` : ''}
+                          {formatRelativeTime(msg.created_at)}
+                        </span>
+                      </div>
+
+                      {msg.tool_calls && msg.tool_calls.length > 0 && (
+                        <div className="space-y-0.5">
+                          {msg.tool_calls.map((tc) => (
+                            <ToolCallRow key={tc.id} record={tc} />
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="whitespace-pre-wrap text-[13px] leading-[1.7] text-zinc-200">
+                        {msg.content}
+                      </div>
                     </div>
                   </div>
                 );
-              }
-
-              return (
-                <div key={msg.id} className="flex items-start gap-3">
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#141821]">
-                    <KeelLogo variant="mark" size={15} />
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-2.5">
-                    <div className="flex items-center gap-2 text-[11px]">
-                      <span className="font-semibold text-slate-200">Personal Bot</span>
-                      <span className="font-mono text-[10px] text-slate-500">
-                        {sourceLabel !== '应用' ? `${sourceLabel} · ` : ''}
-                        {formatRelativeTime(msg.created_at)}
-                      </span>
-                    </div>
-
-                    {msg.tool_calls && msg.tool_calls.length > 0 && (
-                      <div className="space-y-1.5">
-                        {msg.tool_calls.map((tc) => (
-                          <ToolCallRow key={tc.id} record={tc} />
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="whitespace-pre-wrap text-[12.5px] leading-[1.68] text-slate-200">
-                      {msg.content}
-                    </div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-          <div ref={feedEndRef} />
+              })
+            )}
+            <div ref={feedEndRef} />
+          </div>
         </div>
 
-        {/* 底部统一悬浮输入工作盒 */}
-        <div className="shrink-0 border-t border-white/[0.065] bg-[#0f1219] px-4 py-3">
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {QUICK_PROMPTS.map((chip) => (
-              <button
-                key={chip}
-                type="button"
-                disabled={sending}
-                onClick={() => void sendPrompt(chip)}
-                className="inline-flex h-6 items-center rounded-md border border-white/[0.07] bg-[#141821] px-2.5 text-[11px] text-slate-400 transition hover:border-white/[0.15] hover:text-slate-100 disabled:opacity-40"
-              >
-                {chip}
-              </button>
-            ))}
-          </div>
-
-          <div className="relative rounded-lg border border-white/[0.09] bg-[#0c0f15] transition focus-within:border-sky-400/50">
+        {/* 底部统一大圆角 Composer（对标 Orca / Mira：无外部悬浮杂盒，纯白底黑箭头圆钮） */}
+        <div className="shrink-0 px-6 pb-5 pt-2">
+          <div className="mx-auto max-w-2xl rounded-xl border border-white/[0.1] bg-[#161619] transition focus-within:border-white/[0.22]">
             <textarea
               rows={2}
               value={inputText}
@@ -375,90 +358,103 @@ export function PersonalAgentView({
                 }
               }}
               disabled={sending}
-              placeholder="输入自然语言指令，例如「检查内存和费用」「扫描冲突」「看前台屏幕」..."
-              className="w-full resize-none bg-transparent py-2.5 pr-12 pl-3 text-[12.5px] text-slate-100 placeholder:text-slate-600 outline-none disabled:opacity-60"
+              placeholder="输入指令，例如「检查内存和费用」「扫描冲突」「看前台屏幕」..."
+              className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1 text-[13px] text-zinc-100 placeholder:text-zinc-600 outline-none disabled:opacity-60"
             />
-            <button
-              type="button"
-              disabled={sending || !inputText.trim()}
-              onClick={() => void sendPrompt(inputText)}
-              title="发送指令 (Enter)"
-              className="absolute right-2 bottom-2 inline-flex h-7 w-7 items-center justify-center rounded-md bg-[#2563eb] text-white transition hover:bg-[#3b82f6] disabled:bg-white/[0.06] disabled:text-slate-600"
-            >
-              <ArrowUp className="h-4 w-4" />
-            </button>
+
+            <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                {QUICK_PROMPTS.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    disabled={sending}
+                    onClick={() => void sendPrompt(chip)}
+                    className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-white/[0.05] hover:text-zinc-200 disabled:opacity-40"
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                disabled={sending || !inputText.trim()}
+                onClick={() => void sendPrompt(inputText)}
+                title="发送指令 (Enter)"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#f4f4f5] text-[#09090b] transition hover:bg-white disabled:bg-white/[0.08] disabled:text-zinc-600"
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         </div>
       </section>
 
-      {/* 右侧检查器面板：固定宽度防止 1440px 下裁切，4-Tab 统一深海蓝下划线 */}
-      <aside className="flex min-h-0 min-w-0 w-full shrink-0 flex-col overflow-hidden bg-[#0f1219] lg:w-[440px] xl:w-[460px]">
-        <div className="flex h-10 shrink-0 items-center justify-between gap-0.5 border-b border-white/[0.065] px-2">
-          {[
-            { id: 'memory' as const, label: '记忆与大脑', icon: Brain },
-            { id: 'dive' as const, label: 'KeelDive 桌面', icon: Monitor },
-            { id: 'patrol' as const, label: '定时巡逻', icon: Clock },
-            { id: 'channels' as const, label: '远程通道', icon: Radio },
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = rightTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setRightTab(tab.id)}
-                className={`relative inline-flex h-full flex-1 items-center justify-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium transition ${
-                  active ? 'text-slate-100' : 'text-slate-500 hover:text-slate-300'
-                }`}
-              >
-                <Icon
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    active ? 'text-sky-400' : 'opacity-70'
+      {/* 右侧紧凑可折叠上下文面板 */}
+      {inspectorOpen && (
+        <aside className="flex min-h-0 min-w-0 w-full shrink-0 flex-col overflow-hidden bg-[#121214] lg:w-[392px] xl:w-[416px]">
+          <div className="flex h-[38px] shrink-0 items-center border-b border-white/[0.065] px-2">
+            {[
+              { id: 'memory' as const, label: '大脑与记忆' },
+              { id: 'dive' as const, label: 'KeelDive' },
+              { id: 'patrol' as const, label: '巡逻' },
+              { id: 'channels' as const, label: '通道' },
+            ].map((tab) => {
+              const active = rightTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRightTab(tab.id)}
+                  className={`relative inline-flex h-full flex-1 items-center justify-center whitespace-nowrap px-2 text-[11.5px] font-medium transition ${
+                    active ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
                   }`}
-                />
-                <span>{tab.label}</span>
-                {active && (
-                  <span className="absolute right-2 bottom-0 left-2 h-[2px] rounded-full bg-sky-400" />
-                )}
-              </button>
-            );
-          })}
-        </div>
+                >
+                  <span>{tab.label}</span>
+                  {active && (
+                    <span className="absolute right-3 bottom-0 left-3 h-[2px] rounded-full bg-zinc-200" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-        <div className="min-h-0 flex-1 overflow-hidden">
-          {rightTab === 'memory' && (
-            <BotMemoryPanel
-              refreshToken={panelRefreshToken}
-              onConfigSaved={(cfg) => setBrainConfig(cfg)}
-            />
-          )}
+          <div className="min-h-0 flex-1 overflow-hidden">
+            {rightTab === 'memory' && (
+              <BotMemoryPanel
+                refreshToken={panelRefreshToken}
+                onConfigSaved={(cfg) => setBrainConfig(cfg)}
+              />
+            )}
 
-          {rightTab === 'dive' && (
-            <DiveControlPanel
-              statusOverride={latestDiveStatus}
-              refreshToken={panelRefreshToken}
-            />
-          )}
+            {rightTab === 'dive' && (
+              <DiveControlPanel
+                statusOverride={latestDiveStatus}
+                refreshToken={panelRefreshToken}
+              />
+            )}
 
-          {rightTab === 'patrol' && (
-            <PatrolAndChannelsPanel
-              section="patrol"
-              refreshToken={panelRefreshToken}
-              onPatrolRan={() => {
-                void loadChatState();
-                onWorkspaceMutated?.();
-              }}
-            />
-          )}
+            {rightTab === 'patrol' && (
+              <PatrolAndChannelsPanel
+                section="patrol"
+                refreshToken={panelRefreshToken}
+                onPatrolRan={() => {
+                  void loadChatState();
+                  onWorkspaceMutated?.();
+                }}
+              />
+            )}
 
-          {rightTab === 'channels' && (
-            <PatrolAndChannelsPanel
-              section="channels"
-              refreshToken={panelRefreshToken}
-            />
-          )}
-        </div>
-      </aside>
+            {rightTab === 'channels' && (
+              <PatrolAndChannelsPanel
+                section="channels"
+                refreshToken={panelRefreshToken}
+              />
+            )}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

@@ -1,18 +1,16 @@
-/* Keel Chrome Design Mode 弹窗样式（与桌面端统一：深海黑曜石 + 深海蓝主色） */
+/* Keel Chrome Design Mode 弹窗样式（对标 Orca / Mira 纯中性炭黑 + 白底黑字主按钮） */
 :root {
   color-scheme: dark;
-  --bg: #0b0d12;
-  --surface: #141821;
-  --inset: #0c0f15;
-  --elevated: #191f2b;
+  --bg: #0d0d0f;
+  --surface: #161619;
+  --inset: #0e0e11;
+  --elevated: #1f1f24;
   --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text: #e6ecf5;
-  --muted: #8f9bb0;
-  --accent: #38bdf8;
-  --accent-solid: #2563eb;
-  --accent-hover: #3b82f6;
-  --accent-soft: rgba(56, 189, 248, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #ececef;
+  --muted: #8e8e98;
+  --primary-bg: #f4f4f5;
+  --primary-fg: #09090b;
   --emerald: #34d399;
   --rose: #fb7185;
 }
@@ -62,7 +60,7 @@ body {
 .title {
   font-size: 13px;
   font-weight: 600;
-  color: #f8fafc;
+  color: #f4f4f5;
 }
 
 .subtitle {
@@ -82,9 +80,9 @@ body {
 }
 
 .status-pill.connected {
-  border-color: rgba(56, 189, 248, 0.35);
-  background: var(--accent-soft);
-  color: #bae6fd;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.1);
+  color: #a7f3d0;
 }
 
 .card {
@@ -116,7 +114,7 @@ body {
 }
 
 .input:focus {
-  border-color: rgba(56, 189, 248, 0.55);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .mono {
@@ -137,7 +135,7 @@ body {
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 
@@ -145,23 +143,23 @@ body {
   margin-top: 2px;
   background: var(--elevated);
   border-color: var(--border);
-  color: #d6dfed;
+  color: #e4e4e7;
 }
 
 .btn-secondary:hover:not(:disabled) {
   border-color: var(--border-strong);
-  background: #212838;
-  color: #f8fafc;
+  background: #27272e;
+  color: #ffffff;
 }
 
 .btn-primary {
   margin-top: 2px;
-  background: var(--accent-solid);
-  color: #ffffff;
+  background: var(--primary-bg);
+  color: var(--primary-fg);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: #ffffff;
 }
 
 .feedback {
@@ -180,18 +178,18 @@ body {
 }
 
 .feedback.ok {
-  border-color: rgba(56, 189, 248, 0.4);
-  background: var(--accent-soft);
-  color: #e0f2fe;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.1);
+  color: #a7f3d0;
 }
 
 .footer {
   font-size: 10.5px;
-  color: #6b768a;
+  color: #71717a;
   line-height: 1.45;
 }
 
 .footer code {
-  color: #94a3b8;
+  color: #a1a1aa;
   font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
 }

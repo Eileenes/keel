@@ -1,4 +1,4 @@
-// 红笔批注创建与展示内联卡片（统一深海黑曜石设计元素，去除花哨边框与多余胶囊）
+// 行内批注创建与展示卡片（对标 Orca 纯中性炭黑 + 极细左语义线）
 import { useState } from 'react';
 import {
   AlertTriangle,
@@ -47,14 +47,14 @@ export function InlineAnnotationComposer({
   };
 
   return (
-    <div className="keel-surface my-2 mr-4 ml-6 border-l-2 border-l-sky-400 p-3.5 shadow-lg">
+    <div className="keel-surface my-2 mr-4 ml-6 border-l-2 border-l-zinc-300 p-3.5 shadow-lg">
       <div className="flex items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 font-mono text-[11px]">
-          <span className="font-sans font-semibold text-[#f1f5f9]">新建批注</span>
-          <span className="text-[#8f9bb0]">
+          <span className="font-sans font-semibold text-zinc-100">新建批注</span>
+          <span className="text-zinc-400">
             {filePath}:{lineLabel}
           </span>
-          <span className="text-[#5b6578]">
+          <span className="text-zinc-600">
             {side === 'new' ? 'New' : 'Old'} · {shortHash(currentHead)}
           </span>
         </div>
@@ -69,7 +69,7 @@ export function InlineAnnotationComposer({
       </div>
 
       {codeSnippet && (
-        <pre className="mt-2 max-h-24 overflow-auto rounded-md border border-white/[0.06] bg-[#0c0f15] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-[#8f9bb0]">
+        <pre className="mt-2 max-h-24 overflow-auto rounded-md border border-white/[0.06] bg-[#0e0e11] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-zinc-400">
           {codeSnippet}
         </pre>
       )}
@@ -90,14 +90,14 @@ export function InlineAnnotationComposer({
       />
 
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        <span className="text-[11px] text-[#5b6578]">
+        <span className="text-[11px] text-zinc-600">
           点击行号可单行批注，Shift+点击可选中多行
         </span>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="keel-btn-secondary h-[28px]"
+            className="keel-btn-secondary h-7"
           >
             取消
           </button>
@@ -105,7 +105,7 @@ export function InlineAnnotationComposer({
             type="button"
             disabled={submitting || !body.trim()}
             onClick={() => void handleSave()}
-            className="keel-btn-primary h-[28px]"
+            className="keel-btn-primary h-7"
           >
             {submitting ? '保存中...' : '添加批注'}
           </button>
@@ -199,10 +199,10 @@ export function InlineAnnotationCard({
           >
             {statusMeta.label}
           </span>
-          <span className="text-[#465063]">·</span>
-          <span className="text-[#8f9bb0]">{lineLabel}</span>
-          <span className="text-[#465063]">·</span>
-          <span className="font-sans text-[#647084]">
+          <span className="text-zinc-700">·</span>
+          <span className="text-zinc-400">{lineLabel}</span>
+          <span className="text-zinc-700">·</span>
+          <span className="font-sans text-zinc-500">
             {formatRelativeTime(annotation.created_at)}
           </span>
           {isHeadDrifted && (
@@ -277,7 +277,7 @@ export function InlineAnnotationCard({
           </div>
         </div>
       ) : (
-        <p className="mt-1.5 whitespace-pre-wrap font-sans text-[12.5px] leading-relaxed text-[#dce4f0]">
+        <p className="mt-1.5 whitespace-pre-wrap font-sans text-[12.5px] leading-relaxed text-zinc-200">
           {annotation.comment_body}
         </p>
       )}

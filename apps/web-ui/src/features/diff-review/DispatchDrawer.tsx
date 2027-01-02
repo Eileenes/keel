@@ -1,4 +1,4 @@
-// 红笔批注汇总与一键打回 Agent 修复抽屉（统一深海黑曜石设计系统）
+// 批注汇总与一键打回 Agent 修复抽屉（统一纯中性炭黑 + 白底黑字主按钮）
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -122,19 +122,19 @@ export function DispatchDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <aside
-        className="flex h-full w-full max-w-xl flex-col border-l border-white/[0.09] bg-[#141821] shadow-2xl"
+        className="flex h-full w-full max-w-xl flex-col border-l border-white/[0.09] bg-[#161619] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
           <div>
-            <h2 className="text-sm font-semibold text-[#f1f5f9]">
+            <h2 className="text-sm font-semibold text-zinc-100">
               打回 Agent 修复
             </h2>
-            <p className="mt-0.5 font-mono text-[11px] text-[#6d788b]">
+            <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
               {worktreeName} · {shortHash(currentHead)}
             </p>
           </div>
@@ -147,7 +147,7 @@ export function DispatchDrawer({
           {hasDriftedSelected && (
             <div className="keel-panel flex items-start gap-2.5 border-l-2 border-l-amber-400 px-3.5 py-2.5 text-xs">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              <div className="text-[#cbd5e1]">
+              <div className="text-zinc-300">
                 部分批注基线与当前 HEAD 不一致，派发指令会自动附带上下文漂移提醒。
               </div>
             </div>
@@ -155,14 +155,14 @@ export function DispatchDrawer({
 
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
-              <span className="font-medium text-[#cbd5e1]">
+              <span className="font-medium text-zinc-300">
                 批注清单 ({selectedIds.length} / {annotations.length})
               </span>
               {annotations.length > 0 && (
                 <button
                   type="button"
                   onClick={toggleAll}
-                  className="text-[11px] text-[#7e8a9e] hover:text-[#f1f5f9]"
+                  className="text-[11px] text-zinc-500 hover:text-zinc-100"
                 >
                   {selectedIds.length === annotations.length ? '取消全选' : '全选'}
                 </button>
@@ -170,11 +170,11 @@ export function DispatchDrawer({
             </div>
 
             {annotations.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-white/[0.08] p-6 text-center text-xs text-[#647084]">
+              <div className="rounded-lg border border-dashed border-white/[0.08] p-6 text-center text-xs text-zinc-500">
                 当前 Worktree 暂无批注
               </div>
             ) : (
-              <div className="divide-y divide-white/[0.05] overflow-hidden rounded-lg border border-white/[0.07] bg-[#0c0f15]">
+              <div className="divide-y divide-white/[0.05] overflow-hidden rounded-lg border border-white/[0.07] bg-[#0e0e11]">
                 {annotations.map((ann) => {
                   const checked = selectedIds.includes(ann.id);
                   const statusMeta = getAnnotationStatusMeta(ann.status);
@@ -189,26 +189,26 @@ export function DispatchDrawer({
                       type="button"
                       onClick={() => toggleId(ann.id)}
                       className={`flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition ${
-                        checked ? 'bg-sky-500/[0.08]' : 'hover:bg-white/[0.03]'
+                        checked ? 'bg-white/[0.06]' : 'hover:bg-white/[0.03]'
                       }`}
                     >
-                      <span className="mt-0.5 text-sky-400">
+                      <span className="mt-0.5 text-zinc-200">
                         {checked ? (
                           <CheckSquare className="h-4 w-4" />
                         ) : (
-                          <Square className="h-4 w-4 text-[#4f596b]" />
+                          <Square className="h-4 w-4 text-zinc-600" />
                         )}
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                          <code className="truncate text-[#dce4f0]">
+                          <code className="truncate text-zinc-200">
                             {ann.file_path}:{range}
                           </code>
-                          <span className="shrink-0 font-sans text-[10.5px] text-[#7e8a9e]">
+                          <span className="shrink-0 font-sans text-[10.5px] text-zinc-500">
                             {statusMeta.label}
                           </span>
                         </div>
-                        <p className="mt-1 line-clamp-2 text-xs text-[#8f9bb0]">
+                        <p className="mt-1 line-clamp-2 text-xs text-zinc-400">
                           {ann.comment_body}
                         </p>
                       </div>
@@ -220,16 +220,16 @@ export function DispatchDrawer({
           </div>
 
           <div>
-            <div className="mb-1.5 text-xs font-medium text-[#cbd5e1]">
+            <div className="mb-1.5 text-xs font-medium text-zinc-300">
               修改指令预览
             </div>
-            <pre className="max-h-56 overflow-auto rounded-lg border border-white/[0.07] bg-[#0c0f15] p-3 font-mono text-[11px] leading-relaxed text-[#b8c4d6]">
+            <pre className="max-h-56 overflow-auto rounded-lg border border-white/[0.07] bg-[#0e0e11] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
               {promptPreview}
             </pre>
           </div>
 
           {dispatchResult && (
-            <div className="keel-panel flex items-center justify-between gap-2 border-l-2 border-l-emerald-400 px-3.5 py-2.5 text-xs text-[#dce4f0]">
+            <div className="keel-panel flex items-center justify-between gap-2 border-l-2 border-l-emerald-400 px-3.5 py-2.5 text-xs text-zinc-200">
               <span>已派发 {dispatchResult.dispatched_count} 条批注至 Agent 会话</span>
               <button
                 type="button"
@@ -243,7 +243,7 @@ export function DispatchDrawer({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-white/[0.07] bg-[#0f1219] px-5 py-3">
+        <div className="flex items-center justify-between gap-3 border-t border-white/[0.07] bg-[#121214] px-5 py-3">
           <button type="button" onClick={onClose} className="keel-btn-secondary">
             关闭
           </button>

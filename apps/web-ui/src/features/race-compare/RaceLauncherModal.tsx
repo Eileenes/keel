@@ -1,4 +1,4 @@
-// 发起多 Agent 赛马弹窗（统一深海黑曜石设计系统）
+// 发起多 Agent 赛马弹窗（统一纯中性炭黑 + 白底黑字主按钮）
 import { useEffect, useState } from 'react';
 import { Check, Rocket, X } from 'lucide-react';
 import { keelBridge } from '../../lib/bridge';
@@ -103,16 +103,16 @@ export function RaceLauncherModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-xl border border-white/[0.1] bg-[#141821] shadow-2xl"
+        className="w-full max-w-2xl overflow-hidden rounded-xl border border-white/[0.1] bg-[#161619] shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-[#f1f5f9]">发起多 Agent 赛马</h2>
+          <h2 className="text-sm font-semibold text-zinc-100">发起多 Agent 赛马</h2>
           <button type="button" onClick={onClose} className="keel-btn-ghost h-7 w-7 p-0">
             <X className="h-4 w-4" />
           </button>
@@ -121,7 +121,7 @@ export function RaceLauncherModal({
         <div className="space-y-4 p-5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs text-[#7e8a9e]">目标仓库</label>
+              <label className="mb-1 block text-xs text-zinc-500">目标仓库</label>
               <select
                 value={repoId}
                 onChange={(e) => {
@@ -133,14 +133,14 @@ export function RaceLauncherModal({
                 className="keel-input w-full"
               >
                 {repos.map((r) => (
-                  <option key={r.id} value={r.id} className="bg-[#141821]">
+                  <option key={r.id} value={r.id} className="bg-[#161619]">
                     {r.name}
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-[#7e8a9e]">公共基线</label>
+              <label className="mb-1 block text-xs text-zinc-500">公共基线</label>
               <input
                 type="text"
                 value={baseRef}
@@ -153,13 +153,13 @@ export function RaceLauncherModal({
 
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="text-xs text-[#7e8a9e]">统一开发指令</label>
+              <label className="text-xs text-zinc-500">统一开发指令</label>
               <button
                 type="button"
                 onClick={() =>
                   setPromptText('为任务队列实现优先级调度与指数退避重试，并补充并发单元测试。')
                 }
-                className="text-[11px] text-sky-400 hover:text-sky-300"
+                className="text-[11px] text-zinc-400 hover:text-zinc-100"
               >
                 填入示例
               </button>
@@ -175,7 +175,7 @@ export function RaceLauncherModal({
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs text-[#7e8a9e]">参赛 Agent</label>
+            <label className="mb-1.5 block text-xs text-zinc-500">参赛 Agent</label>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               {availableAgents.map((item) => {
                 const active = selectedAgentIds.includes(item.id);
@@ -186,21 +186,21 @@ export function RaceLauncherModal({
                     onClick={() => toggleAgentId(item.id)}
                     className={`flex items-center justify-between rounded-md border px-3 py-2 text-left transition ${
                       active
-                        ? 'border-sky-400/50 bg-sky-500/[0.1] text-[#f1f5f9]'
-                        : 'border-white/[0.07] bg-[#0c0f15] text-[#9aa5b6] hover:border-white/[0.14]'
+                        ? 'border-white/[0.24] bg-white/[0.08] text-zinc-100'
+                        : 'border-white/[0.07] bg-[#0e0e11] text-zinc-400 hover:border-white/[0.14]'
                     }`}
                   >
                     <div className="min-w-0 pr-2">
                       <div className="truncate text-xs font-medium">{item.display_name}</div>
-                      <div className="font-mono text-[10px] text-[#5b6578]">
+                      <div className="font-mono text-[10px] text-zinc-600">
                         {item.installed ? '已安装' : '未探测'}
                       </div>
                     </div>
                     <span
                       className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                         active
-                          ? 'border-sky-400 bg-sky-500/20 text-sky-300'
-                          : 'border-white/[0.12] text-transparent'
+                          ? 'border-zinc-100 bg-zinc-100 text-zinc-950'
+                          : 'border-white/[0.14] text-transparent'
                       }`}
                     >
                       <Check className="h-3 w-3" />
@@ -212,7 +212,7 @@ export function RaceLauncherModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-[#7e8a9e]">自动验收命令（可选）</label>
+            <label className="mb-1 block text-xs text-zinc-500">自动验收命令（可选）</label>
             <input
               type="text"
               value={verifyCmd}
@@ -223,8 +223,8 @@ export function RaceLauncherModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#0f1219] px-5 py-3">
-          <span className="text-xs text-[#6d788b]">
+        <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#121214] px-5 py-3">
+          <span className="text-xs text-zinc-500">
             已选 {selectedAgentsList.length} 路并行 Worktree
           </span>
           <div className="flex items-center gap-2">

@@ -1,4 +1,4 @@
-// Personal Bot 定时巡逻任务与零端口远程通道管理面板（统一深海黑曜石 + 深海蓝，无堆砌标签）
+// Personal Bot 定时巡逻与零端口远程通道管理面板（常态极简清单，表单按需点击 + 展开，彻底消除后台表单压迫感）
 import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
@@ -7,8 +7,8 @@ import {
   Plus,
   RefreshCw,
   Send,
-  ShieldCheck,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { keelBridge } from '../../lib/bridge';
@@ -56,6 +56,8 @@ export function PatrolAndChannelsPanel({
   const [patrols, setPatrols] = useState<BotPatrolJob[]>([]);
   const [channels, setChannels] = useState<RemoteChannelConfig[]>([]);
 
+  // 表单默认折叠，按需点击「+ 新建 / + 添加」再展开，让常态界面干净清爽
+  const [patrolFormOpen, setPatrolFormOpen] = useState(false);
   const [patrolName, setPatrolName] = useState('');
   const [patrolPrompt, setPatrolPrompt] = useState('');
   const [patrolInterval, setPatrolInterval] = useState(30);
@@ -64,6 +66,7 @@ export function PatrolAndChannelsPanel({
   const [creatingPatrol, setCreatingPatrol] = useState(false);
   const [runningPatrolId, setRunningPatrolId] = useState<string | null>(null);
 
+  const [channelFormOpen, setChannelFormOpen] = useState(false);
   const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
   const [channelName, setChannelName] = useState('');
   const [channelKind, setChannelKind] = useState<ChannelKind>('telegram');
@@ -131,6 +134,7 @@ export function PatrolAndChannelsPanel({
       });
       setPatrolName('');
       setPatrolPrompt('');
+      setPatrolFormOpen(false);
       await loadAll();
       keelBridge.notifyToast({
         title: `已创建定时巡逻：${name}`,
@@ -222,6 +226,7 @@ export function PatrolAndChannelsPanel({
     setChannelSigningSecretEnv('KEEL_FEISHU_SIGNING_SECRET');
     setChannelAllowedChatIds('');
     setChannelPollInbound(true);
+    setChannelFormOpen(false);
   };
 
   const handleUpsertChannel = async (e: React.FormEvent) => {
@@ -347,6 +352,7 @@ export function PatrolAndChannelsPanel({
     setChannelSigningSecretEnv(channel.signing_secret_env ?? '');
     setChannelAllowedChatIds(channel.allowed_chat_ids.join(', '));
     setChannelPollInbound(channel.poll_inbound);
+    setChannelFormOpen(true);
   };
 
   const showPatrol = section === 'all' || section === 'patrol';
@@ -356,487 +362,343 @@ export function PatrolAndChannelsPanel({
     <div className="flex h-full flex-col gap-4 overflow-y-auto p-4">
       {/* ==================== 定时巡逻 ==================== */}
       {showPatrol && (
-        <>
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <h3 className="text-[12px] font-semibold text-slate-100">
-                  定时巡逻任务
-                </h3>
-                <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
-                  {patrols.length}
-                </span>
-              </div>
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-[12px] font-medium text-zinc-200">
+                定时巡逻
+              </h3>
+              <span className="font-mono text-[10.5px] text-zinc-600 tabular-nums">
+                {patrols.length}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void loadAll()}
                 disabled={loading}
-                className="keel-btn-ghost h-6 w-6 px-0"
-                title="刷新巡逻任务"
+                className="keel-btn-ghost h-7 w-7 p-0"
+                title="刷新"
               >
                 <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               </button>
+              <button
+                type="button"
+                onClick={() => setPatrolFormOpen((v) => !v)}
+                className={
+                  patrolFormOpen
+                    ? 'keel-btn-secondary h-7 px-2.5 text-[11px]'
+                    : 'keel-btn-primary h-7 px-2.5 text-[11px]'
+                }
+              >
+                {patrolFormOpen ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                {patrolFormOpen ? '收起' : '新建巡逻'}
+              </button>
             </div>
+          </div>
 
-            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#141821]">
-              {patrols.length === 0 ? (
-                <div className="py-6 text-center text-xs text-slate-500">
-                  暂无定时巡逻任务，可在下方新建自动巡检任务
-                </div>
-              ) : (
-                patrols.map((job) => {
-                  const isRunning = runningPatrolId === job.id;
-                  return (
-                    <div key={job.id} className="p-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                job.enabled ? 'bg-emerald-400' : 'bg-slate-600'
-                              }`}
-                            />
-                            <span className="truncate text-[12.5px] font-medium text-slate-100">
-                              {job.name}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 pl-3 font-mono text-[10.5px] text-slate-500">
-                            每 {job.interval_minutes}m
-                            {job.notify_channels ? ' · 推送远程' : ''}
-                          </div>
-
-                          <p className="mt-1 pl-3 text-[11.5px] leading-relaxed text-slate-400">
-                            {job.prompt}
-                          </p>
-
-                          {job.last_summary && (
-                            <div className="mt-2 ml-3 flex items-start gap-1.5 rounded bg-[#0c0f15] px-2.5 py-1.5 text-[11px] text-slate-300">
-                              {job.last_success === false ? (
-                                <XCircle className="mt-0.5 h-3 w-3 shrink-0 text-rose-400" />
-                              ) : (
-                                <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
-                              )}
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate">{job.last_summary}</div>
-                                {job.last_run_at && (
-                                  <div className="mt-0.5 font-mono text-[10px] text-slate-600">
-                                    {formatRelativeTime(job.last_run_at)}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={isRunning}
-                            onClick={() => void handleRunPatrolNow(job)}
-                            className="keel-btn-secondary h-6 px-2 text-[10.5px]"
-                          >
-                            <Play className="h-2.5 w-2.5 text-sky-400" />
-                            {isRunning ? '执行中' : '运行'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleTogglePatrol(job)}
-                            className="keel-btn-ghost h-6 px-2 text-[10.5px]"
-                          >
-                            {job.enabled ? (
-                              <>
-                                <Pause className="h-2.5 w-2.5" />
-                                暂停
-                              </>
-                            ) : (
-                              <>
-                                <Play className="h-2.5 w-2.5" />
-                                启用
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeletePatrol(job)}
-                            title="删除巡逻任务"
-                            className="keel-btn-ghost h-6 w-6 px-0 hover:text-rose-300"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
-
-          <div className="h-px bg-white/[0.06]" />
-
-          {/* 新建巡逻表单 */}
-          <section className="space-y-2.5">
-            <h3 className="text-[12px] font-semibold text-slate-200">
-              新建定时巡逻
-            </h3>
-
+          {/* 按需展开的新建巡逻表单 */}
+          {patrolFormOpen && (
             <form
               onSubmit={(e) => void handleCreatePatrol(e)}
-              className="space-y-2.5"
+              className="keel-surface space-y-2.5 p-3.5"
             >
               <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="mb-1 block text-[10.5px] text-slate-500">
-                    巡逻名称
-                  </label>
-                  <input
-                    type="text"
-                    value={patrolName}
-                    onChange={(e) => setPatrolName(e.target.value)}
-                    placeholder="例如：晚间收工冲突与费用汇报"
-                    className="keel-input w-full"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[10.5px] text-slate-500">
-                    间隔（分钟）
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={1440}
-                    value={patrolInterval}
-                    onChange={(e) => setPatrolInterval(Number(e.target.value))}
-                    className="keel-input w-full font-mono"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[10.5px] text-slate-500">
-                  巡逻执行指令（Prompt）
-                </label>
-                <textarea
-                  rows={2}
-                  value={patrolPrompt}
-                  onChange={(e) => setPatrolPrompt(e.target.value)}
-                  placeholder="例如：扫描跨分支冲突雷达，汇报当前内存与 USD 费用..."
-                  className="keel-textarea w-full resize-none"
+                <input
+                  type="text"
+                  value={patrolName}
+                  onChange={(e) => setPatrolName(e.target.value)}
+                  placeholder="巡逻名称（如：晚间冲突与费用汇报）"
+                  className="keel-input col-span-2 w-full"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={patrolInterval}
+                  onChange={(e) => setPatrolInterval(Number(e.target.value))}
+                  title="间隔（分钟）"
+                  placeholder="分钟"
+                  className="keel-input w-full font-mono"
                 />
               </div>
 
+              <textarea
+                rows={2}
+                value={patrolPrompt}
+                onChange={(e) => setPatrolPrompt(e.target.value)}
+                placeholder="巡逻执行指令，例如：扫描跨分支冲突雷达，汇报当前内存与 USD 费用..."
+                className="keel-textarea w-full resize-none"
+              />
+
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-4 text-[11px] text-slate-400">
+                <div className="flex items-center gap-3 text-[11px] text-zinc-400">
                   <label className="inline-flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={patrolEnabled}
                       onChange={(e) => setPatrolEnabled(e.target.checked)}
-                      className="rounded accent-sky-500"
+                      className="accent-zinc-200"
                     />
-                    立即启用
+                    启用
                   </label>
                   <label className="inline-flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={patrolNotify}
                       onChange={(e) => setPatrolNotify(e.target.checked)}
-                      className="rounded accent-sky-500"
+                      className="accent-zinc-200"
                     />
-                    推送至远程通道
+                    推送远程
                   </label>
                 </div>
 
                 <button
                   type="submit"
                   disabled={creatingPatrol}
-                  className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
+                  className="keel-btn-primary h-7 px-3 text-[11px]"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {creatingPatrol ? '创建中...' : '创建巡逻'}
+                  {creatingPatrol ? '创建中...' : '保存'}
                 </button>
               </div>
             </form>
-          </section>
-        </>
+          )}
+
+          {/* 清爽巡逻任务列表 */}
+          <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#161619]">
+            {patrols.length === 0 ? (
+              <div className="py-8 text-center text-xs text-zinc-500">
+                暂无定时巡逻任务，点击右上角新建
+              </div>
+            ) : (
+              patrols.map((job) => {
+                const isRunning = runningPatrolId === job.id;
+                return (
+                  <div key={job.id} className="p-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              job.enabled ? 'bg-emerald-400' : 'bg-zinc-600'
+                            }`}
+                          />
+                          <span className="truncate text-[12.5px] font-medium text-zinc-100">
+                            {job.name}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 pl-3.5 font-mono text-[10.5px] text-zinc-500">
+                          每 {job.interval_minutes}m
+                          {job.notify_channels ? ' · 推送远程' : ''}
+                        </div>
+
+                        <p className="mt-1.5 pl-3.5 text-[11.5px] leading-relaxed text-zinc-400">
+                          {job.prompt}
+                        </p>
+
+                        {job.last_summary && (
+                          <div className="mt-2 ml-3.5 flex items-start gap-1.5 rounded bg-[#0e0e11] px-2.5 py-1.5 text-[11px] text-zinc-300">
+                            {job.last_success === false ? (
+                              <XCircle className="mt-0.5 h-3 w-3 shrink-0 text-rose-400" />
+                            ) : (
+                              <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate">{job.last_summary}</div>
+                              {job.last_run_at && (
+                                <div className="mt-0.5 font-mono text-[10px] text-zinc-600">
+                                  {formatRelativeTime(job.last_run_at)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() => void handleRunPatrolNow(job)}
+                          className="keel-btn-ghost h-6 px-2 text-[11px] text-zinc-300"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          {isRunning ? '...' : '运行'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleTogglePatrol(job)}
+                          className="keel-btn-ghost h-6 w-6 p-0"
+                          title={job.enabled ? '暂停' : '启用'}
+                        >
+                          {job.enabled ? (
+                            <Pause className="h-3 w-3" />
+                          ) : (
+                            <Play className="h-3 w-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeletePatrol(job)}
+                          title="删除"
+                          className="keel-btn-ghost h-6 w-6 p-0 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
       )}
 
       {/* ==================== 远程通道 ==================== */}
       {showChannels && (
-        <>
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-[12px] font-semibold text-slate-100">
-                    零端口远程消息通道
-                  </h3>
-                  <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
-                    {channels.length}
-                  </span>
-                </div>
-                <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-slate-500">
-                  <ShieldCheck className="h-3 w-3 text-sky-400/90" />
-                  0 监听端口 · Telegram 出站长轮询 + 白名单 · 仅存环境变量名
-                </p>
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-[12px] font-medium text-zinc-200">
+                  远程消息通道
+                </h3>
+                <span className="font-mono text-[10.5px] text-zinc-600 tabular-nums">
+                  {channels.length}
+                </span>
               </div>
+              <p className="mt-0.5 text-[10.5px] text-zinc-500">
+                0 监听端口 · 仅存环境变量名
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void loadAll()}
                 disabled={loading}
-                className="keel-btn-ghost h-6 w-6 px-0"
-                title="刷新远程通道"
+                className="keel-btn-ghost h-7 w-7 p-0"
+                title="刷新"
               >
                 <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               </button>
-            </div>
-
-            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#141821]">
-              {channels.length === 0 ? (
-                <div className="py-6 text-center text-xs text-slate-500">
-                  暂无远程通道，请在下方添加 Telegram / 飞书 / 通用 Webhook
-                </div>
-              ) : (
-                channels.map((ch) => {
-                  const testRes = testResultsById[ch.id];
-                  const isTesting = testingChannelId === ch.id;
-                  const metaParts: string[] = [];
-                  if (ch.token_env) metaParts.push(ch.token_env);
-                  if (ch.webhook_url_env) metaParts.push(ch.webhook_url_env);
-                  if (ch.signing_secret_env) metaParts.push(ch.signing_secret_env);
-                  if (ch.kind === 'telegram') {
-                    metaParts.push(
-                      `白名单 ${
-                        ch.allowed_chat_ids.length > 0
-                          ? ch.allowed_chat_ids.join(', ')
-                          : '空'
-                      }`,
-                    );
+              <button
+                type="button"
+                onClick={() => {
+                  if (channelFormOpen) {
+                    resetChannelForm();
+                  } else {
+                    setChannelFormOpen(true);
                   }
-
-                  return (
-                    <div key={ch.id} className="p-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                ch.enabled ? 'bg-emerald-400' : 'bg-slate-600'
-                              }`}
-                            />
-                            <span className="truncate text-[12.5px] font-medium text-slate-100">
-                              {ch.name}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 truncate pl-3 font-mono text-[10.5px] text-slate-500">
-                            {getChannelKindLabel(ch.kind)}
-                          </div>
-
-                          {metaParts.length > 0 && (
-                            <div className="mt-1 truncate pl-3 font-mono text-[10.5px] text-slate-400">
-                              {metaParts.join(' · ')}
-                            </div>
-                          )}
-
-                          {testRes && (
-                            <div
-                              className={`mt-2 ml-3 flex items-center gap-1.5 rounded bg-[#0c0f15] px-2.5 py-1 text-[11px] ${
-                                testRes.ok ? 'text-emerald-300' : 'text-rose-300'
-                              }`}
-                            >
-                              {testRes.ok ? (
-                                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <XCircle className="h-3 w-3 shrink-0" />
-                              )}
-                              <span>
-                                {testRes.message}
-                                {testRes.status_code !== null
-                                  ? ` (HTTP ${testRes.status_code})`
-                                  : ''}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={isTesting}
-                            onClick={() => void handleTestChannel(ch)}
-                            className="keel-btn-secondary h-6 px-2 text-[10.5px]"
-                          >
-                            <Send className="h-2.5 w-2.5 text-sky-400" />
-                            {isTesting ? '测试中' : '测试'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleEditChannel(ch)}
-                            className="keel-btn-ghost h-6 px-2 text-[10.5px]"
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteChannel(ch)}
-                            title="删除通道"
-                            className="keel-btn-ghost h-6 w-6 px-0 hover:text-rose-300"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
+                }}
+                className={
+                  channelFormOpen
+                    ? 'keel-btn-secondary h-7 px-2.5 text-[11px]'
+                    : 'keel-btn-primary h-7 px-2.5 text-[11px]'
+                }
+              >
+                {channelFormOpen ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                {channelFormOpen ? '收起' : '添加通道'}
+              </button>
             </div>
-          </section>
+          </div>
 
-          <div className="h-px bg-white/[0.06]" />
-
-          {/* 新增 / 更新通道表单 */}
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[12px] font-semibold text-slate-200">
-                {editingChannelId ? '编辑远程通道' : '新增远程通道'}
-              </h3>
-              {editingChannelId && (
-                <button
-                  type="button"
-                  onClick={resetChannelForm}
-                  className="text-[11px] text-slate-500 hover:text-slate-200"
-                >
-                  取消编辑
-                </button>
-              )}
-            </div>
-
+          {/* 按需展开的新增 / 编辑通道表单 */}
+          {channelFormOpen && (
             <form
               onSubmit={(e) => void handleUpsertChannel(e)}
-              className="space-y-2.5"
+              className="keel-surface space-y-2.5 p-3.5"
             >
               <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="mb-1 block text-[10.5px] text-slate-500">
-                    通道名称
-                  </label>
-                  <input
-                    type="text"
-                    value={channelName}
-                    onChange={(e) => setChannelName(e.target.value)}
-                    placeholder="例如：个人 Telegram 助手"
-                    className="keel-input w-full"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[10.5px] text-slate-500">
-                    通道类型
-                  </label>
-                  <select
-                    value={channelKind}
-                    onChange={(e) => {
-                      const next = e.target.value as ChannelKind;
-                      setChannelKind(next);
-                      if (next === 'feishu') {
-                        setChannelWebhookUrlEnv('KEEL_FEISHU_WEBHOOK_URL');
-                        setChannelSigningSecretEnv('KEEL_FEISHU_SIGNING_SECRET');
-                      } else if (next === 'generic_webhook') {
-                        setChannelWebhookUrlEnv('KEEL_WEBHOOK_URL');
-                        setChannelSigningSecretEnv('KEEL_WEBHOOK_SECRET');
-                      }
-                    }}
-                    className="keel-input w-full"
-                  >
-                    <option value="telegram" className="bg-[#141821]">
-                      Telegram（出站长轮询 · 0 端口）
-                    </option>
-                    <option value="feishu" className="bg-[#141821]">
-                      飞书（HMAC-SHA256 签名）
-                    </option>
-                    <option value="generic_webhook" className="bg-[#141821]">
-                      通用 Webhook
-                    </option>
-                  </select>
-                </div>
+                <input
+                  type="text"
+                  value={channelName}
+                  onChange={(e) => setChannelName(e.target.value)}
+                  placeholder="通道名称（如：个人 Telegram）"
+                  className="keel-input w-full"
+                />
+                <select
+                  value={channelKind}
+                  onChange={(e) => {
+                    const next = e.target.value as ChannelKind;
+                    setChannelKind(next);
+                    if (next === 'feishu') {
+                      setChannelWebhookUrlEnv('KEEL_FEISHU_WEBHOOK_URL');
+                      setChannelSigningSecretEnv('KEEL_FEISHU_SIGNING_SECRET');
+                    } else if (next === 'generic_webhook') {
+                      setChannelWebhookUrlEnv('KEEL_WEBHOOK_URL');
+                      setChannelSigningSecretEnv('KEEL_WEBHOOK_SECRET');
+                    }
+                  }}
+                  className="keel-input w-full"
+                >
+                  <option value="telegram" className="bg-[#161619]">
+                    Telegram（出站长轮询）
+                  </option>
+                  <option value="feishu" className="bg-[#161619]">
+                    飞书（HMAC-SHA256）
+                  </option>
+                  <option value="generic_webhook" className="bg-[#161619]">
+                    通用 Webhook
+                  </option>
+                </select>
               </div>
 
               {channelKind === 'telegram' ? (
                 <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="mb-1 block text-[10.5px] text-slate-500">
-                      Bot Token 环境变量名
-                    </label>
-                    <input
-                      type="text"
-                      value={channelTokenEnv}
-                      onChange={(e) => setChannelTokenEnv(e.target.value)}
-                      placeholder="KEEL_TG_BOT_TOKEN"
-                      className="keel-input w-full font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[10.5px] text-slate-500">
-                      白名单 allowed_chat_ids
-                    </label>
-                    <input
-                      type="text"
-                      value={channelAllowedChatIds}
-                      onChange={(e) => setChannelAllowedChatIds(e.target.value)}
-                      placeholder="10086001, -100200300"
-                      className="keel-input w-full font-mono"
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <label className="mb-1 block text-[10.5px] text-slate-500">
-                      可选 API Base URL（默认 https://api.telegram.org）
-                    </label>
-                    <input
-                      type="text"
-                      value={channelApiBaseUrl}
-                      onChange={(e) => setChannelApiBaseUrl(e.target.value)}
-                      placeholder="https://api.telegram.org"
-                      className="keel-input w-full font-mono"
-                    />
-                  </div>
+                  <input
+                    type="text"
+                    value={channelTokenEnv}
+                    onChange={(e) => setChannelTokenEnv(e.target.value)}
+                    placeholder="KEEL_TG_BOT_TOKEN"
+                    className="keel-input w-full font-mono text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={channelAllowedChatIds}
+                    onChange={(e) => setChannelAllowedChatIds(e.target.value)}
+                    placeholder="白名单 Chat IDs"
+                    className="keel-input w-full font-mono text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={channelApiBaseUrl}
+                    onChange={(e) => setChannelApiBaseUrl(e.target.value)}
+                    placeholder="可选 API Base URL（默认 api.telegram.org）"
+                    className="keel-input col-span-2 w-full font-mono text-[11px]"
+                  />
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="mb-1 block text-[10.5px] text-slate-500">
-                      Webhook URL 环境变量名
-                    </label>
-                    <input
-                      type="text"
-                      value={channelWebhookUrlEnv}
-                      onChange={(e) => setChannelWebhookUrlEnv(e.target.value)}
-                      className="keel-input w-full font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[10.5px] text-slate-500">
-                      签名密钥环境变量名
-                    </label>
-                    <input
-                      type="text"
-                      value={channelSigningSecretEnv}
-                      onChange={(e) => setChannelSigningSecretEnv(e.target.value)}
-                      className="keel-input w-full font-mono"
-                    />
-                  </div>
+                  <input
+                    type="text"
+                    value={channelWebhookUrlEnv}
+                    onChange={(e) => setChannelWebhookUrlEnv(e.target.value)}
+                    placeholder="Webhook URL 环境变量名"
+                    className="keel-input w-full font-mono text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={channelSigningSecretEnv}
+                    onChange={(e) => setChannelSigningSecretEnv(e.target.value)}
+                    placeholder="签名密钥环境变量名"
+                    className="keel-input w-full font-mono text-[11px]"
+                  />
                 </div>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div className="flex items-center gap-4 text-[11px] text-slate-400">
+                <div className="flex items-center gap-3 text-[11px] text-zinc-400">
                   <label className="inline-flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={channelEnabled}
                       onChange={(e) => setChannelEnabled(e.target.checked)}
-                      className="rounded accent-sky-500"
+                      className="accent-zinc-200"
                     />
-                    启用通道
+                    启用
                   </label>
                   {channelKind === 'telegram' && (
                     <label className="inline-flex cursor-pointer items-center gap-1.5">
@@ -844,9 +706,9 @@ export function PatrolAndChannelsPanel({
                         type="checkbox"
                         checked={channelPollInbound}
                         onChange={(e) => setChannelPollInbound(e.target.checked)}
-                        className="rounded accent-sky-500"
+                        className="accent-zinc-200"
                       />
-                      启用入站长轮询
+                      入站轮询
                     </label>
                   )}
                 </div>
@@ -854,19 +716,120 @@ export function PatrolAndChannelsPanel({
                 <button
                   type="submit"
                   disabled={savingChannel}
-                  className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
+                  className="keel-btn-primary h-7 px-3 text-[11px]"
                 >
-                  <Plus className="h-3.5 w-3.5" />
                   {savingChannel
                     ? '保存中...'
                     : editingChannelId
-                      ? '更新通道'
-                      : '保存通道'}
+                      ? '更新'
+                      : '保存'}
                 </button>
               </div>
             </form>
-          </section>
-        </>
+          )}
+
+          {/* 清爽已配置通道清单 */}
+          <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#161619]">
+            {channels.length === 0 ? (
+              <div className="py-8 text-center text-xs text-zinc-500">
+                暂无远程通道，点击右上角添加
+              </div>
+            ) : (
+              channels.map((ch) => {
+                const testRes = testResultsById[ch.id];
+                const isTesting = testingChannelId === ch.id;
+                const metaParts: string[] = [];
+                if (ch.token_env) metaParts.push(ch.token_env);
+                if (ch.webhook_url_env) metaParts.push(ch.webhook_url_env);
+                if (ch.signing_secret_env) metaParts.push(ch.signing_secret_env);
+                if (ch.kind === 'telegram') {
+                  metaParts.push(
+                    `白名单 ${
+                      ch.allowed_chat_ids.length > 0
+                        ? ch.allowed_chat_ids.join(', ')
+                        : '空'
+                    }`,
+                  );
+                }
+
+                return (
+                  <div key={ch.id} className="p-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              ch.enabled ? 'bg-emerald-400' : 'bg-zinc-600'
+                            }`}
+                          />
+                          <span className="truncate text-[12.5px] font-medium text-zinc-100">
+                            {ch.name}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate pl-3.5 font-mono text-[10.5px] text-zinc-500">
+                          {getChannelKindLabel(ch.kind)}
+                        </div>
+
+                        {metaParts.length > 0 && (
+                          <div className="mt-1 truncate pl-3.5 font-mono text-[10.5px] text-zinc-400">
+                            {metaParts.join(' · ')}
+                          </div>
+                        )}
+
+                        {testRes && (
+                          <div
+                            className={`mt-2 ml-3.5 flex items-center gap-1.5 rounded bg-[#0e0e11] px-2.5 py-1 text-[11px] ${
+                              testRes.ok ? 'text-emerald-300' : 'text-rose-300'
+                            }`}
+                          >
+                            {testRes.ok ? (
+                              <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            ) : (
+                              <XCircle className="h-3 w-3 shrink-0" />
+                            )}
+                            <span>
+                              {testRes.message}
+                              {testRes.status_code !== null
+                                ? ` (HTTP ${testRes.status_code})`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={isTesting}
+                          onClick={() => void handleTestChannel(ch)}
+                          className="keel-btn-ghost h-6 px-2 text-[11px] text-zinc-300"
+                        >
+                          <Send className="h-2.5 w-2.5" />
+                          {isTesting ? '...' : '测试'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleEditChannel(ch)}
+                          className="keel-btn-ghost h-6 px-2 text-[11px]"
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteChannel(ch)}
+                          title="删除"
+                          className="keel-btn-ghost h-6 w-6 p-0 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
       )}
     </div>
   );

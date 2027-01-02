@@ -167,7 +167,7 @@ class KeelMockEngine {
       id: 'bot-msg-4',
       role: 'assistant',
       content:
-        '已通过 KeelDive 读取当前前台桌面状态：\n• 前台应用：Keel（dev.keel.app）\n• 识别到 6 个 Set-of-Mark 可交互元素（#1 工作区、#2 Diff 审阅、#3 赛马、#4 Personal Agent、#5 休眠空闲、#6 0 监听端口）。\n• 隐私应用黑名单（8 项）正常生效，默认 Dry-Run 安全预览已启用。',
+        '已通过 KeelDive 读取当前前台桌面状态：\n• 前台应用：Keel（dev.keel.app）\n• 识别到 6 个 Set-of-Mark 可交互元素（#1 工作区、#2 Diff、#3 赛马、#4 助手、#5 休眠空闲、#6 0 监听端口）。\n• 隐私应用黑名单（8 项）正常生效，默认 Dry-Run 安全预览已启用。',
       source: 'floating_bar',
       tool_calls: [
         {
@@ -3432,7 +3432,7 @@ class KeelMockEngine {
       {
         mark_id: 2,
         role: 'AXButton',
-        title: 'Diff 审阅',
+        title: 'Diff',
         frame: { x: 252, y: 42, width: 112, height: 30 },
         enabled: true,
         actionable: true,
@@ -3450,7 +3450,7 @@ class KeelMockEngine {
       {
         mark_id: 4,
         role: 'AXButton',
-        title: 'Personal Agent',
+        title: '助手',
         frame: { x: 518, y: 42, width: 118, height: 30 },
         enabled: true,
         actionable: true,
