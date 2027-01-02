@@ -65,7 +65,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = "Keel"
         window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = NSColor(srgbRed: 0.059, green: 0.071, blue: 0.098, alpha: 1.0)
+        window.backgroundColor = NSColor(srgbRed: 0.071, green: 0.071, blue: 0.078, alpha: 1.0)
         window.minSize = NSSize(width: 960, height: 600)
         window.isReleasedWhenClosed = false
         window.center()

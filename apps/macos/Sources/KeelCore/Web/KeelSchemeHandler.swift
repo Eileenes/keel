@@ -374,21 +374,21 @@ public final class KeelSchemeHandler: NSObject, WKURLSchemeHandler {
       <style>
         body {
           margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-          background: #0b0d12; color: #e6ecf5; display: flex; align-items: center;
+          background: #0d0d0f; color: #ececef; display: flex; align-items: center;
           justify-content: center; height: 100vh;
         }
         .card {
           max-width: 520px; padding: 28px 32px; border-radius: 10px;
-          background: #141821; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 16px 40px rgba(0,0,0,0.45);
+          background: #161619; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 16px 40px rgba(0,0,0,0.45);
         }
-        h2 { margin: 0 0 12px; font-size: 17px; color: #f8fafc; }
-        p { margin: 8px 0; font-size: 13px; line-height: 1.65; color: #8f9bb0; }
+        h2 { margin: 0 0 12px; font-size: 17px; color: #f4f4f5; }
+        p { margin: 8px 0; font-size: 13px; line-height: 1.65; color: #8e8e98; }
         code {
           display: inline-block; padding: 2px 6px; border-radius: 4px;
-          background: #0c0f15; color: #7dd3fc; font-family: ui-monospace, Menlo, monospace;
+          background: #0e0e11; color: #e4e4e7; font-family: ui-monospace, Menlo, monospace;
         }
         .meta {
-          font-size: 12px; color: #7dd3fc; font-family: ui-monospace, Menlo, monospace;
+          font-size: 12px; color: #a1a1aa; font-family: ui-monospace, Menlo, monospace;
         }
       </style>
     </head>

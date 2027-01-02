@@ -716,7 +716,7 @@ export function WorkspaceBoard({
                                   {formatBytes(rss)}
                                 </button>
 
-                                <span className="w-[54px] text-right font-mono text-[11.5px] text-zinc-500">
+                                <span className="w-[68px] whitespace-nowrap text-right font-mono text-[11.5px] text-zinc-500">
                                   {item.cost && item.cost.estimated_cost_usd > 0
                                     ? formatUsd(item.cost.estimated_cost_usd)
                                     : session

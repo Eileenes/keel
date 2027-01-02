@@ -322,7 +322,7 @@ export function DiveControlPanel({
             </div>
 
             {observation.elements.length > 0 && (
-              <div className="max-h-40 divide-y divide-white/[0.045] overflow-y-auto font-mono text-[11px]">
+              <div className="max-h-[196px] divide-y divide-white/[0.045] overflow-y-auto font-mono text-[11px]">
                 {observation.elements.map((el) => (
                   <button
                     key={el.mark_id}
