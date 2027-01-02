@@ -390,19 +390,19 @@ export function PatrolAndChannelsPanel({
                     <div key={job.id} className="p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex items-center gap-1.5">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                 job.enabled ? 'bg-emerald-400' : 'bg-slate-600'
                               }`}
                             />
-                            <span className="text-[12.5px] font-medium text-slate-100">
+                            <span className="truncate text-[12.5px] font-medium text-slate-100">
                               {job.name}
                             </span>
-                            <span className="font-mono text-[10.5px] text-slate-500">
-                              · 每 {job.interval_minutes}m
-                              {job.notify_channels ? ' · 推送远程' : ''}
-                            </span>
+                          </div>
+                          <div className="mt-0.5 pl-3 font-mono text-[10.5px] text-slate-500">
+                            每 {job.interval_minutes}m
+                            {job.notify_channels ? ' · 推送远程' : ''}
                           </div>
 
                           <p className="mt-1 pl-3 text-[11.5px] leading-relaxed text-slate-400">
@@ -618,18 +618,18 @@ export function PatrolAndChannelsPanel({
                     <div key={ch.id} className="p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex items-center gap-1.5">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                 ch.enabled ? 'bg-emerald-400' : 'bg-slate-600'
                               }`}
                             />
-                            <span className="text-[12.5px] font-medium text-slate-100">
+                            <span className="truncate text-[12.5px] font-medium text-slate-100">
                               {ch.name}
                             </span>
-                            <span className="font-mono text-[10.5px] text-slate-500">
-                              · {getChannelKindLabel(ch.kind)}
-                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate pl-3 font-mono text-[10.5px] text-slate-500">
+                            {getChannelKindLabel(ch.kind)}
                           </div>
 
                           {metaParts.length > 0 && (

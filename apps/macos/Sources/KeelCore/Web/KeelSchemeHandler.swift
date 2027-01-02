@@ -373,23 +373,22 @@ public final class KeelSchemeHandler: NSObject, WKURLSchemeHandler {
       <title>Keel Web UI 离线引导</title>
       <style>
         body {
-          margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-          background: #14161a; color: #e5e7eb; display: flex; align-items: center;
+          margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+          background: #0b0d12; color: #e6ecf5; display: flex; align-items: center;
           justify-content: center; height: 100vh;
         }
         .card {
-          max-width: 520px; padding: 28px 32px; border-radius: 12px;
-          background: #1e222a; border: 1px solid #2e3440; box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+          max-width: 520px; padding: 28px 32px; border-radius: 10px;
+          background: #141821; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 16px 40px rgba(0,0,0,0.45);
         }
-        h2 { margin: 0 0 12px; font-size: 18px; color: #f9fafb; }
-        p { margin: 8px 0; font-size: 13px; line-height: 1.6; color: #9ca3af; }
+        h2 { margin: 0 0 12px; font-size: 17px; color: #f8fafc; }
+        p { margin: 8px 0; font-size: 13px; line-height: 1.65; color: #8f9bb0; }
         code {
           display: inline-block; padding: 2px 6px; border-radius: 4px;
-          background: #111317; color: #93c5fd; font-family: ui-monospace, Menlo, monospace;
+          background: #0c0f15; color: #7dd3fc; font-family: ui-monospace, Menlo, monospace;
         }
-        .badge {
-          display: inline-block; padding: 3px 8px; border-radius: 999px;
-          background: rgba(16, 185, 129, 0.15); color: #34d399; font-size: 12px; margin-bottom: 12px;
+        .meta {
+          font-size: 12px; color: #7dd3fc; font-family: ui-monospace, Menlo, monospace;
         }
       </style>
     </head>
@@ -397,13 +396,14 @@ public final class KeelSchemeHandler: NSObject, WKURLSchemeHandler {
       <div class="card">
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
           <svg width="28" height="28" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect width="512" height="512" rx="116" fill="#11151d"/>
-            <rect x="4" y="4" width="504" height="504" rx="112" stroke="rgba(255,255,255,0.2)" stroke-width="10"/>
-            <path d="M 116 112 L 176 90 L 176 402 L 116 422 Z" fill="#e2e8f0"/>
-            <path d="M 206 226 L 340 92 L 392 92 L 392 124 L 256 260 L 206 260 Z" fill="#34d399"/>
-            <path d="M 264 286 L 308 242 L 396 418 L 328 418 Z" fill="#10b981"/>
+            <rect width="512" height="512" rx="116" fill="#0f1522"/>
+            <rect x="4" y="4" width="504" height="504" rx="112" stroke="rgba(148,184,230,0.22)" stroke-width="8"/>
+            <path d="M 238 74 C 168 142 114 228 88 334 L 154 362 C 174 288 204 226 238 178 Z" fill="#dce4ef"/>
+            <path d="M 274 74 C 344 142 398 228 424 334 L 358 362 C 338 288 308 226 274 178 Z" fill="#38bdf8"/>
+            <path d="M 256 208 L 292 292 L 256 442 L 220 292 Z" fill="#2563eb"/>
+            <path d="M 256 208 L 256 442 L 220 292 Z" fill="#ffffff" fill-opacity="0.28"/>
           </svg>
-          <div class="badge" style="margin:0;">keel-ui:// 零端口加载</div>
+          <div class="meta">keel-ui:// · 0 监听端口</div>
         </div>
         <h2>Web UI 静态产物尚未构建</h2>
         <p>当前未在 Bundle 或 <code>apps/web-ui/dist</code> 找到前端构建产物。</p>
