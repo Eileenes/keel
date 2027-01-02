@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/keel-logo.png" alt="Keel Logo" width="96" height="96" />
+
 # Keel
 
 **The ~32 MB, Zero-Port Native macOS Personal Agent & Multi-Agent Coding Workbench.**

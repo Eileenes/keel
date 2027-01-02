@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/keel-logo.png" alt="Keel 龙骨 Logo" width="96" height="96" />
+
 # Keel
 
 **32 MB 整包、默认 0 端口的 macOS 原生 Personal Agent 与多 Agent 编程工作台**
