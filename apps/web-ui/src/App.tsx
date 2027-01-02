@@ -15,6 +15,11 @@ import { KeelLogo } from './components/KeelLogo';
 import { StatusBar } from './components/StatusBar';
 import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
+import {
+  AddRepoModal,
+  ArchiveWorktreeModal,
+  CreateWorktreeModal,
+} from './features/kanban/WorkspaceModals';
 import { PersonalAgentView } from './features/personal-agent/PersonalAgentView';
 import { RaceCompareBoard } from './features/race-compare/RaceCompareBoard';
 import { keelBridge, type UiToastMessage } from './lib/bridge';
@@ -41,6 +46,7 @@ import type {
   SessionCostUsage,
   SyncStrategy,
   ViewTab,
+  WorktreeArchiveResult,
   WorktreeListItem,
   WorktreeSyncResult,
 } from './lib/types';
@@ -96,6 +102,10 @@ export function App() {
   });
   const [extensionPairingToken, setExtensionPairingToken] = useState<string | null>(null);
   const [pairingModalOpen, setPairingModalOpen] = useState(false);
+  const [addRepoModalOpen, setAddRepoModalOpen] = useState(false);
+  const [createWtModalOpen, setCreateWtModalOpen] = useState(false);
+  const [createWtRepoId, setCreateWtRepoId] = useState<string | undefined>(undefined);
+  const [archiveTarget, setArchiveTarget] = useState<WorktreeListItem | null>(null);
   const [togglingExtension, setTogglingExtension] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'addr' | 'token' | 'all' | null>(null);
 
@@ -385,6 +395,80 @@ export function App() {
     await keelBridge.call('session.suspend', { session_id: sessionId });
     await loadWorkspaceSnapshot();
     keelBridge.notifyToast({ title: '已软休眠会话并回收子进程内存', tone: 'info' });
+  };
+
+  const handleAddRepo = async (payload: { root_path: string; name?: string }) => {
+    try {
+      const resp = await keelBridge.call<{ repo: Repo }>('repo.add', payload);
+      await loadWorkspaceSnapshot();
+      keelBridge.notifyToast({
+        title: `已注册仓库：${resp.repo.name}`,
+        detail: resp.repo.root_path,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '注册仓库失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+      throw err;
+    }
+  };
+
+  const handleCreateWorktree = async (payload: {
+    repo_id: string;
+    name: string;
+    base_ref?: string;
+    agent_kind: AgentKind;
+    prompt?: string;
+    preset_id?: string;
+  }) => {
+    try {
+      await keelBridge.call('worktree.create', payload);
+      await loadWorkspaceSnapshot();
+      keelBridge.notifyToast({
+        title: `已创建隔离 Worktree：${payload.name}`,
+        detail: `Agent: ${payload.agent_kind} · 已独立分配端口与依赖`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '创建 Worktree 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+      throw err;
+    }
+  };
+
+  const handleArchiveWorktree = async (payload: {
+    worktree_id: string;
+    force_kill_pgid: boolean;
+    delete_branch: boolean;
+  }) => {
+    try {
+      const res = await keelBridge.call<WorktreeArchiveResult>(
+        'worktree.archive',
+        payload,
+      );
+      await loadWorkspaceSnapshot();
+      keelBridge.notifyToast({
+        title: '已归档 Worktree 并清理进程树',
+        detail:
+          res.killed_pids.length > 0
+            ? `回收 ${res.killed_pids.length} 个子进程 PID`
+            : '零孤儿进程残留',
+        tone: 'info',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '归档 Worktree 失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+      throw err;
+    }
   };
 
   const handleResumeSession = async (sessionId: string) => {
@@ -771,6 +855,11 @@ export function App() {
             onOpenAgent={() => setActiveTab('agent')}
             onOpenWorktreeDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}
+            onOpenAddRepo={() => setAddRepoModalOpen(true)}
+            onOpenCreateWorktree={(repoId) => {
+              setCreateWtRepoId(repoId);
+              setCreateWtModalOpen(true);
+            }}
             onOpenPairingModal={() => void handleOpenPairingModal()}
           />
         )}
@@ -793,6 +882,11 @@ export function App() {
               onRespondPermission={handleRespondPermission}
               onOpenDiff={handleOpenDiff}
               onFocusTerminal={handleFocusTerminal}
+              onOpenCreateWorktree={(repoId) => {
+                setCreateWtRepoId(repoId);
+                setCreateWtModalOpen(true);
+              }}
+              onRequestArchiveWorktree={(item) => setArchiveTarget(item)}
             />
           )}
 
@@ -848,8 +942,33 @@ export function App() {
         onClose={() => setCommandPaletteOpen(false)}
         onSelectTab={setActiveTab}
         onOpenDiff={handleOpenDiff}
+        onOpenAddRepo={() => setAddRepoModalOpen(true)}
+        onOpenCreateWorktree={() => {
+          setCreateWtRepoId(undefined);
+          setCreateWtModalOpen(true);
+        }}
         onSuspendAllIdle={() => void handleSuspendAllIdle()}
         onOpenPairingModal={() => void handleOpenPairingModal()}
+      />
+
+      <AddRepoModal
+        open={addRepoModalOpen}
+        onClose={() => setAddRepoModalOpen(false)}
+        onSubmit={handleAddRepo}
+      />
+
+      <CreateWorktreeModal
+        open={createWtModalOpen}
+        repos={repos}
+        initialRepoId={createWtRepoId}
+        onClose={() => setCreateWtModalOpen(false)}
+        onSubmit={handleCreateWorktree}
+      />
+
+      <ArchiveWorktreeModal
+        target={archiveTarget}
+        onClose={() => setArchiveTarget(null)}
+        onConfirm={handleArchiveWorktree}
       />
 
       {/* Chrome Design Mode 配对弹窗 */}

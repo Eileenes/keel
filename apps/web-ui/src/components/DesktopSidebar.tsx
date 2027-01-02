@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Chrome,
   FolderGit2,
+  Plus,
   Search,
   Terminal,
 } from 'lucide-react';
@@ -29,6 +30,8 @@ interface DesktopSidebarProps {
   onOpenAgent: () => void;
   onOpenWorktreeDiff: (worktreeId: string) => void;
   onFocusTerminal: (worktreeId: string, sessionId: string | null) => void;
+  onOpenAddRepo: () => void;
+  onOpenCreateWorktree: (repoId?: string) => void;
   onOpenPairingModal: () => void;
 }
 
@@ -41,6 +44,8 @@ export function DesktopSidebar({
   onOpenAgent,
   onOpenWorktreeDiff,
   onFocusTerminal,
+  onOpenAddRepo,
+  onOpenCreateWorktree,
   onOpenPairingModal,
 }: DesktopSidebarProps) {
   const [filterText, setFilterText] = useState('');
@@ -112,7 +117,17 @@ export function DesktopSidebar({
         {/* 分组 2：项目与单行 Worktree 树 */}
         <div className="mb-1 flex items-center justify-between px-2 text-[10.5px] font-medium text-zinc-500">
           <span>项目</span>
-          <span className="font-mono text-zinc-600">{activeWorktrees.length}</span>
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-zinc-600">{activeWorktrees.length}</span>
+            <button
+              type="button"
+              onClick={onOpenAddRepo}
+              title="注册 Git 仓库 (⌘O)"
+              className="inline-flex h-4 w-4 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+          </div>
         </div>
 
         <div className="space-y-2">
@@ -120,17 +135,17 @@ export function DesktopSidebar({
             const collapsed = Boolean(collapsedRepos[repo.id]);
             return (
               <div key={repo.id}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCollapsedRepos((prev) => ({
-                      ...prev,
-                      [repo.id]: !prev[repo.id],
-                    }))
-                  }
-                  className="flex w-full items-center justify-between gap-1.5 rounded-md px-1.5 py-1 text-left transition hover:bg-white/[0.04]"
-                >
-                  <div className="flex min-w-0 items-center gap-1.5">
+                <div className="group flex w-full items-center justify-between gap-1 rounded-md px-1.5 py-1 transition hover:bg-white/[0.04]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedRepos((prev) => ({
+                        ...prev,
+                        [repo.id]: !prev[repo.id],
+                      }))
+                    }
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
                     {collapsed ? (
                       <ChevronRight className="h-3 w-3 shrink-0 text-zinc-600" />
                     ) : (
@@ -140,11 +155,19 @@ export function DesktopSidebar({
                     <span className="truncate text-[12px] font-medium text-zinc-200">
                       {repo.name}
                     </span>
-                  </div>
-                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-600">
+                  </button>
+                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-600 group-hover:hidden">
                     {items.length}
                   </span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenCreateWorktree(repo.id)}
+                    title={`在 ${repo.name} 中新建 Worktree`}
+                    className="hidden h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-400 transition hover:bg-white/[0.1] hover:text-white group-hover:inline-flex"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
 
                 {!collapsed && (
                   <div className="mt-0.5 space-y-0.5 pl-2">

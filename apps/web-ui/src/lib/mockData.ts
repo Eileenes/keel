@@ -40,6 +40,7 @@ import type {
   PickWinnerResponse,
   PrChecksResult,
   PrCreateResult,
+  ProcessMetrics,
   QueuedPromptItem,
   RaceGroup,
   RemoteChannelConfig,
@@ -1732,6 +1733,147 @@ class KeelMockEngine {
       case 'repo.list':
         return { repos: [...this.repos] };
 
+      case 'repo.add': {
+        const rootPath = String(params.root_path ?? '').trim();
+        if (!rootPath) {
+          throw new Error('仓库路径不能为空');
+        }
+        const existing = this.repos.find((r) => r.root_path === rootPath);
+        if (existing) {
+          return { repo: existing };
+        }
+        const fallbackName =
+          rootPath.split('/').filter(Boolean).pop() ?? 'new-repo';
+        const name = String(params.name ?? '').trim() || fallbackName;
+        const repo: Repo = {
+          id: `repo-${Date.now().toString(36)}`,
+          name,
+          root_path: rootPath,
+          default_branch: 'main',
+          created_at: Date.now(),
+        };
+        this.repos = [...this.repos, repo];
+        return { repo };
+      }
+
+      case 'repo.remove': {
+        const repoId = String(params.repo_id ?? '');
+        const existed = this.repos.some((r) => r.id === repoId);
+        this.repos = this.repos.filter((r) => r.id !== repoId);
+        this.worktrees = this.worktrees.filter(
+          (w) => w.worktree.repo_id !== repoId,
+        );
+        this.emit('event.global_memory', this.computeGlobalMemory());
+        return { removed: existed };
+      }
+
+      case 'worktree.create': {
+        const repoId = String(params.repo_id ?? '');
+        const name = String(params.name ?? '').trim();
+        if (!repoId || !name) {
+          throw new Error('仓库 ID 与 Worktree 名称不能为空');
+        }
+        const repo = this.repos.find((r) => r.id === repoId);
+        if (!repo) {
+          throw new Error(`未找到目标仓库: ${repoId}`);
+        }
+        const baseRef =
+          String(params.base_ref ?? '').trim() || repo.default_branch || 'main';
+        const agentKind = (params.agent_kind as AgentKind) || 'claude';
+        const nowTs = Date.now();
+        const safeSlug = name.replace(/[^a-zA-Z0-9/_-]+/g, '-');
+        const wtId = `wt-${nowTs.toString(36)}`;
+        const sessionId = `sess-${nowTs.toString(36)}`;
+        const maxPort = this.worktrees.reduce(
+          (acc, w) => Math.max(acc, w.worktree.allocated_port),
+          14060,
+        );
+        const allocatedPort = maxPort + 10;
+
+        const worktree = {
+          id: wtId,
+          repo_id: repo.id,
+          name,
+          branch: `${repo.name}/${safeSlug.replace(/\//g, '-')}`,
+          base_ref: baseRef,
+          worktree_path: `${repo.root_path}/.keel/worktrees/${safeSlug}`,
+          allocated_port: allocatedPort,
+          status: 'active' as const,
+          created_at: nowTs,
+        };
+        const mockPid = 41000 + Math.floor(Math.random() * 900);
+        const session = {
+          id: sessionId,
+          stream_id: this.worktrees.length + 11,
+          worktree_id: wtId,
+          agent_kind: agentKind,
+          transport_mode:
+            agentKind === 'acp' ? ('acp' as const) : ('pty' as const),
+          state: params.prompt ? ('working' as const) : ('idle' as const),
+          pgid: mockPid,
+          resume_token: null,
+          last_rss_bytes: 168 * MB,
+          peak_rss_bytes: 168 * MB,
+          updated_at: nowTs,
+        };
+        const metrics: ProcessMetrics = {
+          worktree_id: wtId,
+          session_id: sessionId,
+          total_rss_bytes: 168 * MB,
+          agent_rss_bytes: 168 * MB,
+          mcp_rss_bytes: 0,
+          dev_server_rss_bytes: 0,
+          listening_ports: [],
+          processes: [
+            {
+              pid: mockPid,
+              ppid: 1,
+              name: agentKind,
+              command: `${agentKind} --worktree ${name}`,
+              rss_bytes: 168 * MB,
+              category: 'agent',
+              listening_ports: [],
+            },
+          ],
+          sampled_at: nowTs,
+        };
+
+        this.worktrees = [
+          {
+            worktree,
+            session,
+            metrics,
+            dirty_files_count: 0,
+            open_annotations_count: 0,
+            queued_prompts_count: 0,
+            cost: null,
+          },
+          ...this.worktrees,
+        ];
+        this.emit('event.global_memory', this.computeGlobalMemory());
+        return { worktree, session };
+      }
+
+      case 'worktree.archive': {
+        const wtId = String(params.worktree_id ?? '');
+        const target = this.worktrees.find((w) => w.worktree.id === wtId);
+        if (!target) {
+          return { archived: false, killed_pids: [] };
+        }
+        const killedPids =
+          params.force_kill_pgid !== false && target.metrics
+            ? target.metrics.processes.map((p) => p.pid)
+            : target.session?.pgid
+              ? [target.session.pgid]
+              : [];
+        target.worktree.status = 'archived';
+        if (target.session) {
+          target.session.state = 'suspended';
+        }
+        this.emit('event.global_memory', this.computeGlobalMemory());
+        return { archived: true, killed_pids: killedPids };
+      }
+
       case 'worktree.list': {
         const repoId = params.repo_id as string | undefined;
         const includeArchived = Boolean(params.include_archived);
@@ -1997,6 +2139,62 @@ class KeelMockEngine {
           ],
         };
         return fallback;
+      }
+
+      case 'git.log': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const limit = Number(params.limit ?? 20);
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        const head =
+          this.diffsByWorktree[worktreeId]?.commit_hash ?? 'a4f83d2c91b0';
+        const nowSec = Math.floor(Date.now() / 1000);
+        const commits = [
+          {
+            hash: head,
+            short_hash: head.slice(0, 7),
+            author: 'Keel Agent',
+            message: `feat(${target?.worktree.name ?? worktreeId}): tighten guardrails and add unit coverage`,
+            timestamp: nowSec - 60 * 14,
+          },
+          {
+            hash: '8e21b4c09f1d',
+            short_hash: '8e21b4c',
+            author: 'Developer',
+            message: 'refactor: isolate daemon control-plane boundary over 0o600 UDS',
+            timestamp: nowSec - 60 * 95,
+          },
+          {
+            hash: '5b7c19e24a03',
+            short_hash: '5b7c19e',
+            author: 'Developer',
+            message: `chore: branch off ${target?.worktree.base_ref ?? 'main'} baseline`,
+            timestamp: nowSec - 60 * 240,
+          },
+        ].slice(0, Math.max(1, limit));
+        return { commits };
+      }
+
+      case 'git.merge_to_base': {
+        const worktreeId = String(params.worktree_id ?? '');
+        const target = this.worktrees.find((w) => w.worktree.id === worktreeId);
+        if (!target) {
+          throw new Error(`未找到目标 Worktree: ${worktreeId}`);
+        }
+        const commitHash = `m${Date.now().toString(16).slice(-7)}e8c12`;
+        const existingDiff = this.diffsByWorktree[worktreeId];
+        if (existingDiff) {
+          existingDiff.commit_hash = commitHash;
+          existingDiff.files = [];
+        }
+        this.emit('event.git_changed', {
+          worktree_id: worktreeId,
+          commit_hash: commitHash,
+        });
+        return {
+          merged: true,
+          target_branch: target.worktree.base_ref,
+          commit_hash: commitHash,
+        };
       }
 
       case 'git.commit': {

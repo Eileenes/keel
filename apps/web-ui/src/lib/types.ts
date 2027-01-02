@@ -688,6 +688,28 @@ export interface DiveExecuteResult {
   elapsed_ms: number;
 }
 
+/** 分支提交历史记录（与 keel-daemon::worktree_engine::GitLogCommit 对齐） */
+export interface GitLogCommit {
+  hash: string;
+  short_hash: string;
+  author: string;
+  message: string;
+  timestamp: number;
+}
+
+/** 本地合入基准分支结果（git.merge_to_base） */
+export interface GitMergeResult {
+  merged: boolean;
+  target_branch: string;
+  commit_hash: string;
+}
+
+/** Worktree 归档清场结果（worktree.archive） */
+export interface WorktreeArchiveResult {
+  archived: boolean;
+  killed_pids: number[];
+}
+
 /** 前端主导航视图标识 */
 export type ViewTab = 'kanban' | 'diff' | 'race' | 'agent';
 

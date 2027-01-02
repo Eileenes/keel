@@ -3,10 +3,12 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   Chrome,
+  FolderGit2,
   GitBranch,
   GitCompare,
   KanbanSquare,
   Moon,
+  Plus,
   Search,
   Trophy,
 } from 'lucide-react';
@@ -19,6 +21,8 @@ interface CommandPaletteModalProps {
   onClose: () => void;
   onSelectTab: (tab: ViewTab) => void;
   onOpenDiff: (worktreeId: string) => void;
+  onOpenAddRepo: () => void;
+  onOpenCreateWorktree: () => void;
   onSuspendAllIdle: () => void;
   onOpenPairingModal: () => void;
 }
@@ -30,7 +34,7 @@ interface PaletteEntry {
   subtitle?: string;
   shortcut?: string;
   dotClass?: string;
-  icon: 'kanban' | 'diff' | 'race' | 'agent' | 'worktree' | 'moon' | 'chrome';
+  icon: 'kanban' | 'diff' | 'race' | 'agent' | 'worktree' | 'moon' | 'chrome' | 'repo' | 'plus';
   run: () => void;
 }
 
@@ -40,6 +44,8 @@ export function CommandPaletteModal({
   onClose,
   onSelectTab,
   onOpenDiff,
+  onOpenAddRepo,
+  onOpenCreateWorktree,
   onSuspendAllIdle,
   onOpenPairingModal,
 }: CommandPaletteModalProps) {
@@ -85,6 +91,24 @@ export function CommandPaletteModal({
         run: () => onSelectTab('agent'),
       },
       {
+        id: 'act-create-wt',
+        group: '操作',
+        title: '新建隔离 Worktree',
+        subtitle: '自动 APFS 克隆依赖、独立端口并启动 CLI Agent',
+        shortcut: '⌘N',
+        icon: 'plus',
+        run: onOpenCreateWorktree,
+      },
+      {
+        id: 'act-add-repo',
+        group: '操作',
+        title: '注册本地 Git 仓库',
+        subtitle: '将本地项目纳入 Keel 多 Agent 工作区管理',
+        shortcut: '⌘O',
+        icon: 'repo',
+        run: onOpenAddRepo,
+      },
+      {
         id: 'act-suspend-idle',
         group: '操作',
         title: '安全休眠全部空闲 Agent',
@@ -119,7 +143,15 @@ export function CommandPaletteModal({
       });
 
     return [...base, ...wtEntries];
-  }, [worktrees, onSelectTab, onOpenDiff, onSuspendAllIdle, onOpenPairingModal]);
+  }, [
+    worktrees,
+    onSelectTab,
+    onOpenDiff,
+    onOpenAddRepo,
+    onOpenCreateWorktree,
+    onSuspendAllIdle,
+    onOpenPairingModal,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -160,6 +192,10 @@ export function CommandPaletteModal({
         return <Moon className={cls} />;
       case 'chrome':
         return <Chrome className={cls} />;
+      case 'repo':
+        return <FolderGit2 className={cls} />;
+      case 'plus':
+        return <Plus className={cls} />;
       case 'worktree':
         return <GitBranch className={cls} />;
     }

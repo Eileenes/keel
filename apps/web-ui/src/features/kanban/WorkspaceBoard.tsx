@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowUp,
   Check,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   ListOrdered,
   Pause,
   Play,
+  Plus,
   Radar,
   RefreshCw,
   Send,
@@ -64,6 +66,8 @@ interface WorkspaceBoardProps {
   ) => Promise<void>;
   onOpenDiff: (worktreeId: string) => void;
   onFocusTerminal: (worktreeId: string, sessionId: string | null) => void;
+  onOpenCreateWorktree: (repoId?: string) => void;
+  onRequestArchiveWorktree: (item: WorktreeListItem) => void;
 }
 
 interface StatusGroupDef {
@@ -96,6 +100,8 @@ export function WorkspaceBoard({
   onRespondPermission,
   onOpenDiff,
   onFocusTerminal,
+  onOpenCreateWorktree,
+  onRequestArchiveWorktree,
 }: WorkspaceBoardProps) {
   // 默认采用 Linear / Orca 风格的极简分组列表视图，一目了然且无空洞大竖框
   const [viewMode, setViewMode] = useState<'list' | 'board'>('list');
@@ -483,6 +489,20 @@ export function WorkspaceBoard({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onOpenCreateWorktree(
+                selectedRepoId === 'all' ? undefined : selectedRepoId,
+              )
+            }
+            disabled={repos.length === 0}
+            className="keel-btn-primary h-7 px-2.5 text-[11.5px]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新建 Worktree
+          </button>
         </div>
       </div>
 
@@ -784,6 +804,14 @@ export function WorkspaceBoard({
                                       )}
                                     </button>
                                   )}
+                                  <button
+                                    type="button"
+                                    onClick={() => onRequestArchiveWorktree(item)}
+                                    title="归档并清理 PGID 进程树"
+                                    className="keel-btn-ghost h-7 w-7 p-0 hover:text-rose-300"
+                                  >
+                                    <Archive className="h-3.5 w-3.5" />
+                                  </button>
                                 </div>
                               </div>
                             </div>
