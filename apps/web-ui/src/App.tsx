@@ -1,4 +1,4 @@
-// Keel Web UI 主应用容器：统一深海黑曜石设计系统（44px 极简顶栏 + 纯净左侧项目树 + 主视图 + 26px 底栏）
+// Keel Web UI 主应用容器：对标 Orca / Mira 极简中性炭黑架构（40px 轻顶栏 + 单行侧栏 + 主画布 + 24px 超薄底栏）
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
@@ -56,9 +56,9 @@ function detectEmbeddedNativeShell(): boolean {
 
 const NAV_TABS: Array<{ id: ViewTab; label: string }> = [
   { id: 'kanban', label: '工作区' },
-  { id: 'diff', label: 'Diff 审阅' },
+  { id: 'diff', label: 'Diff' },
   { id: 'race', label: '赛马' },
-  { id: 'agent', label: 'Personal Agent' },
+  { id: 'agent', label: '助手' },
 ];
 
 export function App() {
@@ -679,32 +679,32 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0d12] text-[#e6ecf5]">
-      {/* 顶部 44px 极简桌面标题栏（零多余徽章，统一分段切换器） */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#0f1219] px-3.5 select-none">
-        <div className="flex items-center gap-2.5">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0d0d0f] text-[#ececef]">
+      {/* 极简 40px 顶栏（对标 Orca：低噪导航 + 零冗余框体） */}
+      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#121214] px-3 select-none">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
             title={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
             className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
               sidebarOpen
-                ? 'bg-white/[0.07] text-[#dce4f0]'
-                : 'text-[#6c788e] hover:bg-white/[0.05] hover:text-[#dce4f0]'
+                ? 'text-zinc-200 hover:bg-white/[0.06]'
+                : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
             }`}
           >
             <PanelLeft className="h-3.5 w-3.5" />
           </button>
 
           <div className="flex items-center gap-2">
-            <KeelLogo variant="tile" size={22} className="shrink-0" />
-            <span className="text-[13px] font-semibold tracking-tight text-[#f1f5f9]">
+            <KeelLogo variant="tile" size={20} className="shrink-0" />
+            <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
               Keel
             </span>
           </div>
         </div>
 
-        {/* 中央统一分段导航（文字清爽，无多余图标与徽章杂音） */}
+        {/* 中央纯文字分段导航 */}
         <nav className="keel-seg">
           {NAV_TABS.map((tab) => (
             <button
@@ -720,8 +720,8 @@ export function App() {
           ))}
         </nav>
 
-        {/* 右侧极简操作 */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        {/* 右侧克制幽灵操作 */}
+        <div className="flex shrink-0 items-center gap-1">
           {!isEmbedded && (
             <button
               type="button"
@@ -738,11 +738,11 @@ export function App() {
             <button
               type="button"
               onClick={handleJumpAttention}
-              className="keel-btn-ghost"
+              className="keel-btn-ghost text-zinc-200"
               title="跳到下一个待处理工作区 (⌘J)"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              <span className="text-[#dce4f0]">待处理 {attentionItems.length}</span>
+              <span>待处理 {attentionItems.length}</span>
             </button>
           )}
 
@@ -750,16 +750,16 @@ export function App() {
             type="button"
             onClick={() => void handleSuspendAllIdle()}
             disabled={suspendingIdle}
-            className="keel-btn-secondary h-[28px] px-2.5 text-[11.5px]"
+            className="keel-btn-ghost text-zinc-300"
             title="批量软休眠无监听端口的空闲会话 (⇧⌘S)"
           >
-            <Moon className="h-3.5 w-3.5 text-sky-400" />
+            <Moon className="h-3.5 w-3.5" />
             <span>{suspendingIdle ? '休眠中...' : '休眠空闲'}</span>
           </button>
         </div>
       </header>
 
-      {/* 主体分栏：左侧纯净项目树 + 右侧主画布 */}
+      {/* 主体分栏：单行极简侧栏 + 主画布 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (
           <DesktopSidebar
@@ -768,13 +768,14 @@ export function App() {
             activeTab={activeTab}
             selectedWorktreeId={selectedDiffWorktreeId}
             extensionStatus={extensionStatus}
+            onOpenAgent={() => setActiveTab('agent')}
             onOpenWorktreeDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}
             onOpenPairingModal={() => void handleOpenPairingModal()}
           />
         )}
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#0b0d12]">
+        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#0d0d0f]">
           {activeTab === 'kanban' && (
             <WorkspaceBoard
               repos={repos}
@@ -830,7 +831,7 @@ export function App() {
         </main>
       </div>
 
-      {/* 底部 26px 极简状态栏 */}
+      {/* 底部 24px 超薄状态栏 */}
       <StatusBar
         daemonInfo={daemonInfo}
         memorySummary={memorySummary}
@@ -858,17 +859,17 @@ export function App() {
           onClick={() => setPairingModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#141821] p-5 text-[#e6ecf5] shadow-2xl"
+            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#161619] p-5 text-zinc-100 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <KeelLogo variant="tile" size={32} />
+                <KeelLogo variant="tile" size={30} />
                 <div>
-                  <h2 className="text-sm font-semibold text-[#f1f5f9]">
+                  <h2 className="text-sm font-semibold text-zinc-100">
                     Chrome Design Mode 配对
                   </h2>
-                  <p className="mt-0.5 text-[11.5px] text-[#7e8a9e]">
+                  <p className="mt-0.5 text-[11.5px] text-zinc-500">
                     按需临时开放 127.0.0.1 认证网关，关闭即回零端口
                   </p>
                 </div>
@@ -884,14 +885,14 @@ export function App() {
               </button>
             </div>
 
-            <div className="mt-4 flex items-center justify-between rounded-lg border border-white/[0.07] bg-[#0c0f15] px-3.5 py-2.5">
+            <div className="mt-4 flex items-center justify-between rounded-lg border border-white/[0.07] bg-[#0e0e11] px-3.5 py-2.5">
               <div className="flex items-center gap-2 text-xs">
                 <span
                   className={`h-2 w-2 rounded-full ${
                     extensionStatus.enabled ? 'bg-amber-400' : 'bg-emerald-400'
                   }`}
                 />
-                <span className="font-medium text-[#dce4f0]">
+                <span className="font-medium text-zinc-200">
                   {extensionStatus.enabled
                     ? `网关已临时开启（${Math.max(1, listeningCount)} 监听端口）`
                     : '零端口安全模式（0 监听端口）'}
@@ -917,7 +918,7 @@ export function App() {
 
             <div className="mt-4 space-y-3">
               <div>
-                <div className="mb-1 text-[11.5px] text-[#7e8a9e]">网关监听地址</div>
+                <div className="mb-1 text-[11.5px] text-zinc-500">网关监听地址</div>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -944,7 +945,7 @@ export function App() {
               </div>
 
               <div>
-                <div className="mb-1 text-[11.5px] text-[#7e8a9e]">
+                <div className="mb-1 text-[11.5px] text-zinc-500">
                   一次性 32B 随机配对 Token
                 </div>
                 <div className="flex items-center gap-2">
@@ -956,7 +957,7 @@ export function App() {
                         ? (extensionPairingToken ?? '正在同步配对 Token...')
                         : '开启网关后自动生成'
                     }
-                    className="keel-input flex-1 font-mono text-sky-300"
+                    className="keel-input flex-1 font-mono text-zinc-100"
                   />
                   <button
                     type="button"
@@ -977,9 +978,9 @@ export function App() {
               </div>
             </div>
 
-            <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0c0f15] p-3 text-[11.5px] leading-relaxed text-[#7e8a9e]">
-              打开 <code className="font-mono text-[#cbd5e1]">chrome://extensions</code> → 启用开发者模式 → 加载{' '}
-              <code className="font-mono text-sky-300">extensions/chrome-design-mode</code>，填入监听地址与 Token 即可拾取页面元素。
+            <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0e0e11] p-3 text-[11.5px] leading-relaxed text-zinc-500">
+              打开 <code className="font-mono text-zinc-300">chrome://extensions</code> → 启用开发者模式 → 加载{' '}
+              <code className="font-mono text-zinc-200">extensions/chrome-design-mode</code>，填入监听地址与 Token 即可拾取页面元素。
             </div>
 
             <div className="mt-4 flex items-center justify-between">
@@ -1016,7 +1017,7 @@ export function App() {
 
       {/* 右下角轻量 Toast */}
       {toasts.length > 0 && (
-        <div className="pointer-events-none fixed right-4 bottom-9 z-50 flex flex-col gap-2">
+        <div className="pointer-events-none fixed right-4 bottom-8 z-50 flex flex-col gap-2">
           {toasts.map((toast) => {
             const dotCls =
               toast.tone === 'success'
@@ -1025,17 +1026,17 @@ export function App() {
                   ? 'bg-amber-400'
                   : toast.tone === 'error'
                     ? 'bg-rose-400'
-                    : 'bg-sky-400';
+                    : 'bg-zinc-300';
             return (
               <div
                 key={toast.id}
-                className="flex max-w-xs items-start gap-2.5 rounded-lg border border-white/[0.1] bg-[#161b26]/95 px-3.5 py-2.5 text-xs text-[#f1f5f9] shadow-2xl backdrop-blur"
+                className="flex max-w-xs items-start gap-2.5 rounded-lg border border-white/[0.1] bg-[#1a1a1f]/95 px-3.5 py-2.5 text-xs text-zinc-100 shadow-2xl backdrop-blur"
               >
                 <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
                 <div className="min-w-0">
                   <div className="font-medium">{toast.title}</div>
                   {toast.detail && (
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-[#7e8a9e]">
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-400">
                       {toast.detail}
                     </div>
                   )}

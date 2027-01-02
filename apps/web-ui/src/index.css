@@ -1,28 +1,23 @@
 @import "tailwindcss";
 
-/* Keel 统一桌面工作台设计系统（深海黑曜石四层表面 + 唯一深海蓝品牌主色 + 统一控件尺寸与圆角） */
+/* Keel 极简桌面设计系统（对标 Orca / Mira：纯中性炭黑四层表面 + 白底黑字主按钮 + 1px 发丝线分割） */
 @layer base {
   :root {
     color-scheme: dark;
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
 
-    /* 四层深海黑曜石表面梯度 */
-    --keel-canvas: #0b0d12;
-    --keel-chrome: #0f1219;
-    --keel-surface: #141821;
-    --keel-elevated: #1c222e;
-    --keel-inset: #0c0f15;
-
-    /* 唯一品牌强调色：深海蓝 */
-    --keel-accent: #38bdf8;
-    --keel-accent-solid: #2563eb;
-    --keel-accent-hover: #3b82f6;
+    /* 纯中性无色偏炭黑四层表面 */
+    --keel-canvas: #0d0d0f;
+    --keel-chrome: #121214;
+    --keel-surface: #161619;
+    --keel-elevated: #1f1f24;
+    --keel-inset: #0a0a0c;
 
     /* 发丝级边框 */
     --keel-border-subtle: rgba(255, 255, 255, 0.065);
     --keel-border-default: rgba(255, 255, 255, 0.095);
-    --keel-border-strong: rgba(255, 255, 255, 0.16);
+    --keel-border-strong: rgba(255, 255, 255, 0.18);
   }
 
   html,
@@ -31,7 +26,7 @@
     height: 100%;
     font-family: var(--font-sans);
     background-color: var(--keel-canvas);
-    color: #e6ecf5;
+    color: #ececef;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -50,62 +45,61 @@
   }
 }
 
-/* ==================== 全产品统一基础控件类 ==================== */
+/* ==================== 全产品唯一统一控件原语 ==================== */
 @layer components {
-  /* 统一卡片与容器表面 */
   .keel-surface {
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    background-color: #141821;
+    border: 1px solid rgba(255, 255, 255, 0.075);
+    background-color: #161619;
   }
 
   .keel-panel {
     border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.065);
-    background-color: #0f1219;
+    background-color: #121214;
   }
 
-  /* 统一输入框 / 下拉框（全站严格 30px 高度、6px 圆角） */
+  /* 统一输入框 / 下拉框（全站严格 30px 高度、6px 圆角、中性聚焦边） */
   .keel-input {
     height: 30px;
     border-radius: 6px;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    background-color: #0c0f15;
+    background-color: #0e0e11;
     padding: 0 10px;
     font-size: 12px;
-    color: #e6ecf5;
+    color: #ececef;
     outline: none;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
   .keel-input::placeholder {
-    color: #5b6578;
+    color: #52525b;
   }
 
   .keel-input:focus {
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: rgba(255, 255, 255, 0.28);
   }
 
   .keel-textarea {
     border-radius: 6px;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    background-color: #0c0f15;
+    background-color: #0e0e11;
     padding: 8px 10px;
     font-size: 12px;
-    color: #e6ecf5;
+    color: #ececef;
     outline: none;
     transition: border-color 140ms ease;
   }
 
   .keel-textarea::placeholder {
-    color: #5b6578;
+    color: #52525b;
   }
 
   .keel-textarea:focus {
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: rgba(255, 255, 255, 0.28);
   }
 
-  /* 统一按钮层级：全站仅保留 4 种规范按钮 */
+  /* 最高优先级主按钮：Orca / Mira 经典纯白底黑字，全屏克制聚焦 */
   .keel-btn-primary {
     display: inline-flex;
     height: 30px;
@@ -114,22 +108,23 @@
     gap: 6px;
     white-space: nowrap;
     border-radius: 6px;
-    background-color: #2563eb;
+    background-color: #f4f4f5;
     padding: 0 12px;
     font-size: 12px;
     font-weight: 500;
-    color: #ffffff;
+    color: #09090b;
     transition: background-color 140ms ease, opacity 140ms ease;
   }
 
   .keel-btn-primary:hover:not(:disabled) {
-    background-color: #3b82f6;
+    background-color: #ffffff;
   }
 
   .keel-btn-primary:disabled {
-    opacity: 0.45;
+    opacity: 0.35;
   }
 
+  /* 次级描边按钮 */
   .keel-btn-secondary {
     display: inline-flex;
     height: 30px;
@@ -138,49 +133,51 @@
     gap: 6px;
     white-space: nowrap;
     border-radius: 6px;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    background-color: #191f2b;
+    border: 1px solid rgba(255, 255, 255, 0.095);
+    background-color: #1b1b1f;
     padding: 0 10px;
     font-size: 12px;
     font-weight: 500;
-    color: #d6dfed;
+    color: #e4e4e7;
     transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
   }
 
   .keel-btn-secondary:hover:not(:disabled) {
-    border-color: rgba(255, 255, 255, 0.16);
-    background-color: #212838;
-    color: #f8fafc;
+    border-color: rgba(255, 255, 255, 0.17);
+    background-color: #232329;
+    color: #ffffff;
   }
 
   .keel-btn-secondary:disabled {
-    opacity: 0.45;
+    opacity: 0.4;
   }
 
+  /* 幽灵按钮（绝大多数常规操作采用无框幽灵态，降低界面视觉噪音） */
   .keel-btn-ghost {
     display: inline-flex;
     height: 28px;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 5px;
     white-space: nowrap;
     border-radius: 6px;
     padding: 0 8px;
     font-size: 12px;
     font-weight: 500;
-    color: #8f9bb0;
+    color: #8e8e98;
     transition: background-color 140ms ease, color 140ms ease;
   }
 
   .keel-btn-ghost:hover:not(:disabled) {
     background-color: rgba(255, 255, 255, 0.06);
-    color: #f1f5f9;
+    color: #f4f4f5;
   }
 
   .keel-btn-ghost:disabled {
-    opacity: 0.4;
+    opacity: 0.35;
   }
 
+  /* 紧急危险操作按钮（仅用于急停 / 关闭端口） */
   .keel-btn-danger {
     display: inline-flex;
     height: 30px;
@@ -190,31 +187,32 @@
     white-space: nowrap;
     border-radius: 6px;
     border: 1px solid rgba(244, 63, 94, 0.35);
-    background-color: rgba(244, 63, 94, 0.14);
+    background-color: rgba(244, 63, 94, 0.12);
     padding: 0 10px;
     font-size: 12px;
     font-weight: 500;
-    color: #fecdd3;
+    color: #fda4af;
     transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .keel-btn-danger:hover:not(:disabled) {
     border-color: rgba(244, 63, 94, 0.5);
-    background-color: rgba(244, 63, 94, 0.24);
+    background-color: rgba(244, 63, 94, 0.22);
+    color: #ffe4e6;
   }
 
   .keel-btn-danger:disabled {
-    opacity: 0.45;
+    opacity: 0.4;
   }
 
-  /* 统一分段式切换器（顶栏 / 看板列表 / Diff 统一双栏 全部共用） */
+  /* 统一极简分段切换器 */
   .keel-seg {
     display: inline-flex;
     align-items: center;
     gap: 2px;
     border-radius: 7px;
     border: 1px solid rgba(255, 255, 255, 0.07);
-    background-color: #0b0d12;
+    background-color: #0d0d0f;
     padding: 2px;
   }
 
@@ -229,22 +227,21 @@
     padding: 0 10px;
     font-size: 11.5px;
     font-weight: 500;
-    color: #7e8a9e;
+    color: #71717a;
     transition: background-color 140ms ease, color 140ms ease;
   }
 
   .keel-seg-btn:hover {
-    color: #cbd5e1;
+    color: #d4d4d8;
   }
 
   .keel-seg-btn-active {
-    background-color: #1c2331;
-    color: #f8fafc;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    background-color: #242429;
+    color: #f4f4f5;
   }
 }
 
-/* 桌面端超细隐形滚动条 */
+/* 超细隐形滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -263,7 +260,7 @@
   background: rgba(255, 255, 255, 0.22);
 }
 
-/* 柔和的实时状态呼吸光环，仅用于运行中与等待审批圆点 */
+/* 柔和状态呼吸环，仅用于运行中与等待审批圆点 */
 @keyframes keel-pulse-ring {
   0% {
     transform: scale(0.95);
@@ -296,5 +293,5 @@
   font-family: var(--font-mono);
   font-size: 10px;
   line-height: 1;
-  color: #8b95a5;
+  color: #8e8e98;
 }

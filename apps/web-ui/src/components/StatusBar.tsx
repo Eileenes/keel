@@ -1,4 +1,4 @@
-// 底部 26px 极简桌面状态栏（仅保留 4 项核心实时读数，零多余徽章噪音）
+// 底部 24px 超薄桌面状态栏（对标 Orca 极简信息栏，零多余装饰）
 import { Chrome, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   formatBytes,
@@ -38,17 +38,17 @@ export function StatusBar({
     daemonRss + (memorySummary?.total_worktrees_rss_bytes ?? 0);
 
   return (
-    <footer className="flex h-[26px] shrink-0 items-center justify-between gap-4 border-t border-white/[0.065] bg-[#0f1219] px-3.5 font-mono text-[10.5px] text-[#6d788b] select-none">
+    <footer className="flex h-[24px] shrink-0 items-center justify-between gap-4 border-t border-white/[0.065] bg-[#121214] px-3 font-mono text-[10.5px] text-zinc-500 select-none">
       {/* 左侧：零端口安全状态 + UDS 路径 */}
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-center gap-2.5">
         <button
           type="button"
           onClick={onOpenPairingModal}
-          className={`inline-flex items-center gap-1.5 transition hover:text-[#e6ecf5] ${
+          className={`inline-flex items-center gap-1.5 transition hover:text-zinc-200 ${
             extensionStatus.enabled
               ? 'text-amber-300'
               : listeningCount === 0
-                ? 'text-emerald-400/90'
+                ? 'text-emerald-400/85'
                 : 'text-rose-400'
           }`}
           title={
@@ -77,34 +77,34 @@ export function StatusBar({
           )}
         </button>
 
-        <span className="hidden truncate text-[#4f596b] md:inline">
+        <span className="hidden truncate text-zinc-600 md:inline">
           {daemonInfo?.socket_path ?? '~/.keel/keel.sock'}
         </span>
       </div>
 
       {/* 右侧：Daemon 内存 · 总内存 · 累计花费 */}
-      <div className="flex shrink-0 items-center gap-3.5">
+      <div className="flex shrink-0 items-center gap-3">
         <button
           type="button"
           onClick={onJumpTelemetry}
-          className="transition hover:text-[#dce4f0]"
+          className="transition hover:text-zinc-200"
           title="查看内存与成本明细"
         >
           Daemon {formatBytes(daemonRss)}
         </button>
-        <span className="text-[#364052]">·</span>
+        <span className="text-zinc-700">·</span>
         <button
           type="button"
           onClick={onJumpTelemetry}
-          className="transition hover:text-[#dce4f0]"
+          className="transition hover:text-zinc-200"
         >
           总内存 {formatBytes(totalRss)}
         </button>
-        <span className="text-[#364052]">·</span>
+        <span className="text-zinc-700">·</span>
         <button
           type="button"
           onClick={onJumpTelemetry}
-          className="text-[#b8c4d6] transition hover:text-white"
+          className="text-zinc-300 transition hover:text-white"
           title={
             costSummary
               ? `In ${formatTokens(costSummary.total_input_tokens)} · Out ${formatTokens(costSummary.total_output_tokens)} · Cache ${formatTokens(costSummary.total_cache_read_tokens)}`

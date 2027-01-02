@@ -1,4 +1,4 @@
-// Web 端轻量 Cmd+K 命令面板（统一深海黑曜石风格）
+// Web 端轻量 Cmd+K 命令面板（统一纯中性炭黑风格）
 import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
@@ -78,7 +78,7 @@ export function CommandPaletteModal({
       {
         id: 'nav-agent',
         group: '视图',
-        title: 'Personal Agent',
+        title: 'Personal Agent 助手',
         subtitle: '双轨大脑、记忆文档、KeelDive 桌面与远程通道',
         shortcut: '4',
         icon: 'agent',
@@ -146,7 +146,7 @@ export function CommandPaletteModal({
   if (!open) return null;
 
   const renderIcon = (kind: PaletteEntry['icon']) => {
-    const cls = 'h-3.5 w-3.5 shrink-0 text-[#7e8a9e]';
+    const cls = 'h-3.5 w-3.5 shrink-0 text-zinc-500';
     switch (kind) {
       case 'kanban':
         return <KanbanSquare className={cls} />;
@@ -167,15 +167,15 @@ export function CommandPaletteModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-[14vh] backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-[14vh] backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-white/[0.11] bg-[#141821] shadow-2xl"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-white/[0.11] bg-[#161619] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2.5 border-b border-white/[0.07] px-3.5 py-2.5">
-          <Search className="h-4 w-4 text-[#647084]" />
+          <Search className="h-4 w-4 text-zinc-500" />
           <input
             type="text"
             autoFocus
@@ -198,14 +198,14 @@ export function CommandPaletteModal({
               }
             }}
             placeholder="搜索命令、视图或分支..."
-            className="flex-1 bg-transparent text-[13px] text-[#f1f5f9] placeholder:text-[#5b6578] outline-none"
+            className="flex-1 bg-transparent text-[13px] text-zinc-100 placeholder:text-zinc-600 outline-none"
           />
           <span className="keel-kbd">ESC</span>
         </div>
 
         <div className="max-h-80 overflow-y-auto py-1.5">
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-[#647084]">
+            <div className="px-4 py-8 text-center text-xs text-zinc-500">
               未找到匹配项
             </div>
           ) : (
@@ -221,7 +221,7 @@ export function CommandPaletteModal({
                     onClose();
                   }}
                   className={`flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition ${
-                    active ? 'bg-sky-500/[0.12]' : 'hover:bg-white/[0.04]'
+                    active ? 'bg-white/[0.07]' : 'hover:bg-white/[0.035]'
                   }`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
@@ -231,18 +231,18 @@ export function CommandPaletteModal({
                       renderIcon(entry.icon)
                     )}
                     <div className="min-w-0">
-                      <div className="truncate text-xs font-medium text-[#e6ecf5]">
+                      <div className="truncate text-xs font-medium text-zinc-100">
                         {entry.title}
                       </div>
                       {entry.subtitle && (
-                        <div className="truncate font-mono text-[10.5px] text-[#6d788b]">
+                        <div className="truncate font-mono text-[10.5px] text-zinc-500">
                           {entry.subtitle}
                         </div>
                       )}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
-                    <span className="text-[10.5px] text-[#586377]">{entry.group}</span>
+                    <span className="text-[10.5px] text-zinc-600">{entry.group}</span>
                     {entry.shortcut && <span className="keel-kbd">{entry.shortcut}</span>}
                   </div>
                 </button>
