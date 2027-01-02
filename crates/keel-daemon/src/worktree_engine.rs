@@ -7,6 +7,7 @@
 //! - `.env` 等配置副本使用 `std::fs::copy` 独立物理复制，严禁软链污染主仓。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -910,8 +911,21 @@ fn clone_path_cow(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (src, dst);
-        Ok(())
+        // Linux / 其他 Unix：优先利用 Btrfs/XFS 的 `--reflink=auto` 实现 CoW 零拷贝，不支持时自动退化为普通复制
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg("--reflink=auto")
+            .arg(src)
+            .arg(dst)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "cp --reflink=auto 失败，退出码: {:?}",
+                status.code()
+            )))
+        }
     }
 }
 
