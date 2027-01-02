@@ -1,22 +1,27 @@
 @import "tailwindcss";
 
-/* Keel 桌面工作台精密深色设计系统（对标 Orca / Mira / Zed 工业黑曜石层级） */
+/* Keel 统一桌面工作台设计系统（深海黑曜石四层表面 + 唯一深海蓝品牌主色 + 统一控件尺寸与圆角） */
 @layer base {
   :root {
     color-scheme: dark;
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
 
-    /* 4 层黑曜石表面梯度：避免平庸泥灰，确立原生桌面软件纵深感 */
-    --keel-canvas: #0b0c0f;
-    --keel-chrome: #101216;
-    --keel-surface: #15181e;
-    --keel-elevated: #1c2028;
-    --keel-inset: #0d0f13;
+    /* 四层深海黑曜石表面梯度 */
+    --keel-canvas: #0b0d12;
+    --keel-chrome: #0f1219;
+    --keel-surface: #141821;
+    --keel-elevated: #1c222e;
+    --keel-inset: #0c0f15;
 
-    /* 1px 极细发丝分割线（Hairline Borders） */
+    /* 唯一品牌强调色：深海蓝 */
+    --keel-accent: #38bdf8;
+    --keel-accent-solid: #2563eb;
+    --keel-accent-hover: #3b82f6;
+
+    /* 发丝级边框 */
     --keel-border-subtle: rgba(255, 255, 255, 0.065);
-    --keel-border-default: rgba(255, 255, 255, 0.1);
+    --keel-border-default: rgba(255, 255, 255, 0.095);
     --keel-border-strong: rgba(255, 255, 255, 0.16);
   }
 
@@ -26,7 +31,7 @@
     height: 100%;
     font-family: var(--font-sans);
     background-color: var(--keel-canvas);
-    color: #e8eaef;
+    color: #e6ecf5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -40,13 +45,206 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* 全局数字等宽对齐，确保 RSS / USD / 行号视觉如瑞士仪表盘般整齐 */
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 }
 
-/* 桌面端超细隐形滚动条（仅在悬停时清晰浮现） */
+/* ==================== 全产品统一基础控件类 ==================== */
+@layer components {
+  /* 统一卡片与容器表面 */
+  .keel-surface {
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background-color: #141821;
+  }
+
+  .keel-panel {
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    background-color: #0f1219;
+  }
+
+  /* 统一输入框 / 下拉框（全站严格 30px 高度、6px 圆角） */
+  .keel-input {
+    height: 30px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: #0c0f15;
+    padding: 0 10px;
+    font-size: 12px;
+    color: #e6ecf5;
+    outline: none;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .keel-input::placeholder {
+    color: #5b6578;
+  }
+
+  .keel-input:focus {
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+
+  .keel-textarea {
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: #0c0f15;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: #e6ecf5;
+    outline: none;
+    transition: border-color 140ms ease;
+  }
+
+  .keel-textarea::placeholder {
+    color: #5b6578;
+  }
+
+  .keel-textarea:focus {
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+
+  /* 统一按钮层级：全站仅保留 4 种规范按钮 */
+  .keel-btn-primary {
+    display: inline-flex;
+    height: 30px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    border-radius: 6px;
+    background-color: #2563eb;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #ffffff;
+    transition: background-color 140ms ease, opacity 140ms ease;
+  }
+
+  .keel-btn-primary:hover:not(:disabled) {
+    background-color: #3b82f6;
+  }
+
+  .keel-btn-primary:disabled {
+    opacity: 0.45;
+  }
+
+  .keel-btn-secondary {
+    display: inline-flex;
+    height: 30px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: #191f2b;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #d6dfed;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .keel-btn-secondary:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.16);
+    background-color: #212838;
+    color: #f8fafc;
+  }
+
+  .keel-btn-secondary:disabled {
+    opacity: 0.45;
+  }
+
+  .keel-btn-ghost {
+    display: inline-flex;
+    height: 28px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    border-radius: 6px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #8f9bb0;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .keel-btn-ghost:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #f1f5f9;
+  }
+
+  .keel-btn-ghost:disabled {
+    opacity: 0.4;
+  }
+
+  .keel-btn-danger {
+    display: inline-flex;
+    height: 30px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    border-radius: 6px;
+    border: 1px solid rgba(244, 63, 94, 0.35);
+    background-color: rgba(244, 63, 94, 0.14);
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #fecdd3;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .keel-btn-danger:hover:not(:disabled) {
+    border-color: rgba(244, 63, 94, 0.5);
+    background-color: rgba(244, 63, 94, 0.24);
+  }
+
+  .keel-btn-danger:disabled {
+    opacity: 0.45;
+  }
+
+  /* 统一分段式切换器（顶栏 / 看板列表 / Diff 统一双栏 全部共用） */
+  .keel-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background-color: #0b0d12;
+    padding: 2px;
+  }
+
+  .keel-seg-btn {
+    display: inline-flex;
+    height: 24px;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+    border-radius: 5px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: #7e8a9e;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .keel-seg-btn:hover {
+    color: #cbd5e1;
+  }
+
+  .keel-seg-btn-active {
+    background-color: #1c2331;
+    color: #f8fafc;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+}
+
+/* 桌面端超细隐形滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -85,7 +283,7 @@
   animation: keel-pulse-ring 2s cubic-bezier(0.24, 0, 0.38, 1) infinite;
 }
 
-/* 桌面 IDE 快捷键徽标微凸键帽质感 */
+/* 桌面 IDE 快捷键徽标 */
 .keel-kbd {
   display: inline-flex;
   align-items: center;
@@ -98,5 +296,5 @@
   font-family: var(--font-mono);
   font-size: 10px;
   line-height: 1;
-  color: #8b93a1;
+  color: #8b95a5;
 }

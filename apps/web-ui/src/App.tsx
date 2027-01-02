@@ -1,18 +1,12 @@
-// Keel Web UI 主应用容器：Orca/Mira 桌面 IDE 壳层（40px 单行顶栏 + 左侧项目树 + 主视图 + 26px 底栏）
+// Keel Web UI 主应用容器：统一深海黑曜石设计系统（44px 极简顶栏 + 纯净左侧项目树 + 主视图 + 26px 底栏）
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BellRing,
-  Bot,
   Check,
-  Chrome,
   Command,
   Copy,
-  GitCompare,
-  KanbanSquare,
   Moon,
   PanelLeft,
   Power,
-  Trophy,
   X,
 } from 'lucide-react';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
@@ -51,7 +45,7 @@ import type {
   WorktreeSyncResult,
 } from './lib/types';
 
-/** 检测是否运行在 macOS 原生 Keel.app 的嵌入 WKWebView 中（避免与原生侧边栏重复） */
+/** 检测是否运行在 macOS 原生 Keel.app 的嵌入 WKWebView 中 */
 function detectEmbeddedNativeShell(): boolean {
   if (typeof window === 'undefined') return false;
   const params = new URLSearchParams(window.location.search);
@@ -59,6 +53,13 @@ function detectEmbeddedNativeShell(): boolean {
   if (params.get('embed') === '0') return false;
   return !keelBridge.isMockMode;
 }
+
+const NAV_TABS: Array<{ id: ViewTab; label: string }> = [
+  { id: 'kanban', label: '工作区' },
+  { id: 'diff', label: 'Diff 审阅' },
+  { id: 'race', label: '赛马' },
+  { id: 'agent', label: 'Personal Agent' },
+];
 
 export function App() {
   const isEmbedded = useMemo(() => detectEmbeddedNativeShell(), []);
@@ -88,7 +89,6 @@ export function App() {
     useState<DiveExecutorStatus | null>(null);
   const [toasts, setToasts] = useState<UiToastMessage[]>([]);
 
-  // Chrome Design Mode 按需网关状态与配对面板
   const [extensionStatus, setExtensionStatus] = useState<ExtensionGatewayStatus>({
     enabled: false,
     listen_addr: null,
@@ -166,7 +166,6 @@ export function App() {
     void loadRacesSnapshot();
   }, [loadWorkspaceSnapshot, loadRacesSnapshot]);
 
-  // 独立浏览模式下的全局 Cmd+K 快捷键绑定
   useEffect(() => {
     if (isEmbedded) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -179,7 +178,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isEmbedded]);
 
-  // 订阅 Toast 通知
   useEffect(() => {
     return keelBridge.subscribeToast((toast) => {
       setToasts((prev) => [...prev.slice(-3), toast]);
@@ -189,7 +187,6 @@ export function App() {
     });
   }, []);
 
-  // 订阅来自原生 Swift 壳的导航事件
   useEffect(() => {
     return keelBridge.subscribeNavigate((msg) => {
       setActiveTab(msg.view);
@@ -202,7 +199,6 @@ export function App() {
     });
   }, []);
 
-  // 订阅 Daemon 服务端实时 Push 事件
   useEffect(() => {
     return keelBridge.subscribeEvent((method, params) => {
       if (!params || typeof params !== 'object') return;
@@ -338,21 +334,9 @@ export function App() {
           const botMsg = params as BotMessage;
           setAgentEventVersion((v) => v + 1);
           if (botMsg.role === 'assistant') {
-            const sourceLabel =
-              botMsg.source === 'floating_bar'
-                ? '浮动栏'
-                : botMsg.source === 'telegram'
-                  ? 'Telegram'
-                  : botMsg.source === 'feishu'
-                    ? '飞书'
-                    : botMsg.source === 'patrol'
-                      ? '定时巡逻'
-                      : botMsg.source === 'cli'
-                        ? 'CLI'
-                        : '应用';
             const preview = botMsg.content.split('\n')[0]?.slice(0, 48) ?? '';
             keelBridge.notifyToast({
-              title: `Personal Bot 新回复（${sourceLabel}）`,
+              title: 'Personal Bot 新回复',
               detail: preview || undefined,
               tone: 'info',
             });
@@ -364,7 +348,7 @@ export function App() {
           setAgentEventVersion((v) => v + 1);
           keelBridge.notifyToast({
             title: `定时巡逻完成：${patrolRes.patrol?.name ?? '巡检任务'}`,
-            detail: `调用 ${patrolRes.tool_calls_count ?? 0} 个工具 · 通知 ${patrolRes.notified_channels ?? 0} 个通道`,
+            detail: `调用 ${patrolRes.tool_calls_count ?? 0} 个工具`,
             tone: 'success',
           });
           break;
@@ -385,11 +369,10 @@ export function App() {
           setAgentEventVersion((v) => v + 1);
           keelBridge.notifyToast({
             title: diveSt.is_aborted
-              ? '⛔ KeelDive 已进入急停锁定状态'
+              ? 'KeelDive 已进入急停锁定'
               : diveSt.connected
                 ? 'KeelDive 桌面执行端状态已更新'
                 : 'KeelDive 桌面执行端已离线',
-            detail: `AX ${diveSt.accessibility_granted ? '已授权' : '未授权'} · 隐私黑名单 ${diveSt.privacy_blacklist_count} 项`,
             tone: diveSt.is_aborted ? 'error' : diveSt.connected ? 'success' : 'warning',
           });
           break;
@@ -421,23 +404,17 @@ export function App() {
       });
       await loadWorkspaceSnapshot();
       if (res.synced) {
-        if (res.already_up_to_date) {
-          keelBridge.notifyToast({
-            title: `分支已是最新（${res.base_ref}）`,
-            detail: res.message,
-            tone: 'info',
-          });
-        } else {
-          keelBridge.notifyToast({
-            title: `已安全同步至 ${res.base_ref}`,
-            detail: `新 HEAD: ${res.new_head.slice(0, 7)}`,
-            tone: 'success',
-          });
-        }
+        keelBridge.notifyToast({
+          title: res.already_up_to_date
+            ? `分支已是最新（${res.base_ref}）`
+            : `已安全同步至 ${res.base_ref}`,
+          detail: res.already_up_to_date ? res.message : `HEAD ${res.new_head.slice(0, 7)}`,
+          tone: res.already_up_to_date ? 'info' : 'success',
+        });
       } else if (res.conflict_files.length > 0) {
         keelBridge.notifyToast({
           title: '检测到冲突，已自动回滚保持工作区干净',
-          detail: `冲突文件: ${res.conflict_files.join(', ')}`,
+          detail: res.conflict_files.join(', '),
           tone: 'warning',
         });
       } else {
@@ -530,12 +507,7 @@ export function App() {
   };
 
   const listeningCount = countListeningPorts(daemonInfo?.listening_tcp_ports);
-  const conflictCount = useMemo(
-    () => conflictReports.reduce((acc, r) => acc + r.conflicts.length, 0),
-    [conflictReports],
-  );
 
-  // 统计「待处理」队列（waiting_permission > error > done）
   const attentionItems = useMemo(() => {
     const priorityOf = (state: AgentState): number => {
       if (state === 'waiting_permission') return 100;
@@ -558,7 +530,6 @@ export function App() {
       });
   }, [worktrees]);
 
-  // 安全可休眠会话（idle 或 done 且无监听端口）
   const idleSuspendSummary = useMemo(() => {
     const candidates = worktrees.filter(
       (item) =>
@@ -592,12 +563,8 @@ export function App() {
       keelBridge.notifyToast({
         title:
           skippedPortCount > 0
-            ? '未休眠任何会话（已跳过监听端口的 Dev Server）'
+            ? '未休眠任何会话（已保护监听端口的 Dev Server）'
             : '暂无可安全休眠的空闲会话',
-        detail:
-          skippedPortCount > 0
-            ? `已保护 ${skippedPortCount} 个存在监听端口的会话`
-            : undefined,
         tone: 'info',
       });
       return;
@@ -616,11 +583,8 @@ export function App() {
             'session.suspend',
             { session_id: item.session.id, force: false },
           );
-          if (res.suspended === false) {
-            blockedCount += 1;
-          } else {
-            suspendedCount += 1;
-          }
+          if (res.suspended === false) blockedCount += 1;
+          else suspendedCount += 1;
         } catch {
           failedCount += 1;
         }
@@ -629,11 +593,7 @@ export function App() {
       keelBridge.notifyToast({
         title: `已安全休眠 ${suspendedCount} 个空闲会话`,
         detail:
-          blockedCount > 0
-            ? `已跳过 ${blockedCount} 个监听端口的 Dev Server 会话${failedCount > 0 ? ` · ${failedCount} 个失败` : ''}`
-            : failedCount > 0
-              ? `${failedCount} 个会话休眠失败`
-              : undefined,
+          blockedCount > 0 ? `已跳过 ${blockedCount} 个监听端口会话` : undefined,
         tone: failedCount > 0 ? 'warning' : 'success',
       });
     } finally {
@@ -660,7 +620,7 @@ export function App() {
         setExtensionPairingToken(null);
       }
     } catch {
-      // 打开弹窗时忽略后台探测异常，保留界面手动重试
+      // 忽略探测异常，保留手动切换
     }
   };
 
@@ -684,7 +644,7 @@ export function App() {
       keelBridge.notifyToast({
         title: res.enabled
           ? 'Chrome Design Mode 网关已临时开启'
-          : 'Chrome Design Mode 网关已关闭（回归 0 端口）',
+          : '网关已关闭并回归 0 端口',
         detail: res.enabled ? res.listen_addr ?? undefined : undefined,
         tone: res.enabled ? 'warning' : 'success',
       });
@@ -719,19 +679,18 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0c0f] text-[#e8eaef]">
-      {/* 顶部 40px 极简桌面 IDE 标题与视图切换条（严格单行，永不折行） */}
-      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#101216] px-3 select-none">
-        {/* 左侧：侧边栏开关 + 品牌标识 */}
-        <div className="flex min-w-0 items-center gap-2">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0d12] text-[#e6ecf5]">
+      {/* 顶部 44px 极简桌面标题栏（零多余徽章，统一分段切换器） */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#0f1219] px-3.5 select-none">
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
-            title={sidebarOpen ? '收起项目侧边栏' : '展开项目侧边栏'}
+            title={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
             className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
               sidebarOpen
-                ? 'bg-white/[0.07] text-zinc-200'
-                : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
+                ? 'bg-white/[0.07] text-[#dce4f0]'
+                : 'text-[#6c788e] hover:bg-white/[0.05] hover:text-[#dce4f0]'
             }`}
           >
             <PanelLeft className="h-3.5 w-3.5" />
@@ -739,124 +698,68 @@ export function App() {
 
           <div className="flex items-center gap-2">
             <KeelLogo variant="tile" size={22} className="shrink-0" />
-            <span className="text-[12.5px] font-semibold tracking-tight text-zinc-100">
+            <span className="text-[13px] font-semibold tracking-tight text-[#f1f5f9]">
               Keel
             </span>
-            {daemonInfo && (
-              <span className="hidden font-mono text-[10px] text-zinc-500 sm:inline">
-                v{daemonInfo.version}
-              </span>
-            )}
           </div>
         </div>
 
-        {/* 中央：桌面级分段式工作台视图切换器 */}
-        <nav className="flex items-center rounded-lg border border-white/[0.07] bg-[#0b0c0f] p-0.5">
-          <button
-            type="button"
-            onClick={() => setActiveTab('kanban')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-              activeTab === 'kanban'
-                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <KanbanSquare className="h-3.5 w-3.5 opacity-80" />
-            工作区看板
-            {pendingPermissions.length > 0 && (
-              <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500/20 px-1 font-mono text-[10px] text-amber-300">
-                {pendingPermissions.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('diff')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-              activeTab === 'diff'
-                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <GitCompare className="h-3.5 w-3.5 opacity-80" />
-            红笔 Diff 审阅
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('race')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-              activeTab === 'race'
-                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Trophy className="h-3.5 w-3.5 opacity-80" />
-            多 Agent 赛马评审台
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('agent')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-              activeTab === 'agent'
-                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Bot className="h-3.5 w-3.5 opacity-80" />
-            Personal Agent
-          </button>
+        {/* 中央统一分段导航（文字清爽，无多余图标与徽章杂音） */}
+        <nav className="keel-seg">
+          {NAV_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`keel-seg-btn ${
+                activeTab === tab.id ? 'keel-seg-btn-active' : ''
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </nav>
 
-        {/* 右侧：克制的 3 个高频操作入口（其余遥测指标统一沉入底部状态栏） */}
+        {/* 右侧极简操作 */}
         <div className="flex shrink-0 items-center gap-1.5">
           {!isEmbedded && (
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
-              className="hidden items-center gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.03] px-2 py-1 text-[11px] text-zinc-400 transition hover:border-white/[0.14] hover:text-zinc-200 md:inline-flex"
+              className="keel-btn-ghost hidden px-2 md:inline-flex"
               title="打开全局命令面板 (⌘K)"
             >
-              <Command className="h-3 w-3" />
-              <span className="font-mono text-[10px]">K</span>
+              <Command className="h-3.5 w-3.5" />
+              <span className="font-mono text-[11px]">K</span>
+            </button>
+          )}
+
+          {attentionItems.length > 0 && (
+            <button
+              type="button"
+              onClick={handleJumpAttention}
+              className="keel-btn-ghost"
+              title="跳到下一个待处理工作区 (⌘J)"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              <span className="text-[#dce4f0]">待处理 {attentionItems.length}</span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={handleJumpAttention}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition ${
-              attentionItems.length > 0
-                ? 'bg-amber-500/[0.1] text-amber-200 ring-1 ring-amber-500/25 hover:bg-amber-500/[0.16]'
-                : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
-            }`}
-            title="跳到下一个待审批 / 异常 / 已完成待审的工作区 (⌘J)"
-          >
-            <BellRing
-              className={`h-3 w-3 ${
-                attentionItems.length > 0 ? 'text-amber-400' : 'text-zinc-500'
-              }`}
-            />
-            <span>待处理</span>
-            <span className="font-mono text-[10.5px]">{attentionItems.length}</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => void handleSuspendAllIdle()}
             disabled={suspendingIdle}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.07] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-white/[0.14] hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
-            title="批量软休眠无监听端口的空闲 / 已完成会话并回收内存 (⇧⌘S)"
+            className="keel-btn-secondary h-[28px] px-2.5 text-[11.5px]"
+            title="批量软休眠无监听端口的空闲会话 (⇧⌘S)"
           >
-            <Moon className="h-3 w-3 text-sky-400/90" />
+            <Moon className="h-3.5 w-3.5 text-sky-400" />
             <span>{suspendingIdle ? '休眠中...' : '休眠空闲'}</span>
           </button>
         </div>
       </header>
 
-      {/* 主体分栏：左侧桌面项目树 + 右侧主工作画布 */}
+      {/* 主体分栏：左侧纯净项目树 + 右侧主画布 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (
           <DesktopSidebar
@@ -864,19 +767,14 @@ export function App() {
             worktrees={worktrees}
             activeTab={activeTab}
             selectedWorktreeId={selectedDiffWorktreeId}
-            conflictReports={conflictReports}
-            memorySummary={memorySummary}
             extensionStatus={extensionStatus}
-            raceCount={races.length}
-            pendingPermissionCount={pendingPermissions.length}
-            onSelectTab={setActiveTab}
             onOpenWorktreeDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}
             onOpenPairingModal={() => void handleOpenPairingModal()}
           />
         )}
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#0b0c0f]">
+        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#0b0d12]">
           {activeTab === 'kanban' && (
             <WorkspaceBoard
               repos={repos}
@@ -932,20 +830,17 @@ export function App() {
         </main>
       </div>
 
-      {/* 底部 26px 桌面 IDE 精密状态栏 */}
+      {/* 底部 26px 极简状态栏 */}
       <StatusBar
         daemonInfo={daemonInfo}
         memorySummary={memorySummary}
         costSummary={costSummary}
         extensionStatus={extensionStatus}
         listeningCount={listeningCount}
-        conflictCount={conflictCount}
-        isMockMode={keelBridge.isMockMode}
         onOpenPairingModal={() => void handleOpenPairingModal()}
         onJumpTelemetry={() => setActiveTab('kanban')}
       />
 
-      {/* Web 端 Cmd+K 命令面板 */}
       <CommandPaletteModal
         open={commandPaletteOpen}
         worktrees={worktrees}
@@ -956,33 +851,25 @@ export function App() {
         onOpenPairingModal={() => void handleOpenPairingModal()}
       />
 
-      {/* Chrome Design Mode 配对面板模态框 */}
+      {/* Chrome Design Mode 配对弹窗 */}
       {pairingModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onClick={() => setPairingModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#13161c] p-5 text-zinc-100 shadow-2xl"
+            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#141821] p-5 text-[#e6ecf5] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <div
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border ${
-                    extensionStatus.enabled
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-                      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                  }`}
-                >
-                  <Chrome className="h-4.5 w-4.5" />
-                </div>
+                <KeelLogo variant="tile" size={32} />
                 <div>
-                  <h2 className="text-sm font-semibold text-zinc-100">
-                    Chrome Design Mode 配对面板
+                  <h2 className="text-sm font-semibold text-[#f1f5f9]">
+                    Chrome Design Mode 配对
                   </h2>
-                  <p className="mt-0.5 text-[11px] text-zinc-400">
-                    零常驻浏览器内存 · 按需临时开放 127.0.0.1 认证网关
+                  <p className="mt-0.5 text-[11.5px] text-[#7e8a9e]">
+                    按需临时开放 127.0.0.1 认证网关，关闭即回零端口
                   </p>
                 </div>
               </div>
@@ -990,21 +877,21 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setPairingModalOpen(false)}
-                className="rounded-md p-1 text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                className="keel-btn-ghost h-7 w-7 p-0"
                 aria-label="关闭配对面板"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-4 flex items-center justify-between rounded-lg border border-white/[0.07] bg-[#0d0f13] px-3.5 py-2.5">
+            <div className="mt-4 flex items-center justify-between rounded-lg border border-white/[0.07] bg-[#0c0f15] px-3.5 py-2.5">
               <div className="flex items-center gap-2 text-xs">
                 <span
                   className={`h-2 w-2 rounded-full ${
                     extensionStatus.enabled ? 'bg-amber-400' : 'bg-emerald-400'
                   }`}
                 />
-                <span className="font-medium text-zinc-200">
+                <span className="font-medium text-[#dce4f0]">
                   {extensionStatus.enabled
                     ? `网关已临时开启（${Math.max(1, listeningCount)} 监听端口）`
                     : '零端口安全模式（0 监听端口）'}
@@ -1017,57 +904,48 @@ export function App() {
                 onClick={() =>
                   void handleToggleExtensionGateway(!extensionStatus.enabled)
                 }
-                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-                  extensionStatus.enabled
-                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                    : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                }`}
+                className={extensionStatus.enabled ? 'keel-btn-danger' : 'keel-btn-primary'}
               >
                 <Power className="h-3.5 w-3.5" />
                 {togglingExtension
                   ? '切换中...'
                   : extensionStatus.enabled
                     ? '关闭并回归 0 端口'
-                    : '开启网关并生成配对 Token'}
+                    : '开启网关并生成 Token'}
               </button>
             </div>
 
-            <div className="mt-3.5 space-y-2.5">
+            <div className="mt-4 space-y-3">
               <div>
-                <div className="mb-1 text-[11px] text-zinc-400">
-                  网关监听地址（127.0.0.1 回环 + Host/Origin 严格校验）
-                </div>
+                <div className="mb-1 text-[11.5px] text-[#7e8a9e]">网关监听地址</div>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     readOnly
                     value={extensionStatus.listen_addr ?? '未开启（当前 0 监听端口）'}
-                    className="w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-3 py-1.5 font-mono text-xs text-zinc-200 outline-none"
+                    className="keel-input flex-1 font-mono"
                   />
                   <button
                     type="button"
                     disabled={!extensionStatus.listen_addr}
                     onClick={() =>
-                      void handleCopyPairingText(
-                        'addr',
-                        extensionStatus.listen_addr ?? '',
-                      )
+                      void handleCopyPairingText('addr', extensionStatus.listen_addr ?? '')
                     }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
+                    className="keel-btn-secondary shrink-0"
                   >
                     {copiedKey === 'addr' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-400" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
-                    复制地址
+                    复制
                   </button>
                 </div>
               </div>
 
               <div>
-                <div className="mb-1 text-[11px] text-zinc-400">
-                  一次性 32B 随机配对 Token（64 位 Hex）
+                <div className="mb-1 text-[11.5px] text-[#7e8a9e]">
+                  一次性 32B 随机配对 Token
                 </div>
                 <div className="flex items-center gap-2">
                   <input
@@ -1078,47 +956,30 @@ export function App() {
                         ? (extensionPairingToken ?? '正在同步配对 Token...')
                         : '开启网关后自动生成'
                     }
-                    className="w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-3 py-1.5 font-mono text-xs text-emerald-300 outline-none"
+                    className="keel-input flex-1 font-mono text-sky-300"
                   />
                   <button
                     type="button"
                     disabled={!extensionPairingToken}
                     onClick={() =>
-                      void handleCopyPairingText(
-                        'token',
-                        extensionPairingToken ?? '',
-                      )
+                      void handleCopyPairingText('token', extensionPairingToken ?? '')
                     }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
+                    className="keel-btn-secondary shrink-0"
                   >
                     {copiedKey === 'token' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-400" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
-                    复制 Token
+                    复制
                   </button>
                 </div>
               </div>
             </div>
 
-            <div className="mt-3.5 rounded-lg border border-white/[0.06] bg-[#0d0f13] p-3 text-[11px] leading-relaxed text-zinc-400">
-              <div className="font-medium text-zinc-300">Chrome 伴侣扩展加载指引：</div>
-              <div className="mt-1">
-                1. 打开 <code className="rounded bg-white/[0.06] px-1 py-0.5 text-zinc-200">chrome://extensions</code> 并启用「开发者模式」；
-              </div>
-              <div>
-                2. 点击「加载已解压的扩展程序」，选择项目目录{' '}
-                <code className="rounded bg-white/[0.06] px-1 py-0.5 text-emerald-300">
-                  extensions/chrome-design-mode
-                </code>
-                ；
-              </div>
-              <div>
-                3. 填入上方监听地址与 Token 后即可拾取元素并发送上下文（截图自动隔离保存于{' '}
-                <code className="rounded bg-white/[0.06] px-1 py-0.5 text-zinc-200">/tmp/keel-design-*</code>
-                ，用完一键关闭即可恢复 0 端口）。
-              </div>
+            <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0c0f15] p-3 text-[11.5px] leading-relaxed text-[#7e8a9e]">
+              打开 <code className="font-mono text-[#cbd5e1]">chrome://extensions</code> → 启用开发者模式 → 加载{' '}
+              <code className="font-mono text-sky-300">extensions/chrome-design-mode</code>，填入监听地址与 Token 即可拾取页面元素。
             </div>
 
             <div className="mt-4 flex items-center justify-between">
@@ -1131,20 +992,20 @@ export function App() {
                     `监听地址: ${extensionStatus.listen_addr ?? ''}\n配对 Token: ${extensionPairingToken ?? ''}`,
                   )
                 }
-                className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.09] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
+                className="keel-btn-secondary"
               >
                 {copiedKey === 'all' ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
-                {copiedKey === 'all' ? '已复制完整配对信息' : '一键复制配对信息'}
+                {copiedKey === 'all' ? '已复制全部' : '一键复制配对信息'}
               </button>
 
               <button
                 type="button"
                 onClick={() => setPairingModalOpen(false)}
-                className="rounded-md border border-white/[0.1] bg-[#1e222b] px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-[#262b36]"
+                className="keel-btn-primary"
               >
                 完成
               </button>
@@ -1153,7 +1014,7 @@ export function App() {
         </div>
       )}
 
-      {/* 右下角轻量 Toast 通知 */}
+      {/* 右下角轻量 Toast */}
       {toasts.length > 0 && (
         <div className="pointer-events-none fixed right-4 bottom-9 z-50 flex flex-col gap-2">
           {toasts.map((toast) => {
@@ -1168,13 +1029,13 @@ export function App() {
             return (
               <div
                 key={toast.id}
-                className="flex max-w-xs items-start gap-2.5 rounded-lg border border-white/[0.1] bg-[#171a21]/95 px-3.5 py-2.5 text-xs text-zinc-100 shadow-2xl backdrop-blur"
+                className="flex max-w-xs items-start gap-2.5 rounded-lg border border-white/[0.1] bg-[#161b26]/95 px-3.5 py-2.5 text-xs text-[#f1f5f9] shadow-2xl backdrop-blur"
               >
                 <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
                 <div className="min-w-0">
                   <div className="font-medium">{toast.title}</div>
                   {toast.detail && (
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-400">
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-[#7e8a9e]">
                       {toast.detail}
                     </div>
                   )}
