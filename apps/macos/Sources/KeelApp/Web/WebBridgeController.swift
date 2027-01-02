@@ -68,6 +68,7 @@ public final class WebBridgeController: NSViewController {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = NSColor(srgbRed: 0.043, green: 0.047, blue: 0.059, alpha: 1.0)
         self.webView = webView
         self.view = webView
     }
@@ -77,8 +78,8 @@ public final class WebBridgeController: NSViewController {
         loadInitialRoute()
     }
 
-    /// 加载初始 `keel-ui://app/` 页面
-    public func loadInitialRoute(path: String = "/") {
+    /// 加载初始 `keel-ui://app/?embed=1` 页面（告知 Web UI 当前处于原生壳嵌入模式，避免双重侧边栏）
+    public func loadInitialRoute(path: String = "/?embed=1") {
         let normalized = path.hasPrefix("/") ? path : "/\(path)"
         if let url = URL(string: "keel-ui://app\(normalized)") {
             webView.load(URLRequest(url: url))

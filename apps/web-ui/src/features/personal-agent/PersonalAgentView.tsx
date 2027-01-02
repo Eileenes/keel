@@ -238,9 +238,9 @@ export function PersonalAgentView({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#0b0c0f] lg:flex-row">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#0b0c0f] lg:flex-row">
       {/* 左侧主栏：无边框编辑感总控对话流 */}
-      <section className="flex min-h-0 flex-1 flex-col border-b border-white/[0.065] lg:border-r lg:border-b-0">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-b border-white/[0.065] lg:border-r lg:border-b-0">
         {/* 顶部 40px 栏 */}
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-[#101216] px-4">
           <div className="flex min-w-0 items-center gap-2">
@@ -397,8 +397,8 @@ export function PersonalAgentView({
       </section>
 
       {/* 右侧检查器面板：4-Tab 下划线式桌面切换栏 */}
-      <aside className="flex min-h-0 w-full flex-col bg-[#101216] lg:w-[46%] lg:max-w-[590px] lg:min-w-[400px]">
-        <div className="flex h-10 shrink-0 items-center gap-1 border-b border-white/[0.065] px-2.5">
+      <aside className="flex min-h-0 min-w-0 w-full shrink-0 flex-col overflow-hidden bg-[#101216] lg:w-[440px] xl:w-[480px]">
+        <div className="flex h-10 shrink-0 items-center justify-between gap-0.5 border-b border-white/[0.065] px-2">
           {[
             { id: 'memory' as const, label: '记忆与大脑', icon: Brain },
             { id: 'dive' as const, label: 'KeelDive 桌面', icon: Monitor },
@@ -412,14 +412,14 @@ export function PersonalAgentView({
                 key={tab.id}
                 type="button"
                 onClick={() => setRightTab(tab.id)}
-                className={`relative inline-flex h-full items-center gap-1.5 whitespace-nowrap px-2.5 text-[11.5px] font-medium transition ${
+                className={`relative inline-flex h-full flex-1 items-center justify-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium transition ${
                   active ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5 opacity-80" />
-                {tab.label}
+                <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                <span>{tab.label}</span>
                 {active && (
-                  <span className="absolute right-2 bottom-0 left-2 h-[2px] rounded-full bg-emerald-400" />
+                  <span className="absolute right-1.5 bottom-0 left-1.5 h-[2px] rounded-full bg-emerald-400" />
                 )}
               </button>
             );

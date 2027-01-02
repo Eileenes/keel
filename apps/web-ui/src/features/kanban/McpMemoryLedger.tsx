@@ -96,10 +96,10 @@ export function McpMemoryLedger({
   return (
     <section className="overflow-hidden rounded-lg border border-white/[0.065] bg-[#12151b]">
       {/* 单行精密指标条 */}
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3.5 py-2">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px]">
+      <div className="flex items-center justify-between gap-3 px-3.5 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-1 text-[11.5px]">
           {/* 物理内存 + 迷你占比条 */}
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <Cpu className="h-3.5 w-3.5 text-zinc-500" />
             <span className="text-zinc-400">总 RSS</span>
             <span className="font-mono font-semibold text-zinc-100">
@@ -114,22 +114,22 @@ export function McpMemoryLedger({
               <div style={{ width: `${pctMcp}%` }} className="bg-amber-400/90" />
               <div style={{ width: `${pctDev}%` }} className="bg-sky-400/90" />
             </div>
-            <span className="hidden font-mono text-[10.5px] text-zinc-500 xl:inline">
+            <span className="hidden font-mono text-[10.5px] text-zinc-500 2xl:inline">
               Agent {formatBytes(agentRss)} · MCP {formatBytes(mcpRss)} · Dev{' '}
               {formatBytes(devServerRss)}
             </span>
           </div>
 
-          <span className="h-3.5 w-px bg-white/[0.08]" />
+          <span className="h-3.5 w-px shrink-0 bg-white/[0.08]" />
 
           {/* 实时费用与 Token 汇总 */}
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <Coins className="h-3.5 w-3.5 text-emerald-400/90" />
             <span className="text-zinc-400">总花费</span>
             <span className="font-mono font-semibold text-zinc-100">
               {formatUsd(totalCostUsd)}
             </span>
-            <span className="hidden font-mono text-[10.5px] text-zinc-500 md:inline">
+            <span className="hidden font-mono text-[10.5px] text-zinc-500 lg:inline">
               In {formatTokens(totalInputTokens)} · Out{' '}
               {formatTokens(totalOutputTokens)} · Cache{' '}
               <span className="text-emerald-400/80">
@@ -141,8 +141,8 @@ export function McpMemoryLedger({
           {/* 重复 MCP 精简告警 */}
           {summary.duplicate_mcp_groups.length > 0 && (
             <>
-              <span className="h-3.5 w-px bg-white/[0.08]" />
-              <div className="flex items-center gap-1.5 text-[11px] text-amber-300/90">
+              <span className="h-3.5 w-px shrink-0 bg-white/[0.08]" />
+              <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-amber-300/90">
                 <Layers className="h-3.5 w-3.5 text-amber-400" />
                 <span>
                   {summary.duplicate_mcp_groups.length} 组重复 MCP · 可省{' '}
@@ -157,9 +157,9 @@ export function McpMemoryLedger({
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/[0.05] hover:text-zinc-200"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/[0.05] hover:text-zinc-200"
           >
-            <span>{expanded ? '收起账单明细' : '展开账单明细'}</span>
+            <span>{expanded ? '收起明细' : '账单明细'}</span>
             {expanded ? (
               <ChevronDown className="h-3.5 w-3.5" />
             ) : (

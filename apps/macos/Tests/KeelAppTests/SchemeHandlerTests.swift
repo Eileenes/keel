@@ -44,6 +44,11 @@ struct SchemeHandlerTests {
         #expect(!rootIndex.isSpaFallback)
         #expect(String(decoding: rootIndex.data, as: UTF8.self).contains("Keel UI"))
 
+        let embeddedIndex = try resolver.resolve(url: URL(string: "keel-ui://app/?embed=1")!)
+        #expect(embeddedIndex.mimeType == "text/html; charset=utf-8")
+        #expect(!embeddedIndex.isSpaFallback)
+        #expect(String(decoding: embeddedIndex.data, as: UTF8.self).contains("Keel UI"))
+
         let js = try resolver.resolve(url: URL(string: "keel-ui://app/assets/main.js")!)
         #expect(js.mimeType == "application/javascript; charset=utf-8")
         #expect(!js.isSpaFallback)

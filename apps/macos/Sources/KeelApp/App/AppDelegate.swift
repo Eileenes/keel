@@ -56,13 +56,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.splitViewController = splitVC
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
+            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 840),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Keel — 多 Agent 编程工作台"
-        window.minSize = NSSize(width: 860, height: 540)
+        window.title = "Keel"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(srgbRed: 0.063, green: 0.071, blue: 0.086, alpha: 1.0)
+        window.minSize = NSSize(width: 960, height: 600)
         window.isReleasedWhenClosed = false
         window.center()
         window.contentViewController = splitVC
