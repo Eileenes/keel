@@ -12,6 +12,7 @@ public final class GlobalFloatingBarPanel: NSPanel {
     private let effectView = NSVisualEffectView()
 
     // 顶部控制条
+    private let brandLogoView = NSImageView(image: KeelBrandIcon.tileImage(size: 18))
     private let titleBadge = NSTextField(labelWithString: "Keel Personal Agent")
     private let diveStatusPill = NSTextField(labelWithString: "Dive 就绪")
     private let dryRunSwitch = NSButton(checkboxWithTitle: "Dry-Run 预览", target: nil, action: nil)
@@ -167,6 +168,9 @@ public final class GlobalFloatingBarPanel: NSPanel {
         effectView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
 
         // 顶部状态控制条
+        brandLogoView.translatesAutoresizingMaskIntoConstraints = false
+        brandLogoView.imageScaling = .scaleProportionallyUpOrDown
+
         titleBadge.translatesAutoresizingMaskIntoConstraints = false
         titleBadge.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
 
@@ -277,6 +281,7 @@ public final class GlobalFloatingBarPanel: NSPanel {
         footerHintLabel.font = NSFont.systemFont(ofSize: 11)
         footerHintLabel.textColor = .tertiaryLabelColor
 
+        effectView.addSubview(brandLogoView)
         effectView.addSubview(titleBadge)
         effectView.addSubview(diveStatusPill)
         effectView.addSubview(dryRunSwitch)
@@ -301,8 +306,13 @@ public final class GlobalFloatingBarPanel: NSPanel {
             effectView.topAnchor.constraint(equalTo: container.topAnchor),
             effectView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
 
-            titleBadge.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 16),
-            titleBadge.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 12),
+            brandLogoView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 16),
+            brandLogoView.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 11),
+            brandLogoView.widthAnchor.constraint(equalToConstant: 18),
+            brandLogoView.heightAnchor.constraint(equalToConstant: 18),
+
+            titleBadge.leadingAnchor.constraint(equalTo: brandLogoView.trailingAnchor, constant: 7),
+            titleBadge.centerYAnchor.constraint(equalTo: brandLogoView.centerYAnchor),
 
             diveStatusPill.leadingAnchor.constraint(equalTo: titleBadge.trailingAnchor, constant: 8),
             diveStatusPill.centerYAnchor.constraint(equalTo: titleBadge.centerYAnchor),

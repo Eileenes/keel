@@ -14,6 +14,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var splitViewController: MainSplitViewController?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.applicationIconImage = KeelBrandIcon.appIconImage(size: 512)
         buildMainMenu()
         createAndShowMainWindow()
         globalHotKeyManager.register { [weak self] in
@@ -175,6 +176,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showAboutDialog() {
         let alert = NSAlert()
+        alert.icon = KeelBrandIcon.appIconImage(size: 128)
         alert.messageText = "Keel macOS 原生混合桌面壳"
         let backend = TerminalBackendKind.current == .ghostty ? "Ghostty (libghostty-spm)" : "SwiftTerm"
         alert.informativeText = """

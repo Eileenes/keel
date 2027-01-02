@@ -45,6 +45,15 @@ chmod +x "${BIN_DIR}/keel"
 # 复制 Web UI 静态资源
 cp -R "${WEB_DIST_DIR}/." "${WEB_RES_DIR}/"
 
+# 复制 macOS 品牌图标包 (Keel.icns)
+ICON_ICNS="${ROOT_DIR}/assets/brand/Keel.icns"
+if [[ -f "${ICON_ICNS}" ]]; then
+    echo "==> 复制应用图标: Keel.icns"
+    cp -f "${ICON_ICNS}" "${RESOURCES_DIR}/Keel.icns"
+else
+    echo "警告：未找到品牌图标 ${ICON_ICNS}，请运行 node scripts/generate_brand_icons.mjs" >&2
+fi
+
 # 复制 libghostty 或 SwiftPM 可能产生的 .bundle 资源到 Contents/Resources/
 # 注意：.build/release 是符号链接，必须使用 find -L 才能穿透找到 GhosttyKit_GhosttyTerminal.bundle
 SWIFT_RELEASE_DIR="${ROOT_DIR}/apps/macos/.build/release"
@@ -73,6 +82,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>KeelApp</string>
+    <key>CFBundleIconFile</key>
+    <string>Keel</string>
+    <key>CFBundleIconName</key>
+    <string>Keel</string>
     <key>CFBundleIdentifier</key>
     <string>dev.keel.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -704,9 +704,13 @@ public final class SidebarViewController: NSViewController {
         let headerContainer = NSView()
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
 
+        let brandLogoView = NSImageView(image: KeelBrandIcon.tileImage(size: 20))
+        brandLogoView.translatesAutoresizingMaskIntoConstraints = false
+        brandLogoView.imageScaling = .scaleProportionallyUpOrDown
+
         let brandLabel = NSTextField(labelWithString: "Keel")
         brandLabel.translatesAutoresizingMaskIntoConstraints = false
-        brandLabel.font = NSFont.systemFont(ofSize: 16, weight: .bold)
+        brandLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
 
         zeroPortBadgeButton.translatesAutoresizingMaskIntoConstraints = false
         zeroPortBadgeButton.image = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "零端口")
@@ -820,6 +824,7 @@ public final class SidebarViewController: NSViewController {
         headerActionsStack.spacing = 6
         headerActionsStack.detachesHiddenViews = true
 
+        headerContainer.addSubview(brandLogoView)
         headerContainer.addSubview(brandLabel)
         headerContainer.addSubview(totalCostPillButton)
         headerContainer.addSubview(zeroPortBadgeButton)
@@ -860,8 +865,13 @@ public final class SidebarViewController: NSViewController {
             headerContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             headerContainer.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
 
-            brandLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
-            brandLabel.topAnchor.constraint(equalTo: headerContainer.topAnchor),
+            brandLogoView.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            brandLogoView.topAnchor.constraint(equalTo: headerContainer.topAnchor),
+            brandLogoView.widthAnchor.constraint(equalToConstant: 20),
+            brandLogoView.heightAnchor.constraint(equalToConstant: 20),
+
+            brandLabel.leadingAnchor.constraint(equalTo: brandLogoView.trailingAnchor, constant: 6),
+            brandLabel.centerYAnchor.constraint(equalTo: brandLogoView.centerYAnchor),
 
             zeroPortBadgeButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
             zeroPortBadgeButton.centerYAnchor.constraint(equalTo: brandLabel.centerYAnchor),

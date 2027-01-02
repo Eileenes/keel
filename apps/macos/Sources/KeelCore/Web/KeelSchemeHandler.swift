@@ -395,7 +395,16 @@ public final class KeelSchemeHandler: NSObject, WKURLSchemeHandler {
     </head>
     <body>
       <div class="card">
-        <div class="badge">keel-ui:// 零端口加载</div>
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+          <svg width="28" height="28" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect width="512" height="512" rx="116" fill="#11151d"/>
+            <rect x="4" y="4" width="504" height="504" rx="112" stroke="rgba(255,255,255,0.2)" stroke-width="10"/>
+            <path d="M 116 112 L 176 90 L 176 402 L 116 422 Z" fill="#e2e8f0"/>
+            <path d="M 206 226 L 340 92 L 392 92 L 392 124 L 256 260 L 206 260 Z" fill="#34d399"/>
+            <path d="M 264 286 L 308 242 L 396 418 L 328 418 Z" fill="#10b981"/>
+          </svg>
+          <div class="badge" style="margin:0;">keel-ui:// 零端口加载</div>
+        </div>
         <h2>Web UI 静态产物尚未构建</h2>
         <p>当前未在 Bundle 或 <code>apps/web-ui/dist</code> 找到前端构建产物。</p>
         <p>请在项目根目录运行 <code>make build-web</code>，或设置环境变量 <code>KEEL_DEV_WEB_DIR</code> 后刷新界面。</p>

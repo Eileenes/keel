@@ -129,4 +129,22 @@ struct SchemeHandlerTests {
             _ = try resolver.resolve(url: URL(string: "http://app/index.html")!)
         }
     }
+
+    @MainActor
+    @Test("KeelBrandIcon 矢量图标在各尺寸下正确渲染非空位图")
+    func brandIconVectorRendering() throws {
+        let tile = KeelBrandIcon.tileImage(size: 64)
+        #expect(tile.size.width == 64)
+        #expect(tile.size.height == 64)
+        #expect(tile.tiffRepresentation != nil)
+
+        let mark = KeelBrandIcon.markImage(size: 24)
+        #expect(mark.size.width == 24)
+        #expect(mark.size.height == 24)
+        #expect(mark.tiffRepresentation != nil)
+
+        let appIcon = KeelBrandIcon.appIconImage(size: 128)
+        #expect(appIcon.size.width == 128)
+        #expect(appIcon.tiffRepresentation != nil)
+    }
 }
