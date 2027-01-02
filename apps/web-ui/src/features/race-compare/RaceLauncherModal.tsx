@@ -1,4 +1,4 @@
-// 发起多 Agent 并行赛马模态弹窗组件（动态探测本机已安装生态 CLI Agent 与自定义预设）
+// 发起多 Agent 并行赛马模态弹窗组件（黑曜石桌面弹窗风格）
 import { useEffect, useState } from 'react';
 import { Check, Flag, Rocket, X } from 'lucide-react';
 import { keelBridge } from '../../lib/bridge';
@@ -100,7 +100,6 @@ export function RaceLauncherModal({
     }
   }, [repos, repoId]);
 
-  // 弹窗打开或仓库切换时向 Daemon 请求探测本机可用 Agent 与 .keel.toml 自定义预设
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -112,7 +111,6 @@ export function RaceLauncherModal({
         if (cancelled || !Array.isArray(resp.agents) || resp.agents.length === 0) {
           return;
         }
-        // 赛马主要对比编码 Agent，保留非 shell 的全部生态 CLI 与自定义预设
         const raceCandidates = resp.agents.filter((a) => a.kind !== 'shell');
         const nextList = raceCandidates.length > 0 ? raceCandidates : resp.agents;
         setAvailableAgents(nextList);
@@ -161,32 +159,35 @@ export function RaceLauncherModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl overflow-hidden rounded-xl border border-white/[0.1] bg-[#13161c] shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Flag className="h-4 w-4 text-emerald-400" />
             <h2 className="text-sm font-semibold text-zinc-100">
-              发起多 Agent 赛马比稿（Compare Race）
+              发起多 Agent 赛马比稿
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-md p-1 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="space-y-4 p-5">
-          {/* 仓库与基准分支 */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-300">
+              <label className="mb-1 block text-xs font-medium text-zinc-400">
                 目标仓库
               </label>
               <select
@@ -197,10 +198,10 @@ export function RaceLauncherModal({
                   const found = repos.find((r) => r.id === nextId);
                   if (found) setBaseRef(found.default_branch);
                 }}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-zinc-600"
+                className="w-full rounded-md border border-white/[0.09] bg-[#0b0c0f] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
               >
                 {repos.map((r) => (
-                  <option key={r.id} value={r.id}>
+                  <option key={r.id} value={r.id} className="bg-[#13161c]">
                     {r.name} ({r.root_path})
                   </option>
                 ))}
@@ -208,7 +209,7 @@ export function RaceLauncherModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-300">
+              <label className="mb-1 block text-xs font-medium text-zinc-400">
                 公共基线分支 / Commit
               </label>
               <input
@@ -216,15 +217,14 @@ export function RaceLauncherModal({
                 value={baseRef}
                 onChange={(e) => setBaseRef(e.target.value)}
                 placeholder="main"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-zinc-600"
+                className="w-full rounded-md border border-white/[0.09] bg-[#0b0c0f] px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
               />
             </div>
           </div>
 
-          {/* 统一开发 Prompt */}
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="text-xs font-medium text-zinc-300">
+              <label className="text-xs font-medium text-zinc-400">
                 统一开发指令 Prompt
               </label>
               <button
@@ -245,14 +245,13 @@ export function RaceLauncherModal({
               value={promptText}
               onChange={(e) => setPromptText(e.target.value)}
               placeholder="描述本次希望多个 Agent 在隔离 Worktree 中并行实现的工程目标..."
-              className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none focus:border-emerald-500/60"
+              className="w-full rounded-md border border-white/[0.09] bg-[#0b0c0f] px-3 py-2.5 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-emerald-500/50"
             />
           </div>
 
-          {/* 参赛 Agent 选择 */}
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              勾选参赛 Agent（自动探测本机 CLI 与 .keel.toml 预设，每个 Agent 分配独立 Worktree 与隔离 WORKTREE_PORT）
+            <label className="mb-1.5 block text-xs font-medium text-zinc-400">
+              勾选参赛 Agent（自动探测本机 CLI 与 .keel.toml 预设）
             </label>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {availableAgents.map((item) => {
@@ -264,46 +263,38 @@ export function RaceLauncherModal({
                     type="button"
                     onClick={() => toggleAgentId(item.id)}
                     title={item.resolved_path ?? `可执行命令: ${item.binary}`}
-                    className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition ${
+                    className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left transition ${
                       active
-                        ? 'border-emerald-500/45 bg-emerald-950/25'
-                        : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-700'
+                        ? 'border-emerald-500/40 bg-emerald-500/[0.08]'
+                        : 'border-white/[0.07] bg-[#0e1015] hover:border-white/[0.14]'
                     }`}
                   >
                     <div className="min-w-0 pr-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-                        >
+                      <div className="flex items-center gap-1.5">
+                        <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
+                        <span className="text-xs font-medium text-zinc-100">
                           {item.display_name}
                         </span>
                         <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
-                            item.installed
-                              ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
-                              : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                          className={`font-mono text-[10px] ${
+                            item.installed ? 'text-emerald-400' : 'text-zinc-600'
                           }`}
                         >
                           {item.installed ? '已安装' : '未安装'}
                         </span>
-                        {item.is_custom && (
-                          <span className="rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1 py-0.5 text-[9px] text-fuchsia-300">
-                            预设
-                          </span>
-                        )}
                       </div>
-                      <div className="mt-1 truncate font-mono text-[10px] text-zinc-400">
+                      <div className="mt-0.5 truncate pl-3 font-mono text-[10px] text-zinc-500">
                         {item.resolved_path ?? `CLI: ${item.binary}`}
                       </div>
                     </div>
                     <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                         active
-                          ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
-                          : 'border-zinc-700 bg-zinc-950 text-transparent'
+                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                          : 'border-white/[0.12] bg-[#0b0c0f] text-transparent'
                       }`}
                     >
-                      <Check className="h-3.5 w-3.5" />
+                      <Check className="h-3 w-3" />
                     </span>
                   </button>
                 );
@@ -311,9 +302,8 @@ export function RaceLauncherModal({
             </div>
           </div>
 
-          {/* 自动验收门禁命令 */}
           <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-300">
+            <label className="mb-1 block text-xs font-medium text-zinc-400">
               自动验收门禁命令（Verify Command，可选）
             </label>
             <input
@@ -321,20 +311,20 @@ export function RaceLauncherModal({
               value={verifyCmd}
               onChange={(e) => setVerifyCmd(e.target.value)}
               placeholder="例如: cargo test 或 pnpm test（留空则跳过自动验收）"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-zinc-600"
+              className="w-full rounded-md border border-white/[0.09] bg-[#0b0c0f] px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
             />
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/50 px-5 py-3.5">
-          <span className="text-[11px] text-zinc-400">
+        <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#101216] px-5 py-3">
+          <span className="text-[11px] text-zinc-500">
             已选择 {selectedAgentsList.length} 路并行隔离 Worktree
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              className="rounded-md border border-white/[0.09] bg-white/[0.04] px-3.5 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08]"
             >
               取消
             </button>
@@ -343,7 +333,7 @@ export function RaceLauncherModal({
               disabled={
                 submitting || !promptText.trim() || selectedAgentsList.length === 0
               }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-4 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/20 px-4 py-1.5 text-xs font-medium text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-45"
             >
               <Rocket className="h-3.5 w-3.5" />
               {submitting ? '正在拉起 Worktree...' : '立即发车赛马'}
