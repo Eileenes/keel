@@ -7,6 +7,7 @@ import {
   Columns2,
   ExternalLink,
   GitCommitHorizontal,
+  GitMerge,
   GitPullRequest,
   History,
   RefreshCw,
@@ -30,6 +31,8 @@ import type {
   GitDiffFile,
   GitDiffLine,
   GitDiffResponse,
+  GitLogCommit,
+  GitMergeResult,
   PrChecksResult,
   PrCreateResult,
   ReviewAnnotation,
@@ -190,6 +193,14 @@ export function DiffViewer({
   const [ciPanelOpen, setCiPanelOpen] = useState(false);
   const [feedingCi, setFeedingCi] = useState(false);
 
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [mergeSquash, setMergeSquash] = useState(false);
+  const [mergingToBase, setMergingToBase] = useState(false);
+
+  const [logPanelOpen, setLogPanelOpen] = useState(false);
+  const [loadingLog, setLoadingLog] = useState(false);
+  const [commitsLog, setCommitsLog] = useState<GitLogCommit[]>([]);
+
   const loadCheckpoints = useCallback(async (wtId: string) => {
     if (!wtId) return;
     try {
@@ -244,6 +255,9 @@ export function DiffViewer({
     setCreatedPr(null);
     setPrChecks(null);
     setCiPanelOpen(false);
+    setMergeModalOpen(false);
+    setLogPanelOpen(false);
+    setCommitsLog([]);
     setSelectedCheckpointId(null);
     setCheckpointDiffData(null);
     setCheckpointLabelInputOpen(false);
@@ -650,6 +664,55 @@ export function DiffViewer({
     }
   };
 
+  const handleToggleCommitLog = async () => {
+    const nextOpen = !logPanelOpen;
+    setLogPanelOpen(nextOpen);
+    if (!nextOpen || !effectiveWorktreeId) return;
+    setLoadingLog(true);
+    try {
+      const res = await keelBridge.call<{ commits: GitLogCommit[] }>('git.log', {
+        worktree_id: effectiveWorktreeId,
+        limit: 15,
+      });
+      setCommitsLog(res.commits ?? []);
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '读取分支提交历史失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setLoadingLog(false);
+    }
+  };
+
+  const handleConfirmMergeToBase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveWorktreeId || mergingToBase) return;
+    setMergingToBase(true);
+    try {
+      const res = await keelBridge.call<GitMergeResult>('git.merge_to_base', {
+        worktree_id: effectiveWorktreeId,
+        squash: mergeSquash,
+      });
+      setMergeModalOpen(false);
+      await loadDiffAndReview(effectiveWorktreeId);
+      keelBridge.notifyToast({
+        title: `已合入基准分支 ${res.target_branch}`,
+        detail: `提交 ${shortHash(res.commit_hash)}${mergeSquash ? ' (Squash)' : ''}`,
+        tone: 'success',
+      });
+    } catch (err) {
+      keelBridge.notifyToast({
+        title: '合入基准分支失败',
+        detail: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      });
+    } finally {
+      setMergingToBase(false);
+    }
+  };
+
   const getAnnotationsAnchoredAt = (
     side: DiffSide,
     lineNo: number | null,
@@ -699,9 +762,18 @@ export function DiffViewer({
             ))}
           </select>
 
-          <span className="hidden font-mono text-[11px] text-zinc-500 md:inline">
+          <button
+            type="button"
+            onClick={() => void handleToggleCommitLog()}
+            title="点击查看分支提交历史 (git.log)"
+            className={`hidden rounded px-1.5 py-0.5 font-mono text-[11px] transition md:inline-flex ${
+              logPanelOpen
+                ? 'bg-white/[0.08] text-zinc-200'
+                : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
+            }`}
+          >
             {shortHash(currentHead)}
-          </span>
+          </button>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -731,6 +803,16 @@ export function DiffViewer({
           >
             <GitCommitHorizontal className="h-3.5 w-3.5" />
             Commit
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMergeModalOpen(true)}
+            title={`本地合入基准分支 ${currentWorktreeItem?.worktree.base_ref ?? 'main'}`}
+            className="keel-btn-ghost h-7 text-[11.5px]"
+          >
+            <GitMerge className="h-3.5 w-3.5" />
+            合并
           </button>
 
           <button
@@ -818,6 +900,48 @@ export function DiffViewer({
           </button>
         </div>
       </div>
+
+      {/* 可展开的分支提交历史面板 */}
+      {logPanelOpen && (
+        <div className="border-b border-white/[0.065] bg-[#101013] px-4 py-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-zinc-200">
+              分支提交历史（{currentWorktreeItem?.worktree.branch}）
+            </span>
+            <button
+              type="button"
+              onClick={() => setLogPanelOpen(false)}
+              className="keel-btn-ghost h-6 w-6 p-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {loadingLog ? (
+            <div className="mt-2 text-[11px] text-zinc-500">正在加载提交记录...</div>
+          ) : commitsLog.length === 0 ? (
+            <div className="mt-2 text-[11px] text-zinc-500">暂无提交记录</div>
+          ) : (
+            <div className="mt-2 max-h-40 divide-y divide-white/[0.05] overflow-y-auto rounded-md border border-white/[0.06] bg-[#0d0d0f]">
+              {commitsLog.map((c) => (
+                <div
+                  key={c.hash}
+                  className="flex items-center justify-between gap-3 px-3 py-1.5 text-[11.5px]"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                      {c.short_hash}
+                    </span>
+                    <span className="truncate text-zinc-200">{c.message}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                    {c.author} · {formatRelativeTime(c.timestamp * 1000)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 可展开的 CI 检查条 */}
       {ciPanelOpen && prChecks && (
@@ -1448,6 +1572,65 @@ export function DiffViewer({
               </button>
               <button type="submit" disabled={creatingPr} className="keel-btn-primary">
                 {creatingPr ? '创建中...' : '创建 PR'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 本地一键合入基准分支弹窗 */}
+      {mergeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+          onClick={() => setMergeModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleConfirmMergeToBase(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-white/[0.1] bg-[#161619] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-zinc-100">
+                本地合入基准分支
+              </span>
+              <button
+                type="button"
+                onClick={() => setMergeModalOpen(false)}
+                className="keel-btn-ghost h-7 w-7 p-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 font-mono text-[11.5px] text-zinc-400">
+              {currentWorktreeItem?.worktree.branch} →{' '}
+              {currentWorktreeItem?.worktree.base_ref ?? 'main'}
+            </p>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+              将当前 Worktree 分支直接安全合入本地基准分支，无需先推远端或走 GitHub PR。
+            </p>
+            <label className="mt-4 flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={mergeSquash}
+                onChange={(e) => setMergeSquash(e.target.checked)}
+                className="accent-zinc-200"
+              />
+              压缩为单条提交合并（git merge --squash）
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMergeModalOpen(false)}
+                className="keel-btn-secondary"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={mergingToBase}
+                className="keel-btn-primary"
+              >
+                {mergingToBase ? '正在合并...' : '确认合并'}
               </button>
             </div>
           </form>

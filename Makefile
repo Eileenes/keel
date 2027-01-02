@@ -1,7 +1,7 @@
 # Keel 构建与验证 Makefile
 SHELL := /bin/bash
 
-.PHONY: build-daemon build-web build-macos bundle-app test check-security clean
+.PHONY: build-daemon build-web build-macos bundle-app install-app test check-security clean
 
 ## 编译 Rust 守护进程与 CLI（Release 模式）
 build-daemon:
@@ -18,6 +18,10 @@ build-macos:
 ## 打包组装标准 macOS 应用包 build/Keel.app
 bundle-app: build-daemon build-web build-macos
 	bash scripts/bundle_macos.sh
+
+## 一键安装 Keel.app 至 /Applications 并将 keel / keel-daemon 软链至 ~/.local/bin
+install-app: bundle-app
+	bash scripts/install.sh --skip-build
 
 ## 运行全量测试：Rust 工作区测试、Web 类型检查/构建、Swift 测试（若对应目录存在）
 test:
