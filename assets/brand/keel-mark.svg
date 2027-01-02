@@ -1,23 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="spineGrad" x1="88" y1="54" x2="164" y2="458" gradientUnits="userSpaceOnUse">
+    <linearGradient id="leftHullGrad" x1="60" y1="48" x2="226" y2="390" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="58%" stop-color="#e2e8f0"/>
-      <stop offset="100%" stop-color="#a8b6c7"/>
+      <stop offset="55%" stop-color="#dce4ef"/>
+      <stop offset="100%" stop-color="#8b9cb3"/>
     </linearGradient>
-    <linearGradient id="upperFinGrad" x1="428" y1="58" x2="196" y2="262" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a7f3d0"/>
-      <stop offset="40%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#10b981"/>
+    <linearGradient id="rightHullGrad" x1="452" y1="48" x2="286" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="40%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
     </linearGradient>
-    <linearGradient id="lowerFinGrad" x1="278" y1="236" x2="432" y2="454" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="50%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#047857"/>
+    <linearGradient id="centerKeelGrad" x1="256" y1="196" x2="256" y2="466" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="40%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1e40af"/>
     </linearGradient>
   </defs>
-  <!-- 纯透明背景严格 45° 平行几何龙骨 K 标识 -->
-  <path d="M 88 82 L 160 56 L 160 434 L 88 458 Z" fill="url(#spineGrad)"/>
-  <path d="M 196 220 L 358 58 L 420 58 L 420 96 L 256 260 L 196 260 Z" fill="url(#upperFinGrad)"/>
-  <path d="M 264 292 L 318 238 L 426 454 L 344 454 Z" fill="url(#lowerFinGrad)"/>
+  <!-- 纯透明对称船首龙骨徽标 -->
+  <path d="M 236 48 C 154 126 92 224 62 346 L 138 378 C 162 292 196 220 236 166 Z" fill="url(#leftHullGrad)"/>
+  <path d="M 276 48 C 358 126 420 224 450 346 L 374 378 C 350 292 316 220 276 166 Z" fill="url(#rightHullGrad)"/>
+  <path d="M 256 200 L 298 296 L 256 466 L 214 296 Z" fill="url(#centerKeelGrad)"/>
+  <path d="M 256 200 L 256 466 L 214 296 Z" fill="#ffffff" fill-opacity="0.28"/>
 </svg>

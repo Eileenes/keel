@@ -6,101 +6,97 @@
       <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.32"/>
     </filter>
 
-    <!-- 龙骨主徽标立体阴影 -->
-    <filter id="markShadow" x="210" y="200" width="604" height="624" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#02060a" flood-opacity="0.58"/>
+    <!-- 船首龙骨主标志浮雕阴影 -->
+    <filter id="emblemShadow" x="190" y="180" width="644" height="680" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#02050d" flood-opacity="0.62"/>
     </filter>
 
-    <!-- 黑曜石金属底座渐变 -->
-    <linearGradient id="tileBg" x1="180" y1="100" x2="844" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1c2330"/>
-      <stop offset="48%" stop-color="#11151d"/>
-      <stop offset="100%" stop-color="#080a0f"/>
+    <!-- 深海黑曜石超椭圆底座 -->
+    <linearGradient id="tileBg" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192132"/>
+      <stop offset="48%" stop-color="#0f1420"/>
+      <stop offset="100%" stop-color="#070a11"/>
     </linearGradient>
 
-    <!-- 顶部微弱玻璃折射高光 -->
+    <!-- 顶部微弱玻璃高光 -->
     <linearGradient id="topSheen" x1="512" y1="100" x2="512" y2="520" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.11"/>
-      <stop offset="42%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.025"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- 内部翠绿龙骨光晕 -->
-    <radialGradient id="emeraldGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(548 512) rotate(30) scale(360 320)">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.30"/>
-      <stop offset="52%" stop-color="#059669" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#059669" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- 顶部冷银边缘折射 -->
-    <radialGradient id="coolRimGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(290 180) rotate(45) scale(380 240)">
-      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#94a3b8" stop-opacity="0"/>
+    <!-- 内部深海钴蓝柔光 -->
+    <radialGradient id="oceanGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(512 480) rotate(90) scale(360 360)">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#2563eb" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0"/>
     </radialGradient>
 
     <!-- 精密玻璃内描边 -->
     <linearGradient id="rimStroke" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
-      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0.18"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="38%" stop-color="#94a3b8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.22"/>
     </linearGradient>
 
-    <!-- 龙骨主脊（铂银钛金属渐变） -->
-    <linearGradient id="spineGrad" x1="295" y1="254" x2="389" y2="768" gradientUnits="userSpaceOnUse">
+    <!-- 左船舷翼（冷铂钛银金属面） -->
+    <linearGradient id="leftHullGrad" x1="252" y1="230" x2="478" y2="690" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="55%" stop-color="#e2e8f0"/>
-      <stop offset="100%" stop-color="#9fb0c2"/>
+      <stop offset="52%" stop-color="#dce4ef"/>
+      <stop offset="100%" stop-color="#8b9cb3"/>
     </linearGradient>
 
-    <!-- 上翼帆刃（高光薄荷翡翠渐变） -->
-    <linearGradient id="upperFinGrad" x1="721" y1="260" x2="435" y2="516" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a7f3d0"/>
-      <stop offset="38%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#10b981"/>
+    <!-- 右船舷翼（深海冰蓝水翼面） -->
+    <linearGradient id="rightHullGrad" x1="772" y1="230" x2="546" y2="690" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="38%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
     </linearGradient>
 
-    <!-- 下水翼龙骨刃（深海青翠渐变） -->
-    <linearGradient id="lowerFinGrad" x1="538" y1="486" x2="729" y2="758" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="48%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#047857"/>
+    <!-- 中轴深潜龙骨鳍（破浪中枢） -->
+    <linearGradient id="centerKeelGrad" x1="512" y1="450" x2="512" y2="808" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="38%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1e40af"/>
     </linearGradient>
 
-    <!-- macOS HIG 824×824 超椭圆底座裁剪 -->
     <clipPath id="squircleClip">
       <rect x="100" y="100" width="824" height="824" rx="186"/>
     </clipPath>
   </defs>
 
-  <!-- macOS 应用图标底座 -->
+  <!-- macOS 应用图标超椭圆底座 -->
   <g filter="url(#dockShadow)">
     <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tileBg)"/>
   </g>
 
-  <!-- 内部光影与精密水线刻度 -->
+  <!-- 内部海洋深景光影与微弧水波 -->
   <g clip-path="url(#squircleClip)">
-    <rect x="100" y="100" width="824" height="824" fill="url(#emeraldGlow)"/>
-    <rect x="100" y="100" width="824" height="824" fill="url(#coolRimGlow)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#oceanGlow)"/>
     <rect x="100" y="100" width="824" height="420" fill="url(#topSheen)"/>
-    <path d="M 100 660 Q 480 568 924 638" stroke="#ffffff" stroke-opacity="0.045" stroke-width="2" fill="none"/>
-    <path d="M 100 720 Q 500 638 924 702" stroke="#34d399" stroke-opacity="0.06" stroke-width="1.5" fill="none"/>
+    <!-- 极轻流体对称尾流线 -->
+    <path d="M 100 690 Q 320 632 512 694 T 924 690" stroke="#7dd3fc" stroke-opacity="0.065" stroke-width="2" fill="none"/>
+    <path d="M 100 748 Q 340 702 512 754 T 924 748" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1.5" fill="none"/>
   </g>
 
   <!-- 玻璃态内描边 -->
   <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" stroke="url(#rimStroke)" stroke-width="3"/>
 
-  <!-- Keel 龙骨几何主标识（严格 45° 平行负空间切缝 + 等宽 92px 视觉骨架，光学居中 512,512） -->
-  <g filter="url(#markShadow)">
-    <!-- 左侧主龙骨脊柱（带船首斜切角，宽 94px） -->
-    <path d="M 295 288 L 389 254 L 389 738 L 295 768 Z" fill="url(#spineGrad)"/>
-    <path d="M 295 288 L 311 282 L 311 763 L 295 768 Z" fill="#ffffff" fill-opacity="0.45"/>
+  <!-- Keel 原创对称「船首双翼 + 中轴深潜龙骨」几何标志（完全去字母化，极简强识别） -->
+  <g filter="url(#emblemShadow)">
+    <!-- 左船首掠翼（顺滑破浪曲线，从船首尖端向左下展开，与中轴留出精准负空间切缝） -->
+    <path d="M 484 224 C 378 328 292 464 252 630 L 352 674 C 384 558 430 462 484 388 Z" fill="url(#leftHullGrad)"/>
+    <!-- 左翼外沿微亮折光棱 -->
+    <path d="M 484 224 C 378 328 292 464 252 630 L 274 639 C 314 480 394 348 484 254 Z" fill="#ffffff" fill-opacity="0.48"/>
 
-    <!-- 右上掠翼帆刃（严格 45° 斜切，与下翼保持 35px 平行负空间通道） -->
-    <path d="M 435 466 L 641 260 L 721 260 L 721 308 L 513 516 L 435 516 Z" fill="url(#upperFinGrad)"/>
-    <path d="M 641 260 L 664 260 L 458 466 L 435 466 Z" fill="#ecfdf5" fill-opacity="0.30"/>
+    <!-- 右船首掠翼（镜像对称深海蓝水翼） -->
+    <path d="M 540 224 C 646 328 732 464 772 630 L 672 674 C 640 558 594 462 540 388 Z" fill="url(#rightHullGrad)"/>
+    <!-- 右翼前沿冷光棱 -->
+    <path d="M 540 224 C 646 328 732 464 772 630 L 750 639 C 710 480 630 348 540 254 Z" fill="#e0f2fe" fill-opacity="0.34"/>
 
-    <!-- 右下水翼龙骨刃（顶边严格 45° 平行，左右边严格 2:1 建筑斜率，等宽 94px） -->
-    <path d="M 523 556 L 593 486 L 729 758 L 624 758 Z" fill="url(#lowerFinGrad)"/>
-    <path d="M 581 498 L 593 486 L 729 758 L 713 758 Z" fill="#a7f3d0" fill-opacity="0.24"/>
+    <!-- 中轴深潜龙骨鳍（棱钻形龙骨剑脊，向上承托双翼、向下稳固破浪） -->
+    <path d="M 512 436 L 566 566 L 512 802 L 458 566 Z" fill="url(#centerKeelGrad)"/>
+    <!-- 龙骨左半受光面（立体双面折光，宛如真实船底龙骨钢鳍） -->
+    <path d="M 512 436 L 512 802 L 458 566 Z" fill="#ffffff" fill-opacity="0.28"/>
   </g>
 </svg>
