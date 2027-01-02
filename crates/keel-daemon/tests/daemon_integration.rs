@@ -3081,9 +3081,28 @@ async fn test_16_design_mode_gateway_pairing_and_dispatch() {
 
     let info_off = rpc_call_once(&sock_path, methods::DAEMON_INFO, None).await;
     assert_eq!(info_off["listening_tcp_ports"], json!(0));
+    // 关闭网关后原端口应当已释放且不再接受旧 Token 握手（防并发测试瞬时复用同临时端口误报）
+    let mut still_reachable_by_old_token = true;
+    for _ in 0..10 {
+        if tokio::net::TcpStream::connect(&listen_addr).await.is_err() {
+            still_reachable_by_old_token = false;
+            break;
+        }
+        let mut retry_req = format!("ws://{listen_addr}/?token={pairing_token}")
+            .into_client_request()
+            .unwrap();
+        retry_req
+            .headers_mut()
+            .insert("Origin", "chrome-extension://keeltestext123".parse().unwrap());
+        if tokio_tungstenite::connect_async(retry_req).await.is_err() {
+            still_reachable_by_old_token = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
-        tokio::net::TcpStream::connect(&listen_addr).await.is_err(),
-        "关闭网关后端口 {listen_addr} 必须立刻释放"
+        !still_reachable_by_old_token,
+        "关闭网关后端口 {listen_addr} 必须已释放或拒绝旧 Token 握手"
     );
 
     // 清理临时截图目录与 Worktree
