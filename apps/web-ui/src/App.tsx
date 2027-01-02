@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { DesktopSidebar } from './components/DesktopSidebar';
+import { KeelLogo } from './components/KeelLogo';
 import { StatusBar } from './components/StatusBar';
 import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
@@ -737,9 +738,7 @@ export function App() {
           </button>
 
           <div className="flex items-center gap-2">
-            <div className="flex h-5 w-5 items-center justify-center rounded-[5px] border border-white/[0.12] bg-[#181c24] font-mono text-[11px] font-bold text-emerald-400">
-              K
-            </div>
+            <KeelLogo variant="tile" size={22} className="shrink-0" />
             <span className="text-[12.5px] font-semibold tracking-tight text-zinc-100">
               Keel
             </span>

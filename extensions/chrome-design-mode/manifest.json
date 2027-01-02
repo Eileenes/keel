@@ -3,6 +3,12 @@
   "name": "Keel Design Mode",
   "version": "0.1.0",
   "description": "零常驻浏览器内存的 Keel Design Mode 伴侣扩展：拾取网页元素与样式并经按需认证网关直传本地 Coding Agent",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "activeTab",
     "storage",
@@ -13,6 +19,12 @@
   },
   "action": {
     "default_title": "Keel Design Mode",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   }
 }

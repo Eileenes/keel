@@ -2,7 +2,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
-  Bot,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -15,6 +14,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
+import { KeelLogo } from '../../components/KeelLogo';
 import { keelBridge } from '../../lib/bridge';
 import { formatRelativeTime } from '../../lib/format';
 import type {
@@ -286,9 +286,7 @@ export function PersonalAgentView({
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/[0.08] bg-[#14171d] text-emerald-400">
-                <Bot className="h-5 w-5" />
-              </div>
+              <KeelLogo variant="tile" size={44} />
               <div className="mt-3 text-sm font-medium text-zinc-200">
                 向 Personal Bot 下达跨仓库或桌面协同指令
               </div>
@@ -318,8 +316,8 @@ export function PersonalAgentView({
 
               return (
                 <div key={msg.id} className="flex items-start gap-3">
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#14171d] text-emerald-400">
-                    <Bot className="h-3.5 w-3.5" />
+                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#14171d]">
+                    <KeelLogo variant="mark" size={14} />
                   </div>
                   <div className="min-w-0 flex-1 space-y-2.5">
                     <div className="flex items-center gap-2 text-[11px]">

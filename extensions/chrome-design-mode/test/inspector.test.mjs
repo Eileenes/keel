@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   buildDesignRpcRequest,
   buildUniqueSelector,
@@ -152,4 +155,20 @@ test('buildDesignRpcRequest 构造标准 JSON-RPC 2.0 design.send_context 请求
   assert.equal(req.params.selector, '#submit-btn');
   assert.deepEqual(req.params.rect, { x: 10, y: 20, width: 100, height: 36 });
   assert.equal(req.params.user_note, '改成祖母绿圆角');
+});
+
+test('manifest.json 声明的全部品牌图标 PNG 均存在且为合法 PNG 文件', () => {
+  const extRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, 'manifest.json'), 'utf8'));
+  const iconPaths = new Set([
+    ...Object.values(manifest.icons ?? {}),
+    ...Object.values(manifest.action?.default_icon ?? {}),
+  ]);
+  assert.ok(iconPaths.size >= 4, '应声明至少 16/32/48/128 四档扩展图标');
+  for (const relPath of iconPaths) {
+    const absPath = path.join(extRoot, relPath);
+    assert.ok(fs.existsSync(absPath), `缺少扩展图标文件: ${relPath}`);
+    const buf = fs.readFileSync(absPath);
+    assert.deepEqual(Array.from(buf.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47], `${relPath} 非有效 PNG`);
+  }
 });
