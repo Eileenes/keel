@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="spineGrad" x1="88" y1="54" x2="164" y2="458" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="58%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#a8b6c7"/>
+    </linearGradient>
+    <linearGradient id="upperFinGrad" x1="428" y1="58" x2="196" y2="262" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="40%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="lowerFinGrad" x1="278" y1="236" x2="432" y2="454" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+  <!-- 纯透明背景严格 45° 平行几何龙骨 K 标识 -->
+  <path d="M 88 82 L 160 56 L 160 434 L 88 458 Z" fill="url(#spineGrad)"/>
+  <path d="M 196 220 L 358 58 L 420 58 L 420 96 L 256 260 L 196 260 Z" fill="url(#upperFinGrad)"/>
+  <path d="M 264 292 L 318 238 L 426 454 L 344 454 Z" fill="url(#lowerFinGrad)"/>
+</svg>
