@@ -1,4 +1,4 @@
-// Personal Bot 双轨大脑配置与 SOUL.md / MEMORY.md 文件式编辑器（桌面检查器极简风格）
+// Personal Bot 双轨大脑配置与 SOUL.md / MEMORY.md 文件式编辑器（统一深海黑曜石 + 深海蓝规范）
 import { useCallback, useEffect, useState } from 'react';
 import {
   FileText,
@@ -25,7 +25,7 @@ interface BotMemoryPanelProps {
 interface ProviderOption {
   kind: BotBrainProviderKind;
   label: string;
-  tag: string;
+  note: string;
   desc: string;
 }
 
@@ -33,37 +33,37 @@ const PROVIDER_OPTIONS: ProviderOption[] = [
   {
     kind: 'local_cli',
     label: 'Local CLI',
-    tag: '免 Key',
+    note: '免 Key',
     desc: '直接复用本机已登录 CLI（Claude / Gemini / Codex 等），无需额外 API Key',
   },
   {
     kind: 'anthropic',
     label: 'Anthropic',
-    tag: 'HTTP',
+    note: 'HTTP',
     desc: '调用 Anthropic Messages API，仅读取 api_key_env 环境变量',
   },
   {
     kind: 'gemini',
     label: 'Gemini',
-    tag: 'HTTP',
+    note: 'HTTP',
     desc: '调用 Google Gemini generateContent API，无单一厂商锁定',
   },
   {
     kind: 'ollama',
     label: 'Ollama',
-    tag: '本地模型',
+    note: '本地模型',
     desc: '连接本机或局域网 Ollama，离线隐私运行',
   },
   {
     kind: 'custom_http',
     label: 'Custom HTTP',
-    tag: '自定义网关',
+    note: '自定义网关',
     desc: '支持 OpenRouter 或自定义推理网关（仅存 api_key_env 变量名）',
   },
   {
     kind: 'deterministic',
     label: 'Deterministic',
-    tag: '离线兜底',
+    note: '离线兜底',
     desc: '零大模型调用，纯确定性路由直接编排控制面工具链',
   },
 ];
@@ -265,11 +265,11 @@ export function BotMemoryPanel({
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <div>
-            <h3 className="text-[12px] font-semibold text-zinc-100">
+            <h3 className="text-[12px] font-semibold text-slate-100">
               双轨协调大脑
             </h3>
-            <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-zinc-500">
-              <ShieldCheck className="h-3 w-3 text-emerald-400/90" />
+            <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-slate-500">
+              <ShieldCheck className="h-3 w-3 text-sky-400/90" />
               模型中立 · 零 OpenAI 锁定 · 仅存环境变量名
             </p>
           </div>
@@ -277,7 +277,7 @@ export function BotMemoryPanel({
             type="button"
             onClick={() => void loadPanelData()}
             disabled={loading}
-            className="inline-flex h-6 w-6 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
+            className="keel-btn-ghost h-6 w-6 px-0"
             title="刷新配置"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
@@ -285,7 +285,7 @@ export function BotMemoryPanel({
         </div>
 
         <form onSubmit={(e) => void handleSaveConfig(e)} className="space-y-3">
-          {/* 3×2 紧凑提供方切换矩阵 */}
+          {/* 3×2 统一提供方选择矩阵 */}
           <div className="grid grid-cols-3 gap-1.5">
             {PROVIDER_OPTIONS.map((opt) => {
               const active = provider === opt.kind;
@@ -297,8 +297,8 @@ export function BotMemoryPanel({
                   title={opt.desc}
                   className={`flex flex-col items-start rounded-md border px-2.5 py-2 text-left transition ${
                     active
-                      ? 'border-white/[0.2] bg-[#1a1e27] text-zinc-100'
-                      : 'border-white/[0.06] bg-[#13161c] text-zinc-400 hover:border-white/[0.12] hover:text-zinc-200'
+                      ? 'border-sky-400/50 bg-sky-500/[0.09] text-slate-100'
+                      : 'border-white/[0.065] bg-[#141821] text-slate-400 hover:border-white/[0.13] hover:text-slate-200'
                   }`}
                 >
                   <div className="flex w-full items-center justify-between gap-1">
@@ -307,12 +307,12 @@ export function BotMemoryPanel({
                     </span>
                     <span
                       className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        active ? 'bg-emerald-400' : 'bg-transparent'
+                        active ? 'bg-sky-400' : 'bg-transparent'
                       }`}
                     />
                   </div>
-                  <span className="mt-0.5 font-mono text-[9.5px] text-zinc-500">
-                    {opt.tag}
+                  <span className="mt-0.5 font-mono text-[9.5px] text-slate-500">
+                    {opt.note}
                   </span>
                 </button>
               );
@@ -322,23 +322,23 @@ export function BotMemoryPanel({
           {provider === 'local_cli' && (
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2">
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   本地 CLI Agent（免 Key）
                 </label>
                 <select
                   value={cliAgent}
                   onChange={(e) => setCliAgent(e.target.value as AgentKind)}
-                  className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                  className="keel-input w-full"
                 >
                   {CLI_AGENT_OPTIONS.map((item) => (
-                    <option key={item.value} value={item.value} className="bg-[#13161c]">
+                    <option key={item.value} value={item.value} className="bg-[#141821]">
                       {item.label}
                     </option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   最大工具步数
                 </label>
                 <input
@@ -347,7 +347,7 @@ export function BotMemoryPanel({
                   max={20}
                   value={maxToolSteps}
                   onChange={(e) => setMaxToolSteps(Number(e.target.value))}
-                  className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                  className="keel-input w-full font-mono"
                 />
               </div>
             </div>
@@ -356,7 +356,7 @@ export function BotMemoryPanel({
           {needsHttpFields && (
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   密钥环境变量名（api_key_env）
                 </label>
                 <input
@@ -372,15 +372,15 @@ export function BotMemoryPanel({
                           ? '本地可留空'
                           : 'OPENROUTER_API_KEY'
                   }
-                  className={`h-8 w-full rounded-md border bg-[#0b0c0f] px-2.5 font-mono text-xs outline-none ${
+                  className={`keel-input w-full font-mono ${
                     looksLikePlainSecret(apiKeyEnv)
-                      ? 'border-rose-500/60 text-rose-200'
-                      : 'border-white/[0.08] text-zinc-100 focus:border-white/[0.18]'
+                      ? '!border-rose-500/60 !text-rose-200'
+                      : ''
                   }`}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   推理模型名称（model）
                 </label>
                 <input
@@ -396,11 +396,11 @@ export function BotMemoryPanel({
                           ? 'qwen2.5-coder'
                           : 'anthropic/claude-sonnet-4'
                   }
-                  className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                  className="keel-input w-full font-mono"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   API Base URL（可选）
                 </label>
                 <input
@@ -410,11 +410,11 @@ export function BotMemoryPanel({
                   placeholder={
                     provider === 'ollama' ? 'http://127.0.0.1:11434' : '留空使用默认端点'
                   }
-                  className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                  className="keel-input w-full font-mono"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   单轮最大工具步数
                 </label>
                 <input
@@ -423,14 +423,14 @@ export function BotMemoryPanel({
                   max={20}
                   value={maxToolSteps}
                   onChange={(e) => setMaxToolSteps(Number(e.target.value))}
-                  className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                  className="keel-input w-full font-mono"
                 />
               </div>
             </div>
           )}
 
           {provider === 'deterministic' && (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-[#13161c] px-3 py-2 text-[11px] text-zinc-400">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.065] bg-[#141821] px-3 py-2 text-[11px] text-slate-400">
               <span>离线确定性路由：无需外部大模型即可编排本地工具链</span>
               <input
                 type="number"
@@ -438,7 +438,7 @@ export function BotMemoryPanel({
                 max={20}
                 value={maxToolSteps}
                 onChange={(e) => setMaxToolSteps(Number(e.target.value))}
-                className="h-6 w-12 rounded border border-white/[0.08] bg-[#0b0c0f] px-1.5 font-mono text-xs text-zinc-100"
+                className="keel-input h-6 w-12 px-1.5 font-mono"
               />
             </div>
           )}
@@ -447,9 +447,9 @@ export function BotMemoryPanel({
             <button
               type="submit"
               disabled={savingConfig}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#1c2028] px-3 text-[11.5px] font-medium text-zinc-100 transition hover:bg-[#242934] disabled:opacity-50"
+              className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
             >
-              <Save className="h-3 w-3 text-emerald-400" />
+              <Save className="h-3 w-3" />
               {savingConfig ? '保存中...' : '保存大脑配置'}
             </button>
           </div>
@@ -459,22 +459,26 @@ export function BotMemoryPanel({
       <div className="h-px bg-white/[0.06]" />
 
       {/* 区块 2：IDE 文件标签式 SOUL.md / MEMORY.md 编辑器 */}
-      <section className="flex min-h-[290px] flex-1 flex-col overflow-hidden rounded-lg border border-white/[0.07] bg-[#0d0f13]">
-        <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#14171d] px-2">
+      <section className="flex min-h-[290px] flex-1 flex-col overflow-hidden rounded-lg border border-white/[0.07] bg-[#0c0f15]">
+        <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#141821] px-2">
           <div className="flex items-center">
             <button
               type="button"
               onClick={() => setActiveDocTab('memory')}
               className={`relative inline-flex items-center gap-1.5 px-3 py-2 font-mono text-[11px] transition ${
                 activeDocTab === 'memory'
-                  ? 'text-zinc-100'
-                  : 'text-zinc-500 hover:text-zinc-300'
+                  ? 'text-slate-100'
+                  : 'text-slate-500 hover:text-slate-300'
               }`}
             >
-              <Sparkles className="h-3 w-3 text-emerald-400/90" />
+              <Sparkles
+                className={`h-3 w-3 ${
+                  activeDocTab === 'memory' ? 'text-sky-400' : 'text-slate-500'
+                }`}
+              />
               MEMORY.md
               {activeDocTab === 'memory' && (
-                <span className="absolute right-1 bottom-0 left-1 h-[2px] bg-emerald-400" />
+                <span className="absolute right-1 bottom-0 left-1 h-[2px] bg-sky-400" />
               )}
             </button>
             <button
@@ -482,11 +486,15 @@ export function BotMemoryPanel({
               onClick={() => setActiveDocTab('soul')}
               className={`relative inline-flex items-center gap-1.5 px-3 py-2 font-mono text-[11px] transition ${
                 activeDocTab === 'soul'
-                  ? 'text-zinc-100'
-                  : 'text-zinc-500 hover:text-zinc-300'
+                  ? 'text-slate-100'
+                  : 'text-slate-500 hover:text-slate-300'
               }`}
             >
-              <FileText className="h-3 w-3 text-sky-400/90" />
+              <FileText
+                className={`h-3 w-3 ${
+                  activeDocTab === 'soul' ? 'text-sky-400' : 'text-slate-500'
+                }`}
+              />
               SOUL.md
               {activeDocTab === 'soul' && (
                 <span className="absolute right-1 bottom-0 left-1 h-[2px] bg-sky-400" />
@@ -498,23 +506,23 @@ export function BotMemoryPanel({
             {docsDirty && (
               <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title="有未保存改动" />
             )}
-            <span className="hidden font-mono text-[10px] text-zinc-600 sm:inline">
+            <span className="hidden font-mono text-[10px] text-slate-600 sm:inline">
               {docsUpdatedAt ? formatRelativeTime(docsUpdatedAt) : botDir || '~/.keel/bot'}
             </span>
             <button
               type="button"
               disabled={savingMemory}
               onClick={() => void handleSaveMemoryDocs()}
-              className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.09] bg-white/[0.04] px-2 text-[10.5px] font-medium text-zinc-200 transition hover:bg-white/[0.09] disabled:opacity-50"
+              className="keel-btn-secondary h-6 px-2 text-[10.5px]"
             >
-              <Save className="h-3 w-3 text-emerald-400" />
+              <Save className="h-3 w-3 text-sky-400" />
               {savingMemory ? '保存中' : '保存'}
             </button>
           </div>
         </div>
 
         {activeDocTab === 'memory' && (
-          <div className="flex items-center gap-1.5 border-b border-white/[0.05] bg-[#111319] px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5 border-b border-white/[0.05] bg-[#10141c] px-2.5 py-1.5">
             <input
               type="text"
               value={quickMemoryNote}
@@ -526,13 +534,13 @@ export function BotMemoryPanel({
                 }
               }}
               placeholder="快速追加长期偏好或工程规范（回车写入 MEMORY.md）..."
-              className="h-6 flex-1 bg-transparent text-[11.5px] text-zinc-200 placeholder:text-zinc-600 outline-none"
+              className="h-6 flex-1 bg-transparent text-[11.5px] text-slate-200 placeholder:text-slate-600 outline-none"
             />
             <button
               type="button"
               disabled={savingMemory || !quickMemoryNote.trim()}
               onClick={() => void handleQuickAppendMemory()}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-white/[0.06] px-2 text-[10.5px] text-zinc-200 transition hover:bg-white/[0.1] disabled:opacity-35"
+              className="keel-btn-secondary h-6 shrink-0 px-2 text-[10.5px]"
             >
               <Plus className="h-3 w-3" />
               追加
@@ -551,7 +559,7 @@ export function BotMemoryPanel({
             }
           }}
           spellCheck={false}
-          className="min-h-[210px] flex-1 resize-none bg-transparent p-3 font-mono text-[11.5px] leading-relaxed text-zinc-300 outline-none"
+          className="min-h-[210px] flex-1 resize-none bg-transparent p-3 font-mono text-[11.5px] leading-relaxed text-slate-300 outline-none"
           placeholder={
             activeDocTab === 'memory'
               ? '# MEMORY.md 长期记忆...'

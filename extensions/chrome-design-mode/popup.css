@@ -1,12 +1,19 @@
+/* Keel Chrome Design Mode 弹窗样式（与桌面端统一：深海黑曜石 + 深海蓝主色） */
 :root {
   color-scheme: dark;
-  --bg: #09090b;
-  --surface: #121216;
-  --border: #27272a;
-  --text: #f4f4f5;
-  --muted: #a1a1aa;
-  --emerald: #10b981;
-  --emerald-soft: rgba(16, 185, 129, 0.14);
+  --bg: #0b0d12;
+  --surface: #141821;
+  --inset: #0c0f15;
+  --elevated: #191f2b;
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #e6ecf5;
+  --muted: #8f9bb0;
+  --accent: #38bdf8;
+  --accent-solid: #2563eb;
+  --accent-hover: #3b82f6;
+  --accent-soft: rgba(56, 189, 248, 0.12);
+  --emerald: #34d399;
   --rose: #fb7185;
 }
 
@@ -19,8 +26,9 @@ body {
   width: 344px;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
   font-size: 12px;
+  -webkit-font-smoothing: antialiased;
 }
 
 .shell {
@@ -54,6 +62,7 @@ body {
 .title {
   font-size: 13px;
   font-weight: 600;
+  color: #f8fafc;
 }
 
 .subtitle {
@@ -63,9 +72,9 @@ body {
 
 .status-pill {
   padding: 3px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--border);
-  background: #18181b;
+  background: var(--surface);
   color: var(--muted);
   font-size: 10.5px;
   font-weight: 500;
@@ -73,15 +82,15 @@ body {
 }
 
 .status-pill.connected {
-  border-color: rgba(16, 185, 129, 0.45);
-  background: var(--emerald-soft);
-  color: #6ee7b7;
+  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--accent-soft);
+  color: #bae6fd;
 }
 
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 8px;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -96,89 +105,93 @@ body {
 
 .input {
   width: 100%;
-  background: #18181b;
+  background: var(--inset);
   color: var(--text);
-  border: 1px solid #3f3f46;
-  border-radius: 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
   padding: 7px 9px;
   font-size: 12px;
   outline: none;
+  transition: border-color 140ms ease;
 }
 
 .input:focus {
-  border-color: var(--emerald);
+  border-color: rgba(56, 189, 248, 0.55);
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
   font-size: 11.5px;
 }
 
 .btn {
   width: 100%;
-  border-radius: 8px;
-  padding: 8px 10px;
+  height: 30px;
+  border-radius: 6px;
+  padding: 0 10px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   border: 1px solid transparent;
-  transition: background 120ms ease;
+  transition: background 140ms ease, border-color 140ms ease;
 }
 
 .btn:disabled {
-  opacity: 0.48;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .btn-secondary {
   margin-top: 2px;
-  background: #18181b;
-  border-color: #3f3f46;
-  color: #e4e4e7;
+  background: var(--elevated);
+  border-color: var(--border);
+  color: #d6dfed;
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: #27272a;
+  border-color: var(--border-strong);
+  background: #212838;
+  color: #f8fafc;
 }
 
 .btn-primary {
   margin-top: 2px;
-  background: var(--emerald);
-  color: #052e16;
+  background: var(--accent-solid);
+  color: #ffffff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #34d399;
+  background: var(--accent-hover);
 }
 
 .feedback {
-  border-radius: 8px;
+  border-radius: 6px;
   padding: 7px 9px;
   font-size: 11px;
   line-height: 1.45;
   border: 1px solid var(--border);
-  background: #18181b;
+  background: var(--inset);
 }
 
 .feedback.error {
-  border-color: rgba(251, 113, 133, 0.45);
-  background: rgba(136, 19, 55, 0.28);
+  border-color: rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.14);
   color: #fecdd3;
 }
 
 .feedback.ok {
-  border-color: rgba(16, 185, 129, 0.45);
-  background: rgba(6, 78, 59, 0.35);
-  color: #a7f3d0;
+  border-color: rgba(56, 189, 248, 0.4);
+  background: var(--accent-soft);
+  color: #e0f2fe;
 }
 
 .footer {
   font-size: 10.5px;
-  color: #71717a;
+  color: #6b768a;
   line-height: 1.45;
 }
 
 .footer code {
-  color: #a1a1aa;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #94a3b8;
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
 }

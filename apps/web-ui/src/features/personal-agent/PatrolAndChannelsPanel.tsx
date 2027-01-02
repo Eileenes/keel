@@ -1,4 +1,4 @@
-// Personal Bot 定时巡逻任务与零端口远程通道（Telegram / 飞书 / 通用 Webhook）管理面板
+// Personal Bot 定时巡逻任务与零端口远程通道管理面板（统一深海黑曜石 + 深海蓝，无堆砌标签）
 import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
@@ -245,7 +245,8 @@ export function PatrolAndChannelsPanel({
       if (isUnsafeEnvFieldValue(candidate)) {
         keelBridge.notifyToast({
           title: '安全拦截：仅允许填写环境变量名',
-          detail: '请填如 KEEL_TG_BOT_TOKEN / FEISHU_WEBHOOK_URL 等环境变量名，绝不填写 URL 或明文密钥',
+          detail:
+            '请填如 KEEL_TG_BOT_TOKEN / FEISHU_WEBHOOK_URL 等环境变量名，绝不填写 URL 或明文密钥',
           tone: 'error',
         });
         return;
@@ -359,10 +360,10 @@ export function PatrolAndChannelsPanel({
           <section className="space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <h3 className="text-[12px] font-semibold text-zinc-100">
+                <h3 className="text-[12px] font-semibold text-slate-100">
                   定时巡逻任务
                 </h3>
-                <span className="font-mono text-[10.5px] text-zinc-500">
+                <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
                   {patrols.length}
                 </span>
               </div>
@@ -370,16 +371,16 @@ export function PatrolAndChannelsPanel({
                 type="button"
                 onClick={() => void loadAll()}
                 disabled={loading}
-                className="inline-flex h-6 w-6 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                className="keel-btn-ghost h-6 w-6 px-0"
                 title="刷新巡逻任务"
               >
                 <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#14171d]">
+            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#141821]">
               {patrols.length === 0 ? (
-                <div className="py-6 text-center text-xs text-zinc-500">
+                <div className="py-6 text-center text-xs text-slate-500">
                   暂无定时巡逻任务，可在下方新建自动巡检任务
                 </div>
               ) : (
@@ -389,31 +390,27 @@ export function PatrolAndChannelsPanel({
                     <div key={job.id} className="p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                job.enabled ? 'bg-emerald-400' : 'bg-zinc-600'
+                                job.enabled ? 'bg-emerald-400' : 'bg-slate-600'
                               }`}
                             />
-                            <span className="text-[12.5px] font-medium text-zinc-100">
+                            <span className="text-[12.5px] font-medium text-slate-100">
                               {job.name}
                             </span>
-                            <span className="font-mono text-[10.5px] text-zinc-500">
-                              每 {job.interval_minutes}m
+                            <span className="font-mono text-[10.5px] text-slate-500">
+                              · 每 {job.interval_minutes}m
+                              {job.notify_channels ? ' · 推送远程' : ''}
                             </span>
-                            {job.notify_channels && (
-                              <span className="rounded bg-white/[0.05] px-1.5 py-0.2 text-[10px] text-zinc-400">
-                                推送远程
-                              </span>
-                            )}
                           </div>
 
-                          <p className="mt-1 pl-3.5 text-[11.5px] leading-relaxed text-zinc-400">
+                          <p className="mt-1 pl-3 text-[11.5px] leading-relaxed text-slate-400">
                             {job.prompt}
                           </p>
 
                           {job.last_summary && (
-                            <div className="mt-2 ml-3.5 flex items-start gap-1.5 rounded bg-[#0d0f13] px-2.5 py-1.5 text-[11px] text-zinc-300">
+                            <div className="mt-2 ml-3 flex items-start gap-1.5 rounded bg-[#0c0f15] px-2.5 py-1.5 text-[11px] text-slate-300">
                               {job.last_success === false ? (
                                 <XCircle className="mt-0.5 h-3 w-3 shrink-0 text-rose-400" />
                               ) : (
@@ -422,7 +419,7 @@ export function PatrolAndChannelsPanel({
                               <div className="min-w-0 flex-1">
                                 <div className="truncate">{job.last_summary}</div>
                                 {job.last_run_at && (
-                                  <div className="mt-0.5 font-mono text-[10px] text-zinc-600">
+                                  <div className="mt-0.5 font-mono text-[10px] text-slate-600">
                                     {formatRelativeTime(job.last_run_at)}
                                   </div>
                                 )}
@@ -436,15 +433,15 @@ export function PatrolAndChannelsPanel({
                             type="button"
                             disabled={isRunning}
                             onClick={() => void handleRunPatrolNow(job)}
-                            className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.09] bg-white/[0.04] px-2 text-[10.5px] text-zinc-200 transition hover:bg-white/[0.09] disabled:opacity-45"
+                            className="keel-btn-secondary h-6 px-2 text-[10.5px]"
                           >
-                            <Play className="h-2.5 w-2.5 text-emerald-400" />
+                            <Play className="h-2.5 w-2.5 text-sky-400" />
                             {isRunning ? '执行中' : '运行'}
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleTogglePatrol(job)}
-                            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[10.5px] text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                            className="keel-btn-ghost h-6 px-2 text-[10.5px]"
                           >
                             {job.enabled ? (
                               <>
@@ -462,7 +459,7 @@ export function PatrolAndChannelsPanel({
                             type="button"
                             onClick={() => void handleDeletePatrol(job)}
                             title="删除巡逻任务"
-                            className="inline-flex h-6 w-6 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.06] hover:text-rose-300"
+                            className="keel-btn-ghost h-6 w-6 px-0 hover:text-rose-300"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -479,7 +476,7 @@ export function PatrolAndChannelsPanel({
 
           {/* 新建巡逻表单 */}
           <section className="space-y-2.5">
-            <h3 className="text-[12px] font-semibold text-zinc-200">
+            <h3 className="text-[12px] font-semibold text-slate-200">
               新建定时巡逻
             </h3>
 
@@ -489,7 +486,7 @@ export function PatrolAndChannelsPanel({
             >
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-2">
-                  <label className="mb-1 block text-[10.5px] text-zinc-500">
+                  <label className="mb-1 block text-[10.5px] text-slate-500">
                     巡逻名称
                   </label>
                   <input
@@ -497,11 +494,11 @@ export function PatrolAndChannelsPanel({
                     value={patrolName}
                     onChange={(e) => setPatrolName(e.target.value)}
                     placeholder="例如：晚间收工冲突与费用汇报"
-                    className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
+                    className="keel-input w-full"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[10.5px] text-zinc-500">
+                  <label className="mb-1 block text-[10.5px] text-slate-500">
                     间隔（分钟）
                   </label>
                   <input
@@ -510,13 +507,13 @@ export function PatrolAndChannelsPanel({
                     max={1440}
                     value={patrolInterval}
                     onChange={(e) => setPatrolInterval(Number(e.target.value))}
-                    className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                    className="keel-input w-full font-mono"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1 block text-[10.5px] text-zinc-500">
+                <label className="mb-1 block text-[10.5px] text-slate-500">
                   巡逻执行指令（Prompt）
                 </label>
                 <textarea
@@ -524,18 +521,18 @@ export function PatrolAndChannelsPanel({
                   value={patrolPrompt}
                   onChange={(e) => setPatrolPrompt(e.target.value)}
                   placeholder="例如：扫描跨分支冲突雷达，汇报当前内存与 USD 费用..."
-                  className="w-full resize-none rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
+                  className="keel-textarea w-full resize-none"
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-4 text-[11px] text-zinc-400">
+                <div className="flex items-center gap-4 text-[11px] text-slate-400">
                   <label className="inline-flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={patrolEnabled}
                       onChange={(e) => setPatrolEnabled(e.target.checked)}
-                      className="rounded accent-emerald-500"
+                      className="rounded accent-sky-500"
                     />
                     立即启用
                   </label>
@@ -544,7 +541,7 @@ export function PatrolAndChannelsPanel({
                       type="checkbox"
                       checked={patrolNotify}
                       onChange={(e) => setPatrolNotify(e.target.checked)}
-                      className="rounded accent-emerald-500"
+                      className="rounded accent-sky-500"
                     />
                     推送至远程通道
                   </label>
@@ -553,9 +550,9 @@ export function PatrolAndChannelsPanel({
                 <button
                   type="submit"
                   disabled={creatingPatrol}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.1] bg-[#1c2028] px-3 text-[11.5px] font-medium text-zinc-100 transition hover:bg-[#252a35] disabled:opacity-50"
+                  className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
                 >
-                  <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                  <Plus className="h-3.5 w-3.5" />
                   {creatingPatrol ? '创建中...' : '创建巡逻'}
                 </button>
               </div>
@@ -571,15 +568,15 @@ export function PatrolAndChannelsPanel({
             <div className="flex items-center justify-between">
               <div>
                 <div className="flex items-center gap-2">
-                  <h3 className="text-[12px] font-semibold text-zinc-100">
+                  <h3 className="text-[12px] font-semibold text-slate-100">
                     零端口远程消息通道
                   </h3>
-                  <span className="font-mono text-[10.5px] text-zinc-500">
+                  <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
                     {channels.length}
                   </span>
                 </div>
-                <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-zinc-500">
-                  <ShieldCheck className="h-3 w-3 text-emerald-400/90" />
+                <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-slate-500">
+                  <ShieldCheck className="h-3 w-3 text-sky-400/90" />
                   0 监听端口 · Telegram 出站长轮询 + 白名单 · 仅存环境变量名
                 </p>
               </div>
@@ -587,69 +584,63 @@ export function PatrolAndChannelsPanel({
                 type="button"
                 onClick={() => void loadAll()}
                 disabled={loading}
-                className="inline-flex h-6 w-6 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                className="keel-btn-ghost h-6 w-6 px-0"
                 title="刷新远程通道"
               >
                 <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#14171d]">
+            <div className="divide-y divide-white/[0.055] overflow-hidden rounded-lg border border-white/[0.07] bg-[#141821]">
               {channels.length === 0 ? (
-                <div className="py-6 text-center text-xs text-zinc-500">
+                <div className="py-6 text-center text-xs text-slate-500">
                   暂无远程通道，请在下方添加 Telegram / 飞书 / 通用 Webhook
                 </div>
               ) : (
                 channels.map((ch) => {
                   const testRes = testResultsById[ch.id];
                   const isTesting = testingChannelId === ch.id;
+                  const metaParts: string[] = [];
+                  if (ch.token_env) metaParts.push(ch.token_env);
+                  if (ch.webhook_url_env) metaParts.push(ch.webhook_url_env);
+                  if (ch.signing_secret_env) metaParts.push(ch.signing_secret_env);
+                  if (ch.kind === 'telegram') {
+                    metaParts.push(
+                      `白名单 ${
+                        ch.allowed_chat_ids.length > 0
+                          ? ch.allowed_chat_ids.join(', ')
+                          : '空'
+                      }`,
+                    );
+                  }
+
                   return (
                     <div key={ch.id} className="p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                ch.enabled ? 'bg-emerald-400' : 'bg-zinc-600'
+                                ch.enabled ? 'bg-emerald-400' : 'bg-slate-600'
                               }`}
                             />
-                            <span className="text-[12.5px] font-medium text-zinc-100">
+                            <span className="text-[12.5px] font-medium text-slate-100">
                               {ch.name}
                             </span>
-                            <span className="font-mono text-[10.5px] text-zinc-500">
-                              {getChannelKindLabel(ch.kind)}
+                            <span className="font-mono text-[10.5px] text-slate-500">
+                              · {getChannelKindLabel(ch.kind)}
                             </span>
                           </div>
 
-                          <div className="mt-1.5 flex flex-wrap gap-1.5 pl-3.5 font-mono text-[10px] text-zinc-500">
-                            {ch.token_env && (
-                              <span className="rounded bg-[#0b0c0f] px-1.5 py-0.5 text-zinc-400">
-                                {ch.token_env}
-                              </span>
-                            )}
-                            {ch.webhook_url_env && (
-                              <span className="rounded bg-[#0b0c0f] px-1.5 py-0.5 text-zinc-400">
-                                {ch.webhook_url_env}
-                              </span>
-                            )}
-                            {ch.signing_secret_env && (
-                              <span className="rounded bg-[#0b0c0f] px-1.5 py-0.5 text-zinc-400">
-                                {ch.signing_secret_env}
-                              </span>
-                            )}
-                            {ch.kind === 'telegram' && (
-                              <span className="rounded bg-emerald-500/[0.08] px-1.5 py-0.5 text-emerald-300/90">
-                                白名单:{' '}
-                                {ch.allowed_chat_ids.length > 0
-                                  ? ch.allowed_chat_ids.join(', ')
-                                  : '空'}
-                              </span>
-                            )}
-                          </div>
+                          {metaParts.length > 0 && (
+                            <div className="mt-1 truncate pl-3 font-mono text-[10.5px] text-slate-400">
+                              {metaParts.join(' · ')}
+                            </div>
+                          )}
 
                           {testRes && (
                             <div
-                              className={`mt-2 ml-3.5 flex items-center gap-1.5 rounded bg-[#0d0f13] px-2.5 py-1 text-[11px] ${
+                              className={`mt-2 ml-3 flex items-center gap-1.5 rounded bg-[#0c0f15] px-2.5 py-1 text-[11px] ${
                                 testRes.ok ? 'text-emerald-300' : 'text-rose-300'
                               }`}
                             >
@@ -673,15 +664,15 @@ export function PatrolAndChannelsPanel({
                             type="button"
                             disabled={isTesting}
                             onClick={() => void handleTestChannel(ch)}
-                            className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.09] bg-white/[0.04] px-2 text-[10.5px] text-zinc-200 transition hover:bg-white/[0.09] disabled:opacity-45"
+                            className="keel-btn-secondary h-6 px-2 text-[10.5px]"
                           >
-                            <Send className="h-2.5 w-2.5 text-emerald-400" />
+                            <Send className="h-2.5 w-2.5 text-sky-400" />
                             {isTesting ? '测试中' : '测试'}
                           </button>
                           <button
                             type="button"
                             onClick={() => handleEditChannel(ch)}
-                            className="inline-flex h-6 items-center rounded px-2 text-[10.5px] text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-200"
+                            className="keel-btn-ghost h-6 px-2 text-[10.5px]"
                           >
                             编辑
                           </button>
@@ -689,7 +680,7 @@ export function PatrolAndChannelsPanel({
                             type="button"
                             onClick={() => void handleDeleteChannel(ch)}
                             title="删除通道"
-                            className="inline-flex h-6 w-6 items-center justify-center rounded text-zinc-500 transition hover:bg-white/[0.06] hover:text-rose-300"
+                            className="keel-btn-ghost h-6 w-6 px-0 hover:text-rose-300"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -707,14 +698,14 @@ export function PatrolAndChannelsPanel({
           {/* 新增 / 更新通道表单 */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between">
-              <h3 className="text-[12px] font-semibold text-zinc-200">
+              <h3 className="text-[12px] font-semibold text-slate-200">
                 {editingChannelId ? '编辑远程通道' : '新增远程通道'}
               </h3>
               {editingChannelId && (
                 <button
                   type="button"
                   onClick={resetChannelForm}
-                  className="text-[11px] text-zinc-500 hover:text-zinc-200"
+                  className="text-[11px] text-slate-500 hover:text-slate-200"
                 >
                   取消编辑
                 </button>
@@ -727,7 +718,7 @@ export function PatrolAndChannelsPanel({
             >
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[10.5px] text-zinc-500">
+                  <label className="mb-1 block text-[10.5px] text-slate-500">
                     通道名称
                   </label>
                   <input
@@ -735,11 +726,11 @@ export function PatrolAndChannelsPanel({
                     value={channelName}
                     onChange={(e) => setChannelName(e.target.value)}
                     placeholder="例如：个人 Telegram 助手"
-                    className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
+                    className="keel-input w-full"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[10.5px] text-zinc-500">
+                  <label className="mb-1 block text-[10.5px] text-slate-500">
                     通道类型
                   </label>
                   <select
@@ -755,15 +746,15 @@ export function PatrolAndChannelsPanel({
                         setChannelSigningSecretEnv('KEEL_WEBHOOK_SECRET');
                       }
                     }}
-                    className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                    className="keel-input w-full"
                   >
-                    <option value="telegram" className="bg-[#13161c]">
+                    <option value="telegram" className="bg-[#141821]">
                       Telegram（出站长轮询 · 0 端口）
                     </option>
-                    <option value="feishu" className="bg-[#13161c]">
+                    <option value="feishu" className="bg-[#141821]">
                       飞书（HMAC-SHA256 签名）
                     </option>
-                    <option value="generic_webhook" className="bg-[#13161c]">
+                    <option value="generic_webhook" className="bg-[#141821]">
                       通用 Webhook
                     </option>
                   </select>
@@ -773,7 +764,7 @@ export function PatrolAndChannelsPanel({
               {channelKind === 'telegram' ? (
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="mb-1 block text-[10.5px] text-zinc-500">
+                    <label className="mb-1 block text-[10.5px] text-slate-500">
                       Bot Token 环境变量名
                     </label>
                     <input
@@ -781,11 +772,11 @@ export function PatrolAndChannelsPanel({
                       value={channelTokenEnv}
                       onChange={(e) => setChannelTokenEnv(e.target.value)}
                       placeholder="KEEL_TG_BOT_TOKEN"
-                      className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                      className="keel-input w-full font-mono"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[10.5px] text-zinc-500">
+                    <label className="mb-1 block text-[10.5px] text-slate-500">
                       白名单 allowed_chat_ids
                     </label>
                     <input
@@ -793,11 +784,11 @@ export function PatrolAndChannelsPanel({
                       value={channelAllowedChatIds}
                       onChange={(e) => setChannelAllowedChatIds(e.target.value)}
                       placeholder="10086001, -100200300"
-                      className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
+                      className="keel-input w-full font-mono"
                     />
                   </div>
                   <div className="col-span-2">
-                    <label className="mb-1 block text-[10.5px] text-zinc-500">
+                    <label className="mb-1 block text-[10.5px] text-slate-500">
                       可选 API Base URL（默认 https://api.telegram.org）
                     </label>
                     <input
@@ -805,45 +796,45 @@ export function PatrolAndChannelsPanel({
                       value={channelApiBaseUrl}
                       onChange={(e) => setChannelApiBaseUrl(e.target.value)}
                       placeholder="https://api.telegram.org"
-                      className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-white/[0.18]"
+                      className="keel-input w-full font-mono"
                     />
                   </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="mb-1 block text-[10.5px] text-zinc-500">
+                    <label className="mb-1 block text-[10.5px] text-slate-500">
                       Webhook URL 环境变量名
                     </label>
                     <input
                       type="text"
                       value={channelWebhookUrlEnv}
                       onChange={(e) => setChannelWebhookUrlEnv(e.target.value)}
-                      className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                      className="keel-input w-full font-mono"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[10.5px] text-zinc-500">
+                    <label className="mb-1 block text-[10.5px] text-slate-500">
                       签名密钥环境变量名
                     </label>
                     <input
                       type="text"
                       value={channelSigningSecretEnv}
                       onChange={(e) => setChannelSigningSecretEnv(e.target.value)}
-                      className="h-8 w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-white/[0.18]"
+                      className="keel-input w-full font-mono"
                     />
                   </div>
                 </div>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div className="flex items-center gap-4 text-[11px] text-zinc-400">
+                <div className="flex items-center gap-4 text-[11px] text-slate-400">
                   <label className="inline-flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={channelEnabled}
                       onChange={(e) => setChannelEnabled(e.target.checked)}
-                      className="rounded accent-emerald-500"
+                      className="rounded accent-sky-500"
                     />
                     启用通道
                   </label>
@@ -853,7 +844,7 @@ export function PatrolAndChannelsPanel({
                         type="checkbox"
                         checked={channelPollInbound}
                         onChange={(e) => setChannelPollInbound(e.target.checked)}
-                        className="rounded accent-emerald-500"
+                        className="rounded accent-sky-500"
                       />
                       启用入站长轮询
                     </label>
@@ -863,9 +854,9 @@ export function PatrolAndChannelsPanel({
                 <button
                   type="submit"
                   disabled={savingChannel}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.1] bg-[#1c2028] px-3 text-[11.5px] font-medium text-zinc-100 transition hover:bg-[#252a35] disabled:opacity-50"
+                  className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
                 >
-                  <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                  <Plus className="h-3.5 w-3.5" />
                   {savingChannel
                     ? '保存中...'
                     : editingChannelId

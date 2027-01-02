@@ -1,13 +1,10 @@
-// 多 Agent 赛马比稿评审台组件（Orca/Mira 桌面 IDE 精密规格表风格）
+// 多 Agent 赛马比稿评审台（统一深海黑曜石设计系统，去掉冗余小标签，强化对比清晰度）
 import { useMemo, useState } from 'react';
 import {
-  Award,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Flag,
-  GitBranch,
   GitCompare,
   Play,
   Plus,
@@ -23,8 +20,6 @@ import {
   formatTokens,
   formatUsd,
   getAgentKindMeta,
-  getAgentStateMeta,
-  getVerifyStatusMeta,
   shortHash,
 } from '../../lib/format';
 import type {
@@ -124,40 +119,27 @@ export function RaceCompareBoard({
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#0b0c0f]">
-      {/* 顶部 40px 单行赛马批次栏 */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#101216] px-4">
+    <div className="flex h-full flex-col overflow-hidden bg-[#0b0d12]">
+      {/* 统一 40px 视图顶栏 */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#0f1219] px-4">
         <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
-          <Flag className="h-3.5 w-3.5 shrink-0 text-emerald-400/90" />
-          <span className="shrink-0 text-[11.5px] font-medium text-zinc-400">
-            赛马批次
-          </span>
-          <div className="flex items-center gap-1">
-            {races.map((race) => {
-              const active = race.id === currentRace?.id;
-              const hasWinner = Boolean(race.winner_wt_id);
-              return (
-                <button
-                  key={race.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectRace(race.id);
-                    setLastPickResult(null);
-                  }}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-[11px] transition ${
-                    active
-                      ? 'bg-[#1c2028] font-medium text-zinc-100 ring-1 ring-white/[0.08]'
-                      : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
-                  }`}
-                >
-                  <span>{race.id}</span>
-                  {hasWinner && <Trophy className="h-3 w-3 text-amber-400" />}
-                  {race.status === 'running' && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  )}
-                </button>
-              );
-            })}
+          <div className="keel-seg">
+            {races.map((race) => (
+              <button
+                key={race.id}
+                type="button"
+                onClick={() => {
+                  onSelectRace(race.id);
+                  setLastPickResult(null);
+                }}
+                className={`keel-seg-btn font-mono ${
+                  race.id === currentRace?.id ? 'keel-seg-btn-active' : ''
+                }`}
+              >
+                <span>{race.id}</span>
+                {race.winner_wt_id && <Trophy className="h-3 w-3 text-amber-400" />}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -167,9 +149,9 @@ export function RaceCompareBoard({
               type="button"
               disabled={verifyingKey === `${currentRace.id}__all`}
               onClick={() => void handleRunVerify(currentRace.id)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 text-[11px] text-zinc-300 transition hover:bg-white/[0.07] hover:text-white disabled:opacity-50"
+              className="keel-btn-secondary h-[28px] text-[11.5px]"
             >
-              <Play className="h-3 w-3 text-emerald-400" />
+              <Play className="h-3 w-3" />
               全组重跑门禁
             </button>
           )}
@@ -177,36 +159,34 @@ export function RaceCompareBoard({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
-            title="刷新赛马状态"
+            title="刷新"
+            className="keel-btn-ghost h-[28px] w-[28px] p-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
             type="button"
             onClick={() => setLauncherOpen(true)}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/18 px-3 text-[11.5px] font-medium text-emerald-100 transition hover:bg-emerald-500/28"
+            className="keel-btn-primary h-[28px] px-3 text-[11.5px]"
           >
             <Plus className="h-3.5 w-3.5" />
-            发起新赛马
+            发起赛马
           </button>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {!currentRace ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-white/[0.08] p-10 text-center">
-            <Trophy className="h-8 w-8 text-zinc-600" />
-            <div className="text-sm font-medium text-zinc-300">
-              尚未发起任何多 Agent 赛马比稿
-            </div>
-            <p className="max-w-md text-xs text-zinc-500">
-              输入同一份任务 Prompt 并勾选多个 Agent（如 Claude + Codex + Gemini），Keel 将在隔离 Worktree 中并行执行并自动跑通验收门禁。
+            <Trophy className="h-7 w-7 text-[#5b6578]" />
+            <div className="text-sm font-medium text-[#dce4f0]">尚未发起多 Agent 赛马</div>
+            <p className="max-w-md text-xs text-[#6d788b]">
+              输入同一份开发任务，让多个 Agent 在隔离 Worktree 中并行实现并自动运行验收门禁。
             </p>
             <button
               type="button"
               onClick={() => setLauncherOpen(true)}
-              className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/18 px-4 py-2 text-xs font-medium text-emerald-100 hover:bg-emerald-500/28"
+              className="keel-btn-primary mt-1"
             >
               <Plus className="h-3.5 w-3.5" />
               发起第一场赛马
@@ -214,60 +194,41 @@ export function RaceCompareBoard({
           </div>
         ) : (
           <div className="space-y-4">
-            {/* 紧凑任务规格说明条 */}
-            <section className="rounded-lg border border-white/[0.065] bg-[#12151b] px-4 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                  <span className="rounded bg-white/[0.06] px-2 py-0.5 text-zinc-200">
+            {/* 极简任务规格摘要（零标签堆砌） */}
+            <section className="keel-panel px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#6d788b]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-sans font-medium text-[#dce4f0]">
                     {repoMap.get(currentRace.repo_id)?.name ?? currentRace.repo_id}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-zinc-400">
-                    <GitBranch className="h-3 w-3 text-zinc-500" />
-                    {currentRace.base_ref}
-                  </span>
+                  <span>·</span>
+                  <span>{currentRace.base_ref}</span>
                   {currentRace.verify_cmd && (
                     <>
-                      <span className="text-zinc-700">·</span>
-                      <code className="rounded bg-[#0b0c0f] px-2 py-0.5 text-emerald-300/90 ring-1 ring-white/[0.06]">
-                        $ {currentRace.verify_cmd}
-                      </code>
+                      <span>·</span>
+                      <code className="text-sky-300/90">$ {currentRace.verify_cmd}</code>
                     </>
                   )}
-                  <span className="text-zinc-700">·</span>
-                  <span className="text-zinc-500">
-                    {formatRelativeTime(currentRace.created_at)}
-                  </span>
                 </div>
-
-                {currentRace.winner_wt_id && (
-                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/[0.12] px-2 py-0.5 text-[11px] font-medium text-amber-300">
-                    <Trophy className="h-3 w-3" />
-                    已选定优胜方案
-                  </span>
-                )}
+                <span>{formatRelativeTime(currentRace.created_at)}</span>
               </div>
 
-              <p className="mt-2 text-[12.5px] leading-relaxed text-zinc-200">
+              <p className="mt-2 text-[13px] leading-relaxed text-[#f1f5f9]">
                 {currentRace.prompt_text}
               </p>
 
               {lastPickResult && lastPickResult.race.id === currentRace.id && (
-                <div className="mt-2.5 rounded-md border border-emerald-500/25 bg-emerald-500/[0.08] px-3 py-1.5 text-xs text-emerald-200">
-                  已合并优胜分支至基线，Commit:{' '}
-                  <code className="font-mono font-semibold">
-                    {shortHash(lastPickResult.merged_commit)}
-                  </code>
-                  ，并按 PGID 清理归档了 {lastPickResult.archived_worktree_ids.length} 个淘汰 Worktree。
+                <div className="mt-2.5 text-xs text-emerald-300">
+                  已合并优胜分支（{shortHash(lastPickResult.merged_commit)}）并归档{' '}
+                  {lastPickResult.archived_worktree_ids.length} 个淘汰 Worktree。
                 </div>
               )}
             </section>
 
-            {/* 参赛者并排精密成绩单 */}
-            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-3">
+            {/* 三列统一风格比稿卡片 */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
               {currentRace.entries.map((entry) => {
                 const kindMeta = getAgentKindMeta(entry.agent_kind);
-                const stateMeta = getAgentStateMeta(entry.state);
-                const verifyMeta = getVerifyStatusMeta(entry.verify_status);
                 const isWinner = currentRace.winner_wt_id === entry.worktree_id;
                 const isLoser = Boolean(currentRace.winner_wt_id) && !isWinner;
                 const logExpanded = Boolean(expandedLogs[entry.worktree_id]);
@@ -290,188 +251,143 @@ export function RaceCompareBoard({
                 return (
                   <article
                     key={entry.worktree_id}
-                    className={`flex flex-col overflow-hidden rounded-lg border transition ${
+                    className={`keel-surface flex flex-col overflow-hidden transition ${
                       isWinner
-                        ? 'border-amber-500/40 bg-[#15181e]'
+                        ? 'border-sky-400/50'
                         : isLoser
-                          ? 'border-white/[0.05] bg-[#12141a]/70 opacity-65'
-                          : 'border-white/[0.065] bg-[#14171d] hover:border-white/[0.13]'
+                          ? 'opacity-60'
+                          : 'hover:border-white/[0.14]'
                     }`}
                   >
-                    {/* 顶部细微色条（仅优胜者或通过门禁时显示 2px 精致识别线） */}
-                    <div
-                      className={`h-[2px] w-full ${
-                        isWinner
-                          ? 'bg-amber-400'
-                          : entry.verify_status === 'passed'
-                            ? 'bg-emerald-400/70'
-                            : entry.verify_status === 'failed'
-                              ? 'bg-rose-400/70'
-                              : 'bg-white/[0.06]'
-                      }`}
-                    />
-
-                    {/* 卡片头部 */}
-                    <div className="flex items-start justify-between gap-2 px-4 pt-3.5 pb-3">
+                    {/* 卡片头部：仅保留 Agent 名称 + 单一验收状态 */}
+                    <div className="flex items-start justify-between gap-2 px-4 pt-4 pb-3">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="relative flex h-2 w-2 shrink-0">
-                            {stateMeta.pulse && (
-                              <span
-                                className={`keel-pulse-ring absolute inline-flex h-full w-full rounded-full ${stateMeta.dotClass}`}
-                              />
-                            )}
-                            <span
-                              className={`relative inline-flex h-2 w-2 rounded-full ${stateMeta.dotClass}`}
-                            />
-                          </span>
-                          <span className="text-[13px] font-semibold text-zinc-100">
+                          <h3 className="text-[14px] font-semibold text-[#f1f5f9]">
                             {kindMeta.label}
-                          </span>
-                          {isWinner && (
-                            <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                              <Trophy className="h-2.5 w-2.5" />
-                              胜出
-                            </span>
-                          )}
+                          </h3>
+                          {isWinner && <Trophy className="h-3.5 w-3.5 text-amber-400" />}
                         </div>
-                        <div className="mt-0.5 pl-4 font-mono text-[10.5px] text-zinc-500">
+                        <div className="mt-0.5 font-mono text-[11px] text-[#5e6a7e]">
                           {entry.worktree_id}
                         </div>
                       </div>
 
-                      <span className={`text-[11px] font-medium ${stateMeta.textClass}`}>
-                        {stateMeta.label}
-                      </span>
-                    </div>
-
-                    {/* 精密规格键值表（去嵌套盒化） */}
-                    <div className="divide-y divide-white/[0.055] border-y border-white/[0.06] bg-[#101216]/70 px-4 text-xs">
-                      {/* 验收门禁行 */}
-                      <div className="py-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-zinc-400">
-                            {entry.verify_status === 'passed' ? (
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                            ) : entry.verify_status === 'failed' ? (
-                              <XCircle className="h-3.5 w-3.5 text-rose-400" />
-                            ) : (
-                              <Clock className="h-3.5 w-3.5 text-amber-400" />
-                            )}
-                            验收门禁
-                          </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${verifyMeta.badgeClass}`}
-                          >
-                            {verifyMeta.shortLabel}
-                          </span>
-                        </div>
-
-                        {entry.verify_output && (
-                          <div className="mt-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedLogs((prev) => ({
-                                  ...prev,
-                                  [entry.worktree_id]: !prev[entry.worktree_id],
-                                }))
-                              }
-                              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-200"
-                            >
-                              {logExpanded ? (
-                                <ChevronDown className="h-3 w-3" />
-                              ) : (
-                                <ChevronRight className="h-3 w-3" />
-                              )}
-                              <span>{logExpanded ? '收起门禁输出' : '查看门禁输出'}</span>
-                            </button>
-                            {logExpanded && (
-                              <pre className="mt-1.5 max-h-36 overflow-auto rounded border border-white/[0.06] bg-[#0b0c0f] p-2 font-mono text-[10px] leading-relaxed text-zinc-300">
-                                {entry.verify_output}
-                              </pre>
-                            )}
-                          </div>
+                      <div className="flex items-center gap-1.5 font-mono text-[11.5px] font-medium">
+                        {entry.verify_status === 'passed' ? (
+                          <>
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                            <span className="text-emerald-300">PASS</span>
+                          </>
+                        ) : entry.verify_status === 'failed' ? (
+                          <>
+                            <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                            <span className="text-rose-300">FAIL</span>
+                          </>
+                        ) : (
+                          <>
+                            <Clock className="h-3.5 w-3.5 text-amber-400" />
+                            <span className="text-amber-300">运行中</span>
+                          </>
                         )}
                       </div>
+                    </div>
 
-                      {/* 耗时 */}
-                      <div className="flex items-center justify-between py-2">
-                        <span className="text-zinc-500">执行耗时</span>
-                        <span className="font-mono font-medium text-zinc-200">
+                    {/* 纯净规格表（通过文字高亮标注最优值，绝不堆叠花哨小标签） */}
+                    <div className="divide-y divide-white/[0.055] border-y border-white/[0.06] bg-[#0f1219]/60 px-4 text-xs">
+                      <div className="flex items-center justify-between py-2.5">
+                        <span className="text-[#6d788b]">执行耗时</span>
+                        <span className="font-mono text-[#dce4f0]">
                           {formatDuration(entry.duration_ms)}
                         </span>
                       </div>
 
-                      {/* 峰值 RSS */}
-                      <div className="flex items-center justify-between py-2">
-                        <span className="text-zinc-500">峰值内存 RSS</span>
-                        <div className="flex items-center gap-1.5 font-mono">
-                          {isLowestRss && (
-                            <span className="rounded bg-sky-500/[0.12] px-1.5 py-0.5 text-[9.5px] font-medium text-sky-300">
-                              最省内存
-                            </span>
-                          )}
-                          <span className="font-medium text-zinc-200">
-                            {formatBytes(entry.peak_rss_bytes)}
-                          </span>
-                        </div>
+                      <div className="flex items-center justify-between py-2.5">
+                        <span className="text-[#6d788b]">峰值内存</span>
+                        <span
+                          className={`font-mono ${
+                            isLowestRss ? 'font-semibold text-sky-300' : 'text-[#dce4f0]'
+                          }`}
+                        >
+                          {formatBytes(entry.peak_rss_bytes)}
+                        </span>
                       </div>
 
-                      {/* 代码变更 */}
-                      <div className="flex items-center justify-between py-2">
-                        <span className="text-zinc-500">变更规模</span>
-                        <span className="font-mono text-[11.5px]">
-                          <span className="text-zinc-300">{entry.files_changed} 文件</span>
+                      <div className="flex items-center justify-between py-2.5">
+                        <span className="text-[#6d788b]">代码变更</span>
+                        <span className="font-mono">
+                          <span className="text-[#b8c4d6]">{entry.files_changed} 文件</span>
                           <span className="ml-2 text-emerald-400">+{entry.lines_added}</span>
                           <span className="ml-1 text-rose-400">-{entry.lines_deleted}</span>
                         </span>
                       </div>
 
-                      {/* USD 费用与 Token */}
-                      <div className="py-2">
+                      <div className="py-2.5">
                         <div className="flex items-center justify-between">
-                          <span className="text-zinc-500">估算成本</span>
-                          <div className="flex items-center gap-1.5 font-mono">
-                            {isCheapest && (
-                              <span className="rounded bg-emerald-500/[0.12] px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
-                                最省费用
-                              </span>
-                            )}
-                            <span className="font-semibold text-emerald-300">
-                              {formatUsd(entry.estimated_cost_usd)}
-                            </span>
-                          </div>
+                          <span className="text-[#6d788b]">累计费用</span>
+                          <span
+                            className={`font-mono ${
+                              isCheapest ? 'font-semibold text-sky-300' : 'text-[#dce4f0]'
+                            }`}
+                          >
+                            {formatUsd(entry.estimated_cost_usd)}
+                          </span>
                         </div>
-                        <div className="mt-1 flex items-center justify-end gap-2.5 font-mono text-[10px] text-zinc-500">
-                          <span>In {formatTokens(inTok)}</span>
-                          <span>Out {formatTokens(outTok)}</span>
-                          <span>Cache {formatTokens(cacheTok)}</span>
+                        <div className="mt-1 text-right font-mono text-[10.5px] text-[#586377]">
+                          In {formatTokens(inTok)} · Out {formatTokens(outTok)} · Cache{' '}
+                          {formatTokens(cacheTok)}
                         </div>
                       </div>
+
+                      {entry.verify_output && (
+                        <div className="py-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedLogs((prev) => ({
+                                ...prev,
+                                [entry.worktree_id]: !prev[entry.worktree_id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-[11.5px] text-[#7e8a9e] hover:text-[#e6ecf5]"
+                          >
+                            {logExpanded ? (
+                              <ChevronDown className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3" />
+                            )}
+                            <span>{logExpanded ? '收起门禁日志' : '查看门禁日志'}</span>
+                          </button>
+                          {logExpanded && (
+                            <pre className="mt-2 max-h-36 overflow-auto rounded-md border border-white/[0.06] bg-[#0b0d12] p-2.5 font-mono text-[10.5px] leading-relaxed text-[#b8c4d6]">
+                              {entry.verify_output}
+                            </pre>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {/* 底部操作区 */}
-                    <div className="mt-auto space-y-2 p-3.5">
-                      <div className="grid grid-cols-3 gap-1">
+                    {/* 统一底部操作区 */}
+                    <div className="mt-auto space-y-2.5 p-4">
+                      <div className="flex items-center justify-between">
                         <button
                           type="button"
                           disabled={isVerifying || isLoser}
                           onClick={() =>
                             void handleRunVerify(currentRace.id, entry.worktree_id)
                           }
-                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] text-zinc-300 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-35"
+                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
                         >
-                          <Play className="h-3 w-3 text-zinc-400" />
+                          <Play className="h-3 w-3" />
                           重跑
                         </button>
                         <button
                           type="button"
                           disabled={isLoser}
                           onClick={() => onOpenDiff(entry.worktree_id)}
-                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] text-zinc-300 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-35"
+                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
                         >
-                          <GitCompare className="h-3 w-3 text-zinc-400" />
+                          <GitCompare className="h-3 w-3" />
                           Diff
                         </button>
                         <button
@@ -480,9 +396,9 @@ export function RaceCompareBoard({
                           onClick={() =>
                             onFocusTerminal(entry.worktree_id, entry.session_id)
                           }
-                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] text-zinc-300 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-35"
+                          className="keel-btn-ghost h-[26px] px-2 text-[11.5px]"
                         >
-                          <Terminal className="h-3 w-3 text-zinc-400" />
+                          <Terminal className="h-3 w-3" />
                           终端
                         </button>
                       </div>
@@ -494,16 +410,13 @@ export function RaceCompareBoard({
                           onClick={() =>
                             void handlePickWinner(currentRace.id, entry.worktree_id)
                           }
-                          className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md border px-3 py-1.5 text-[11.5px] font-medium transition disabled:opacity-45 ${
+                          className={
                             entry.verify_status === 'passed'
-                              ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'
-                              : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.08]'
-                          }`}
+                              ? 'keel-btn-primary w-full'
+                              : 'keel-btn-secondary w-full'
+                          }
                         >
-                          <Award className="h-3.5 w-3.5" />
-                          {isPicking
-                            ? '正在合并并归档...'
-                            : '采纳此方案并清理其余 Worktree'}
+                          {isPicking ? '正在合并并归档...' : '采纳此方案'}
                         </button>
                       )}
                     </div>
