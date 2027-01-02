@@ -1,11 +1,23 @@
 @import "tailwindcss";
 
-/* Keel 工业精密深色主题基础变量与字体配置 */
+/* Keel 桌面工作台精密深色设计系统（对标 Orca / Mira / Zed 工业黑曜石层级） */
 @layer base {
   :root {
     color-scheme: dark;
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
+
+    /* 4 层黑曜石表面梯度：避免平庸泥灰，确立原生桌面软件纵深感 */
+    --keel-canvas: #0b0c0f;
+    --keel-chrome: #101216;
+    --keel-surface: #15181e;
+    --keel-elevated: #1c2028;
+    --keel-inset: #0d0f13;
+
+    /* 1px 极细发丝分割线（Hairline Borders） */
+    --keel-border-subtle: rgba(255, 255, 255, 0.065);
+    --keel-border-default: rgba(255, 255, 255, 0.1);
+    --keel-border-strong: rgba(255, 255, 255, 0.16);
   }
 
   html,
@@ -13,8 +25,11 @@
   #root {
     height: 100%;
     font-family: var(--font-sans);
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: var(--keel-canvas);
+    color: #e8eaef;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   code,
@@ -22,13 +37,19 @@
   .font-mono {
     font-family: var(--font-mono);
     font-variant-ligatures: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 全局数字等宽对齐，确保 RSS / USD / 行号视觉如瑞士仪表盘般整齐 */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }
 
-/* 细粒度深色滚动条样式（类 Linear / Ghostty 风格） */
+/* 桌面端超细隐形滚动条（仅在悬停时清晰浮现） */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -36,30 +57,46 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.35);
+  background: rgba(255, 255, 255, 0.1);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 161, 170, 0.55);
+  background: rgba(255, 255, 255, 0.22);
 }
 
-/* 微弱的呼吸动画用于运行中与审批中状态点 */
+/* 柔和的实时状态呼吸光环，仅用于运行中与等待审批圆点 */
 @keyframes keel-pulse-ring {
   0% {
     transform: scale(0.95);
-    opacity: 0.75;
+    opacity: 0.7;
   }
   70% {
-    transform: scale(1.75);
+    transform: scale(1.85);
     opacity: 0;
   }
   100% {
-    transform: scale(1.75);
+    transform: scale(1.85);
     opacity: 0;
   }
 }
 
 .keel-pulse-ring {
-  animation: keel-pulse-ring 1.8s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+  animation: keel-pulse-ring 2s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}
+
+/* 桌面 IDE 快捷键徽标微凸键帽质感 */
+.keel-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 0 5px;
+  height: 18px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  color: #8b93a1;
 }

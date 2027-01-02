@@ -1,36 +1,29 @@
-// Keel Web UI 主应用容器：顶部导航栏、安全/内存实时徽章、全局事件订阅与四视图路由
+// Keel Web UI 主应用容器：Orca/Mira 桌面 IDE 壳层（40px 单行顶栏 + 左侧项目树 + 主视图 + 26px 底栏）
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
   BellRing,
   Bot,
   Check,
   Chrome,
-  Coins,
+  Command,
   Copy,
-  Cpu,
   GitCompare,
   KanbanSquare,
-  Layers,
   Moon,
+  PanelLeft,
   Power,
-  ShieldAlert,
-  ShieldCheck,
   Trophy,
   X,
 } from 'lucide-react';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { DesktopSidebar } from './components/DesktopSidebar';
+import { StatusBar } from './components/StatusBar';
 import { DiffViewer } from './features/diff-review/DiffViewer';
 import { WorkspaceBoard } from './features/kanban/WorkspaceBoard';
 import { PersonalAgentView } from './features/personal-agent/PersonalAgentView';
 import { RaceCompareBoard } from './features/race-compare/RaceCompareBoard';
 import { keelBridge, type UiToastMessage } from './lib/bridge';
-import {
-  countListeningPorts,
-  formatBytes,
-  formatTokens,
-  formatUptime,
-  formatUsd,
-} from './lib/format';
+import { countListeningPorts } from './lib/format';
 import type {
   AgentKind,
   AgentState,
@@ -57,7 +50,20 @@ import type {
   WorktreeSyncResult,
 } from './lib/types';
 
+/** 检测是否运行在 macOS 原生 Keel.app 的嵌入 WKWebView 中（避免与原生侧边栏重复） */
+function detectEmbeddedNativeShell(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('embed') === '1') return true;
+  if (params.get('embed') === '0') return false;
+  return !keelBridge.isMockMode;
+}
+
 export function App() {
+  const isEmbedded = useMemo(() => detectEmbeddedNativeShell(), []);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isEmbedded);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
   const [activeTab, setActiveTab] = useState<ViewTab>('kanban');
   const [daemonInfo, setDaemonInfo] = useState<DaemonInfo | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
@@ -158,6 +164,19 @@ export function App() {
     void loadWorkspaceSnapshot();
     void loadRacesSnapshot();
   }, [loadWorkspaceSnapshot, loadRacesSnapshot]);
+
+  // 独立浏览模式下的全局 Cmd+K 快捷键绑定
+  useEffect(() => {
+    if (isEmbedded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isEmbedded]);
 
   // 订阅 Toast 通知
   useEffect(() => {
@@ -510,9 +529,10 @@ export function App() {
   };
 
   const listeningCount = countListeningPorts(daemonInfo?.listening_tcp_ports);
-  const daemonRss =
-    memorySummary?.daemon_rss_bytes ?? daemonInfo?.daemon_rss_bytes ?? 0;
-  const dupMcpCount = memorySummary?.duplicate_mcp_groups.length ?? 0;
+  const conflictCount = useMemo(
+    () => conflictReports.reduce((acc, r) => acc + r.conflicts.length, 0),
+    [conflictReports],
+  );
 
   // 统计「待处理」队列（waiting_permission > error > done）
   const attentionItems = useMemo(() => {
@@ -698,263 +718,244 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100">
-      {/* 顶部紧凑工业风导航栏 */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800/90 bg-zinc-950/90 px-5 py-2.5 backdrop-blur">
-        <div className="flex items-center gap-4">
-          {/* Keel 品牌标识 */}
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0c0f] text-[#e8eaef]">
+      {/* 顶部 40px 极简桌面 IDE 标题与视图切换条（严格单行，永不折行） */}
+      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.065] bg-[#101216] px-3 select-none">
+        {/* 左侧：侧边栏开关 + 品牌标识 */}
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            title={sidebarOpen ? '收起项目侧边栏' : '展开项目侧边栏'}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+              sidebarOpen
+                ? 'bg-white/[0.07] text-zinc-200'
+                : 'text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200'
+            }`}
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+          </button>
+
           <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/15 font-mono text-xs font-bold text-emerald-300">
+            <div className="flex h-5 w-5 items-center justify-center rounded-[5px] border border-white/[0.12] bg-[#181c24] font-mono text-[11px] font-bold text-emerald-400">
               K
             </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-semibold tracking-tight text-zinc-100">
-                  Keel
-                </span>
-                {daemonInfo && (
-                  <span className="font-mono text-[10px] text-zinc-500">
-                    v{daemonInfo.version}
-                  </span>
-                )}
-              </div>
-            </div>
+            <span className="text-[12.5px] font-semibold tracking-tight text-zinc-100">
+              Keel
+            </span>
+            {daemonInfo && (
+              <span className="hidden font-mono text-[10px] text-zinc-500 sm:inline">
+                v{daemonInfo.version}
+              </span>
+            )}
           </div>
-
-          {/* 四个核心视图 Tab */}
-          <nav className="flex items-center rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-0.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab('kanban')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                activeTab === 'kanban'
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <KanbanSquare className="h-3.5 w-3.5 text-emerald-400" />
-              工作区看板
-              {pendingPermissions.length > 0 && (
-                <span className="rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[10px] text-amber-300">
-                  {pendingPermissions.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('diff')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                activeTab === 'diff'
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <GitCompare className="h-3.5 w-3.5 text-rose-400" />
-              红笔 Diff 审阅
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('race')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                activeTab === 'race'
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Trophy className="h-3.5 w-3.5 text-amber-400" />
-              多 Agent 赛马评审台
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('agent')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                activeTab === 'agent'
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Bot className="h-3.5 w-3.5 text-sky-400" />
-              Personal Agent
-            </button>
-          </nav>
         </div>
 
-        {/* 右侧：待处理队列 + 一键休眠空闲 + 演示模式徽章 + 实时安全与内存徽章 */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* 待处理 (N) 徽章按钮 */}
+        {/* 中央：桌面级分段式工作台视图切换器 */}
+        <nav className="flex items-center rounded-lg border border-white/[0.07] bg-[#0b0c0f] p-0.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('kanban')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+              activeTab === 'kanban'
+                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <KanbanSquare className="h-3.5 w-3.5 opacity-80" />
+            工作区看板
+            {pendingPermissions.length > 0 && (
+              <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500/20 px-1 font-mono text-[10px] text-amber-300">
+                {pendingPermissions.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('diff')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+              activeTab === 'diff'
+                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <GitCompare className="h-3.5 w-3.5 opacity-80" />
+            红笔 Diff 审阅
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('race')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+              activeTab === 'race'
+                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Trophy className="h-3.5 w-3.5 opacity-80" />
+            多 Agent 赛马评审台
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('agent')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
+              activeTab === 'agent'
+                ? 'bg-[#1c2028] text-zinc-100 ring-1 ring-white/[0.08]'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5 opacity-80" />
+            Personal Agent
+          </button>
+        </nav>
+
+        {/* 右侧：克制的 3 个高频操作入口（其余遥测指标统一沉入底部状态栏） */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!isEmbedded && (
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="hidden items-center gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.03] px-2 py-1 text-[11px] text-zinc-400 transition hover:border-white/[0.14] hover:text-zinc-200 md:inline-flex"
+              title="打开全局命令面板 (⌘K)"
+            >
+              <Command className="h-3 w-3" />
+              <span className="font-mono text-[10px]">K</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleJumpAttention}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition ${
               attentionItems.length > 0
-                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:text-zinc-200'
+                ? 'bg-amber-500/[0.1] text-amber-200 ring-1 ring-amber-500/25 hover:bg-amber-500/[0.16]'
+                : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
             }`}
-            title="查看待审批 / 异常 / 已完成待审的工作区"
+            title="跳到下一个待审批 / 异常 / 已完成待审的工作区 (⌘J)"
           >
             <BellRing
-              className={`h-3.5 w-3.5 ${
+              className={`h-3 w-3 ${
                 attentionItems.length > 0 ? 'text-amber-400' : 'text-zinc-500'
               }`}
             />
-            待处理 ({attentionItems.length})
+            <span>待处理</span>
+            <span className="font-mono text-[10.5px]">{attentionItems.length}</span>
           </button>
 
-          {/* 一键安全休眠空闲按钮 */}
           <button
             type="button"
             onClick={() => void handleSuspendAllIdle()}
             disabled={suspendingIdle}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
-            title="批量软休眠无监听端口的 idle / done 会话并释放内存"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.07] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-white/[0.14] hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
+            title="批量软休眠无监听端口的空闲 / 已完成会话并回收内存 (⇧⌘S)"
           >
-            <Moon className="h-3.5 w-3.5 text-sky-400" />
-            {suspendingIdle ? '休眠中...' : '休眠空闲'}
-          </button>
-
-          {keelBridge.isMockMode && (
-            <span
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200"
-              title="当前未检测到 WKWebView 原生桥接，已自动启用可交互本地 Mock 引擎"
-            >
-              <Activity className="h-3 w-3 text-sky-400" />
-              演示模式（Mock）
-            </span>
-          )}
-
-          {/* 0 监听端口 / Design Mode 临时端口安全徽章按钮 */}
-          <button
-            type="button"
-            onClick={() => void handleOpenPairingModal()}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
-              extensionStatus.enabled
-                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                : listeningCount === 0
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                  : 'border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
-            }`}
-            title={
-              extensionStatus.enabled
-                ? `Design Mode 网关运行中 (${extensionStatus.listen_addr ?? '127.0.0.1'})，点击管理配对或关闭回零`
-                : daemonInfo
-                  ? `UDS: ${daemonInfo.socket_path} | PID ${daemonInfo.pid} | 运行 ${formatUptime(daemonInfo.uptime_sec)} | 点击开启 Chrome Design Mode 配对`
-                  : 'UDS 零监听端口安全模式（点击配置 Chrome Design Mode）'
-            }
-          >
-            {extensionStatus.enabled ? (
-              <>
-                <Chrome className="h-3.5 w-3.5 text-amber-300" />
-                Design Mode · {Math.max(1, listeningCount)} 临时端口
-              </>
-            ) : listeningCount === 0 ? (
-              <>
-                <ShieldCheck className="h-3.5 w-3.5" />
-                0 监听端口
-              </>
-            ) : (
-              <>
-                <ShieldAlert className="h-3.5 w-3.5" />
-                {listeningCount} 监听端口
-              </>
-            )}
-          </button>
-
-          {/* Daemon RSS */}
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 font-mono text-[11px] text-zinc-300">
-            <Cpu className="h-3.5 w-3.5 text-zinc-400" />
-            Daemon RSS {formatBytes(daemonRss)}
-          </span>
-
-          {/* 全局实时 USD 费用胶囊 */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('kanban')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] text-emerald-200 transition hover:bg-emerald-500/20"
-            title={
-              costSummary
-                ? `累计费用 ${formatUsd(costSummary.total_cost_usd)} | In ${formatTokens(costSummary.total_input_tokens)} · Out ${formatTokens(costSummary.total_output_tokens)} · Cache ${formatTokens(costSummary.total_cache_read_tokens)}`
-                : '实时 Token / USD 成本账单'
-            }
-          >
-            <Coins className="h-3.5 w-3.5 text-emerald-400" />
-            总费用 {formatUsd(costSummary?.total_cost_usd ?? 0)}
-          </button>
-
-          {/* 重复 MCP 告警数 */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('kanban')}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
-              dupMcpCount > 0
-                ? 'border-amber-500/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
-                : 'border-zinc-800 bg-zinc-900/90 text-zinc-400'
-            }`}
-            title="跨 Worktree 重复拉起的 MCP Server 组数"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            重复 MCP {dupMcpCount}
+            <Moon className="h-3 w-3 text-sky-400/90" />
+            <span>{suspendingIdle ? '休眠中...' : '休眠空闲'}</span>
           </button>
         </div>
       </header>
 
-      {/* 主视图区域 */}
-      <main className="min-h-0 flex-1 overflow-hidden">
-        {activeTab === 'kanban' && (
-          <WorkspaceBoard
+      {/* 主体分栏：左侧桌面项目树 + 右侧主工作画布 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {sidebarOpen && (
+          <DesktopSidebar
             repos={repos}
             worktrees={worktrees}
-            memorySummary={memorySummary}
-            costSummary={costSummary}
-            conflictReports={conflictReports}
-            pendingPermissions={pendingPermissions}
-            loading={loadingBoard}
-            queueVersion={queueVersion}
-            onRefresh={() => void loadWorkspaceSnapshot()}
-            onSuspendSession={handleSuspendSession}
-            onResumeSession={handleResumeSession}
-            onSyncWorktreeBase={handleSyncWorktreeBase}
-            onRespondPermission={handleRespondPermission}
-            onOpenDiff={handleOpenDiff}
-            onFocusTerminal={handleFocusTerminal}
-          />
-        )}
-
-        {activeTab === 'diff' && (
-          <DiffViewer
-            worktrees={worktrees}
+            activeTab={activeTab}
             selectedWorktreeId={selectedDiffWorktreeId}
-            onSelectWorktree={setSelectedDiffWorktreeId}
+            conflictReports={conflictReports}
+            memorySummary={memorySummary}
+            extensionStatus={extensionStatus}
+            raceCount={races.length}
+            pendingPermissionCount={pendingPermissions.length}
+            onSelectTab={setActiveTab}
+            onOpenWorktreeDiff={handleOpenDiff}
             onFocusTerminal={handleFocusTerminal}
+            onOpenPairingModal={() => void handleOpenPairingModal()}
           />
         )}
 
-        {activeTab === 'race' && (
-          <RaceCompareBoard
-            repos={repos}
-            races={races}
-            selectedRaceId={selectedRaceId}
-            loading={loadingRaces}
-            onSelectRace={setSelectedRaceId}
-            onRefresh={() => void loadRacesSnapshot()}
-            onCreateRace={handleCreateRace}
-            onRunVerify={handleRunVerify}
-            onPickWinner={handlePickWinner}
-            onOpenDiff={handleOpenDiff}
-            onFocusTerminal={handleFocusTerminal}
-          />
-        )}
+        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#0b0c0f]">
+          {activeTab === 'kanban' && (
+            <WorkspaceBoard
+              repos={repos}
+              worktrees={worktrees}
+              memorySummary={memorySummary}
+              costSummary={costSummary}
+              conflictReports={conflictReports}
+              pendingPermissions={pendingPermissions}
+              loading={loadingBoard}
+              queueVersion={queueVersion}
+              onRefresh={() => void loadWorkspaceSnapshot()}
+              onSuspendSession={handleSuspendSession}
+              onResumeSession={handleResumeSession}
+              onSyncWorktreeBase={handleSyncWorktreeBase}
+              onRespondPermission={handleRespondPermission}
+              onOpenDiff={handleOpenDiff}
+              onFocusTerminal={handleFocusTerminal}
+            />
+          )}
 
-        {activeTab === 'agent' && (
-          <PersonalAgentView
-            eventVersion={agentEventVersion}
-            latestDiveStatus={latestDiveStatus}
-            onWorkspaceMutated={() => void loadWorkspaceSnapshot()}
-          />
-        )}
-      </main>
+          {activeTab === 'diff' && (
+            <DiffViewer
+              worktrees={worktrees}
+              selectedWorktreeId={selectedDiffWorktreeId}
+              onSelectWorktree={setSelectedDiffWorktreeId}
+              onFocusTerminal={handleFocusTerminal}
+            />
+          )}
+
+          {activeTab === 'race' && (
+            <RaceCompareBoard
+              repos={repos}
+              races={races}
+              selectedRaceId={selectedRaceId}
+              loading={loadingRaces}
+              onSelectRace={setSelectedRaceId}
+              onRefresh={() => void loadRacesSnapshot()}
+              onCreateRace={handleCreateRace}
+              onRunVerify={handleRunVerify}
+              onPickWinner={handlePickWinner}
+              onOpenDiff={handleOpenDiff}
+              onFocusTerminal={handleFocusTerminal}
+            />
+          )}
+
+          {activeTab === 'agent' && (
+            <PersonalAgentView
+              eventVersion={agentEventVersion}
+              latestDiveStatus={latestDiveStatus}
+              onWorkspaceMutated={() => void loadWorkspaceSnapshot()}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* 底部 26px 桌面 IDE 精密状态栏 */}
+      <StatusBar
+        daemonInfo={daemonInfo}
+        memorySummary={memorySummary}
+        costSummary={costSummary}
+        extensionStatus={extensionStatus}
+        listeningCount={listeningCount}
+        conflictCount={conflictCount}
+        isMockMode={keelBridge.isMockMode}
+        onOpenPairingModal={() => void handleOpenPairingModal()}
+        onJumpTelemetry={() => setActiveTab('kanban')}
+      />
+
+      {/* Web 端 Cmd+K 命令面板 */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        worktrees={worktrees}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectTab={setActiveTab}
+        onOpenDiff={handleOpenDiff}
+        onSuspendAllIdle={() => void handleSuspendAllIdle()}
+        onOpenPairingModal={() => void handleOpenPairingModal()}
+      />
 
       {/* Chrome Design Mode 配对面板模态框 */}
       {pairingModalOpen && (
@@ -963,16 +964,16 @@ export function App() {
           onClick={() => setPairingModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-zinc-100 shadow-2xl"
+            className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#13161c] p-5 text-zinc-100 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div
-                  className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
+                  className={`flex h-9 w-9 items-center justify-center rounded-lg border ${
                     extensionStatus.enabled
-                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                      : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
                   }`}
                 >
                   <Chrome className="h-4.5 w-4.5" />
@@ -990,14 +991,14 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setPairingModalOpen(false)}
-                className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-md p-1 text-zinc-500 transition hover:bg-white/[0.06] hover:text-zinc-200"
                 aria-label="关闭配对面板"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-4 flex items-center justify-between rounded-xl border border-zinc-800/90 bg-zinc-900/70 px-3.5 py-2.5">
+            <div className="mt-4 flex items-center justify-between rounded-lg border border-white/[0.07] bg-[#0d0f13] px-3.5 py-2.5">
               <div className="flex items-center gap-2 text-xs">
                 <span
                   className={`h-2 w-2 rounded-full ${
@@ -1017,10 +1018,10 @@ export function App() {
                 onClick={() =>
                   void handleToggleExtensionGateway(!extensionStatus.enabled)
                 }
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
                   extensionStatus.enabled
-                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                    : 'border-emerald-500/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
                 }`}
               >
                 <Power className="h-3.5 w-3.5" />
@@ -1034,15 +1035,15 @@ export function App() {
 
             <div className="mt-3.5 space-y-2.5">
               <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>网关监听地址（127.0.0.1 回环 + Host/Origin 严格校验）</span>
+                <div className="mb-1 text-[11px] text-zinc-400">
+                  网关监听地址（127.0.0.1 回环 + Host/Origin 严格校验）
                 </div>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     readOnly
                     value={extensionStatus.listen_addr ?? '未开启（当前 0 监听端口）'}
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-200 outline-none"
+                    className="w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-3 py-1.5 font-mono text-xs text-zinc-200 outline-none"
                   />
                   <button
                     type="button"
@@ -1053,7 +1054,7 @@ export function App() {
                         extensionStatus.listen_addr ?? '',
                       )
                     }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
                   >
                     {copiedKey === 'addr' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -1066,8 +1067,8 @@ export function App() {
               </div>
 
               <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>一次性 32B 随机配对 Token（64 位 Hex）</span>
+                <div className="mb-1 text-[11px] text-zinc-400">
+                  一次性 32B 随机配对 Token（64 位 Hex）
                 </div>
                 <div className="flex items-center gap-2">
                   <input
@@ -1078,7 +1079,7 @@ export function App() {
                         ? (extensionPairingToken ?? '正在同步配对 Token...')
                         : '开启网关后自动生成'
                     }
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-emerald-300 outline-none"
+                    className="w-full rounded-md border border-white/[0.08] bg-[#0b0c0f] px-3 py-1.5 font-mono text-xs text-emerald-300 outline-none"
                   />
                   <button
                     type="button"
@@ -1089,7 +1090,7 @@ export function App() {
                         extensionPairingToken ?? '',
                       )
                     }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
                   >
                     {copiedKey === 'token' ? (
                       <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -1102,21 +1103,21 @@ export function App() {
               </div>
             </div>
 
-            <div className="mt-3.5 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3 text-[11px] leading-relaxed text-zinc-400">
+            <div className="mt-3.5 rounded-lg border border-white/[0.06] bg-[#0d0f13] p-3 text-[11px] leading-relaxed text-zinc-400">
               <div className="font-medium text-zinc-300">Chrome 伴侣扩展加载指引：</div>
               <div className="mt-1">
-                1. 打开 <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-200">chrome://extensions</code> 并启用「开发者模式」；
+                1. 打开 <code className="rounded bg-white/[0.06] px-1 py-0.5 text-zinc-200">chrome://extensions</code> 并启用「开发者模式」；
               </div>
               <div>
                 2. 点击「加载已解压的扩展程序」，选择项目目录{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 text-emerald-300">
+                <code className="rounded bg-white/[0.06] px-1 py-0.5 text-emerald-300">
                   extensions/chrome-design-mode
                 </code>
                 ；
               </div>
               <div>
                 3. 填入上方监听地址与 Token 后即可拾取元素并发送上下文（截图自动隔离保存于{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-200">/tmp/keel-design-*</code>
+                <code className="rounded bg-white/[0.06] px-1 py-0.5 text-zinc-200">/tmp/keel-design-*</code>
                 ，用完一键关闭即可恢复 0 端口）。
               </div>
             </div>
@@ -1131,7 +1132,7 @@ export function App() {
                     `监听地址: ${extensionStatus.listen_addr ?? ''}\n配对 Token: ${extensionPairingToken ?? ''}`,
                   )
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.09] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:opacity-40"
               >
                 {copiedKey === 'all' ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -1144,7 +1145,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setPairingModalOpen(false)}
-                className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+                className="rounded-md border border-white/[0.1] bg-[#1e222b] px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-[#262b36]"
               >
                 完成
               </button>
@@ -1155,27 +1156,30 @@ export function App() {
 
       {/* 右下角轻量 Toast 通知 */}
       {toasts.length > 0 && (
-        <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
+        <div className="pointer-events-none fixed right-4 bottom-9 z-50 flex flex-col gap-2">
           {toasts.map((toast) => {
-            const cls =
+            const dotCls =
               toast.tone === 'success'
-                ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100'
+                ? 'bg-emerald-400'
                 : toast.tone === 'warning'
-                  ? 'border-amber-500/40 bg-amber-950/90 text-amber-100'
+                  ? 'bg-amber-400'
                   : toast.tone === 'error'
-                    ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
-                    : 'border-zinc-700 bg-zinc-900/95 text-zinc-100';
+                    ? 'bg-rose-400'
+                    : 'bg-sky-400';
             return (
               <div
                 key={toast.id}
-                className={`max-w-xs rounded-xl border px-3.5 py-2.5 text-xs shadow-xl backdrop-blur ${cls}`}
+                className="flex max-w-xs items-start gap-2.5 rounded-lg border border-white/[0.1] bg-[#171a21]/95 px-3.5 py-2.5 text-xs text-zinc-100 shadow-2xl backdrop-blur"
               >
-                <div className="font-medium">{toast.title}</div>
-                {toast.detail && (
-                  <div className="mt-0.5 font-mono text-[11px] opacity-80">
-                    {toast.detail}
-                  </div>
-                )}
+                <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
+                <div className="min-w-0">
+                  <div className="font-medium">{toast.title}</div>
+                  {toast.detail && (
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-400">
+                      {toast.detail}
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}

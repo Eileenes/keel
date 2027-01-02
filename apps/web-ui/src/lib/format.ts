@@ -1,4 +1,4 @@
-// Keel 前端格式化与状态语义映射工具
+// Keel 前端格式化与克制语义映射工具（Mira/Orca 桌面 IDE 低饱和度配色体系）
 import type {
   AgentKind,
   AgentState,
@@ -19,8 +19,22 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     idx += 1;
   }
-  const digits = idx >= 3 ? 2 : idx >= 2 ? 0 : 0;
+  const digits = idx >= 3 ? 2 : 0;
   return `${value.toFixed(digits)} ${units[idx]}`;
+}
+
+/** 格式化为更紧凑的侧边栏字节串（例如 312M / 1.33G） */
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0M';
+  }
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)}G`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${Math.round(bytes / (1024 * 1024))}M`;
+  }
+  return `${Math.round(bytes / 1024)}K`;
 }
 
 /** 格式化毫秒耗时（ms / s / m） */
@@ -131,11 +145,12 @@ export function countListeningPorts(ports: number | number[] | undefined): numbe
   return typeof ports === 'number' ? ports : 0;
 }
 
-/** Agent 状态中文文案与 Tailwind 语义样式 */
+/** Agent 状态中文文案与克制语义样式（色彩主要聚焦在状态圆点，胶囊保持低饱和度） */
 export function getAgentStateMeta(state: AgentState): {
   label: string;
   dotClass: string;
   badgeClass: string;
+  textClass: string;
   pulse: boolean;
 } {
   switch (state) {
@@ -143,49 +158,56 @@ export function getAgentStateMeta(state: AgentState): {
       return {
         label: '启动中',
         dotClass: 'bg-sky-400',
-        badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30',
+        badgeClass: 'bg-sky-500/[0.08] text-sky-300 border-sky-500/20',
+        textClass: 'text-sky-300/90',
         pulse: true,
       };
     case 'working':
       return {
         label: '运行中',
         dotClass: 'bg-emerald-400',
-        badgeClass: 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30',
+        badgeClass: 'bg-emerald-500/[0.08] text-emerald-300 border-emerald-500/20',
+        textClass: 'text-emerald-300/90',
         pulse: true,
       };
     case 'waiting_permission':
       return {
-        label: '等待审批',
+        label: '待审批',
         dotClass: 'bg-amber-400',
-        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+        badgeClass: 'bg-amber-500/[0.10] text-amber-300 border-amber-500/25',
+        textClass: 'text-amber-300',
         pulse: true,
       };
     case 'idle':
       return {
-        label: '空闲待命',
-        dotClass: 'bg-zinc-400',
-        badgeClass: 'bg-zinc-500/15 text-zinc-300 border-zinc-600/40',
+        label: '空闲',
+        dotClass: 'bg-zinc-500',
+        badgeClass: 'bg-white/[0.04] text-zinc-400 border-white/[0.08]',
+        textClass: 'text-zinc-400',
         pulse: false,
       };
     case 'done':
       return {
         label: '已完成',
-        dotClass: 'bg-emerald-400',
-        badgeClass: 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30',
+        dotClass: 'bg-emerald-400/80',
+        badgeClass: 'bg-white/[0.04] text-zinc-300 border-white/[0.08]',
+        textClass: 'text-zinc-300',
         pulse: false,
       };
     case 'suspended':
       return {
         label: '已休眠',
-        dotClass: 'bg-sky-400',
-        badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30',
+        dotClass: 'bg-sky-400/70',
+        badgeClass: 'bg-white/[0.04] text-sky-300/80 border-white/[0.07]',
+        textClass: 'text-sky-300/80',
         pulse: false,
       };
     case 'error':
       return {
-        label: '运行异常',
+        label: '异常',
         dotClass: 'bg-rose-400',
-        badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+        badgeClass: 'bg-rose-500/[0.10] text-rose-300 border-rose-500/25',
+        textClass: 'text-rose-300',
         pulse: false,
       };
   }
@@ -202,31 +224,31 @@ export function getVerifyStatusMeta(status: VerifyStatus): {
       return {
         label: '验收通过',
         shortLabel: 'PASS',
-        badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+        badgeClass: 'bg-emerald-500/[0.10] text-emerald-300 border-emerald-500/25',
       };
     case 'failed':
       return {
         label: '验收失败',
         shortLabel: 'FAIL',
-        badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+        badgeClass: 'bg-rose-500/[0.10] text-rose-300 border-rose-500/25',
       };
     case 'running':
       return {
-        label: '门禁执行中',
+        label: '执行中',
         shortLabel: 'RUNNING',
-        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+        badgeClass: 'bg-amber-500/[0.10] text-amber-300 border-amber-500/25',
       };
     case 'pending':
       return {
         label: '等待验收',
         shortLabel: 'PENDING',
-        badgeClass: 'bg-zinc-500/15 text-zinc-300 border-zinc-600/40',
+        badgeClass: 'bg-white/[0.04] text-zinc-400 border-white/[0.08]',
       };
     case 'skipped':
       return {
         label: '已跳过',
         shortLabel: 'SKIPPED',
-        badgeClass: 'bg-zinc-800 text-zinc-400 border-zinc-700',
+        badgeClass: 'bg-white/[0.03] text-zinc-500 border-white/[0.06]',
       };
   }
 }
@@ -240,71 +262,89 @@ export function getAnnotationStatusMeta(status: AnnotationStatus): {
     case 'open':
       return {
         label: '待修复',
-        badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+        badgeClass: 'bg-rose-500/[0.10] text-rose-300 border-rose-500/25',
       };
     case 'dispatched':
       return {
-        label: '已派发 Agent',
-        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+        label: '已派发',
+        badgeClass: 'bg-amber-500/[0.10] text-amber-300 border-amber-500/25',
       };
     case 'resolved':
       return {
         label: '已解决',
-        badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+        badgeClass: 'bg-emerald-500/[0.10] text-emerald-300 border-emerald-500/25',
       };
     case 'outdated':
       return {
-        label: '基线已漂移',
-        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+        label: '基线漂移',
+        badgeClass: 'bg-amber-500/[0.10] text-amber-300 border-amber-500/25',
       };
   }
 }
 
-/** Agent 品牌标识与色调 */
+/** Agent 品牌标识（采用桌面 IDE 极简中性胶囊 + 细微点缀色，杜绝彩虹标签污染） */
 export function getAgentKindMeta(kind: AgentKind): {
   label: string;
+  shortLabel: string;
+  dotClass: string;
   badgeClass: string;
 } {
   switch (kind) {
     case 'claude':
       return {
         label: 'Claude Code',
-        badgeClass: 'bg-amber-500/12 text-amber-200 border-amber-500/25',
+        shortLabel: 'Claude',
+        dotClass: 'bg-amber-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'codex':
       return {
         label: 'Codex CLI',
-        badgeClass: 'bg-emerald-500/12 text-emerald-200 border-emerald-500/25',
+        shortLabel: 'Codex',
+        dotClass: 'bg-emerald-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'gemini':
       return {
         label: 'Gemini CLI',
-        badgeClass: 'bg-indigo-500/12 text-indigo-200 border-indigo-500/25',
+        shortLabel: 'Gemini',
+        dotClass: 'bg-sky-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'opencode':
       return {
         label: 'OpenCode',
-        badgeClass: 'bg-teal-500/12 text-teal-200 border-teal-500/25',
+        shortLabel: 'OpenCode',
+        dotClass: 'bg-teal-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'aider':
       return {
         label: 'Aider',
-        badgeClass: 'bg-purple-500/12 text-purple-200 border-purple-500/25',
+        shortLabel: 'Aider',
+        dotClass: 'bg-violet-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'acp':
       return {
         label: 'ACP Agent',
-        badgeClass: 'bg-sky-500/12 text-sky-200 border-sky-500/25',
+        shortLabel: 'ACP',
+        dotClass: 'bg-indigo-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
     case 'shell':
       return {
         label: 'Shell',
-        badgeClass: 'bg-zinc-700/40 text-zinc-200 border-zinc-600/50',
+        shortLabel: 'Shell',
+        dotClass: 'bg-zinc-400',
+        badgeClass: 'bg-white/[0.04] text-zinc-300 border-white/[0.07]',
       };
     case 'custom':
       return {
         label: '自定义 Agent',
-        badgeClass: 'bg-fuchsia-500/12 text-fuchsia-200 border-fuchsia-500/25',
+        shortLabel: 'Custom',
+        dotClass: 'bg-fuchsia-400/80',
+        badgeClass: 'bg-white/[0.045] text-zinc-200 border-white/[0.08]',
       };
   }
 }
